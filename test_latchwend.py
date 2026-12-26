@@ -11,7 +11,7 @@ import threading
 import unittest
 from unittest import mock
 
-import pvereach
+import latchwend
 
 ADMIN = "Permissions.Modify"
 USER_ROLE = ["User.Modify", "Realm.AllocateUser", "Group.Allocate"]
@@ -51,7 +51,7 @@ class Fake:
             return {where: dict.fromkeys(privs, 1)} if privs else {}
         key = url + "?" + params["content"] if "content" in params else url
         if key not in self.answers:
-            raise pvereach.Refused(403, "Permission check failed")
+            raise latchwend.Refused(403, "Permission check failed")
         return self.answers[key]
 
 
@@ -65,7 +65,7 @@ def how(ways):
 
 class FullControl(unittest.TestCase):
     def check(self, fake, user="bob@pve"):
-        found, unknown = pvereach.full_control(fake, user, pvereach.Rights(fake))
+        found, unknown = latchwend.full_control(fake, user, latchwend.Rights(fake))
         return how(found), unknown
 
     def test_root(self):
@@ -153,8 +153,8 @@ class Guests(unittest.TestCase):
                 f"/nodes/one/{kind}/100/config": config,
             },
         )
-        rights = pvereach.Rights(fake)
-        return how(pvereach.guest_ways(fake, rights, storages or {})[0]["ways"])
+        rights = latchwend.Rights(fake)
+        return how(latchwend.guest_ways(fake, rights, storages or {})[0]["ways"])
 
     def test_agent(self):
         on = {"agent": "1"}
@@ -176,18 +176,18 @@ class Guests(unittest.TestCase):
                 "/nodes/one/qemu/100/config": config,
             },
         )
-        self.assertEqual(pvereach.guest_ways(fake, pvereach.Rights(fake), {})[0]["ways"], [])
+        self.assertEqual(latchwend.guest_ways(fake, latchwend.Rights(fake), {})[0]["ways"], [])
 
     def test_a_guest_that_cannot_be_read(self):
         fake = Fake({"/vms/100": ["VM.GuestAgent.Unrestricted"]})
-        found = pvereach.guest_ways(fake, pvereach.Rights(fake), {})
+        found = latchwend.guest_ways(fake, latchwend.Rights(fake), {})
         self.assertEqual((found[0]["id"], len(found[0]["ways"])), (100, 1))
 
     def test_settings(self):
         for text in ("1", "enabled=1", "1,type=virtio", "type=virtio,enabled=1"):
-            self.assertTrue(pvereach.is_on(text), text)
+            self.assertTrue(latchwend.is_on(text), text)
         for text in ("0", None, "enabled=0,type=virtio", "type=virtio"):
-            self.assertFalse(pvereach.is_on(text), text)
+            self.assertFalse(latchwend.is_on(text), text)
 
     def test_cloud_init(self):
         config = {"ide2": "disks:vm-100-cloudinit,media=cdrom"}
@@ -208,7 +208,7 @@ class Guests(unittest.TestCase):
         self.assertEqual(len(self.ways(["VM.Console"], {"cmode": "shell"}, "lxc")), 1)
         self.assertEqual(len(self.ways(["VM.Console", "VM.Config.Options"], {}, "lxc")), 1)
         for value, risk in ((1, False), (0, True)):
-            found = pvereach.container_ways({"VM.Console"}, {"cmode": "shell", "unprivileged": value})
+            found = latchwend.container_ways({"VM.Console"}, {"cmode": "shell", "unprivileged": value})
             self.assertEqual("only" in found[0], risk)
 
     def test_copy(self):
@@ -238,7 +238,7 @@ class Guests(unittest.TestCase):
 
     def test_one_question_for_all_guests_without_an_entry(self):
         fake = Fake({"/vms": ["VM.Audit"]}, {"/vms": ["VM.Audit"]})
-        rights = pvereach.Rights(fake)
+        rights = latchwend.Rights(fake)
         for number in range(100, 200):
             self.assertEqual(rights.on("/vms", number), {"VM.Audit"})
         self.assertEqual(len(fake.asked), 2)
@@ -249,10 +249,10 @@ class Backups(unittest.TestCase):
         backups = [{"vmid": 100, "protected": 1}, {"vmid": 101}, {"volid": "no owner"}]
         storages = {"bk": {"content": ["backup"], "type": "dir", "backups": backups, "cds": 0}}
         fake = Fake({"/storage/bk": ["Datastore.AllocateSpace"], "/vms/100": ["VM.Backup"]})
-        entry = pvereach.backup_reach(pvereach.Rights(fake), storages)[0]
+        entry = latchwend.backup_reach(latchwend.Rights(fake), storages)[0]
         self.assertEqual((entry["seen"], entry["deletable"], entry["protected"]), (3, 1, 1))
         fake = Fake({"/storage/bk": ["Datastore.Allocate"], "/vms/100": ["VM.Backup"]})
-        entry = pvereach.backup_reach(pvereach.Rights(fake), storages)[0]
+        entry = latchwend.backup_reach(latchwend.Rights(fake), storages)[0]
         self.assertEqual((entry["deletable"], entry["guests"]), (1, []))
 
     def test_shared_storage_is_read_once(self):
@@ -264,7 +264,7 @@ class Backups(unittest.TestCase):
                 answers[f"/nodes/{name}/storage/{storage}/content?backup"] = [{"vmid": 1}]
                 answers[f"/nodes/{name}/storage/{storage}/content?iso"] = []
         notes = []
-        found = pvereach.read_storages(Fake({}, answers=answers), notes)
+        found = latchwend.read_storages(Fake({}, answers=answers), notes)
         self.assertEqual({name: len(s["backups"]) for name, s in found.items()}, {"nas": 1, "own": 2})
         self.assertEqual(len(notes), 1)
 
@@ -278,7 +278,7 @@ class Report(unittest.TestCase):
                 "/nodes/one/qemu/100/config": {"agent": 1},
             },
         )
-        text = pvereach.show(pvereach.examine(fake, "bob@pve"))
+        text = latchwend.show(latchwend.examine(fake, "bob@pve"))
         self.assertIn("Full control of Proxmox: no", text)
         self.assertIn("Guests it can take over: 1 of 2", text)
         self.assertIn("100 files?[31m", text)
@@ -293,11 +293,11 @@ class Target(unittest.TestCase):
             "2001:db8::1": ("2001:db8::1", 8006),
             "[2001:db8::1]:9000": ("2001:db8::1", 9000),
         }.items():
-            self.assertEqual(pvereach.parse_target(text, None), want)
-        self.assertEqual(pvereach.parse_target("pve:1", 2), ("pve", 2))
+            self.assertEqual(latchwend.parse_target(text, None), want)
+        self.assertEqual(latchwend.parse_target("pve:1", 2), ("pve", 2))
         for text in ("", "http://pve", "pve:port", "https://"):
-            with self.assertRaises(pvereach.Failure):
-                pvereach.parse_target(text, None)
+            with self.assertRaises(latchwend.Failure):
+                latchwend.parse_target(text, None)
 
 
 class Server(http.server.BaseHTTPRequestHandler):
@@ -338,10 +338,10 @@ class Login(unittest.TestCase):
         def plain(host, port, timeout, context):
             return http.client.HTTPConnection(host, port, timeout=timeout)
 
-        patch = mock.patch.object(pvereach.http.client, "HTTPSConnection", plain)
+        patch = mock.patch.object(latchwend.http.client, "HTTPSConnection", plain)
         patch.start()
         self.addCleanup(patch.stop)
-        self.api = pvereach.Api("127.0.0.1", self.server.server_port)
+        self.api = latchwend.Api("127.0.0.1", self.server.server_port)
 
     def test_password(self):
         self.api.login("bob@pve", "a&b=c", None)
@@ -362,18 +362,18 @@ class Login(unittest.TestCase):
         self.assertEqual(Server.seen[0][2]["Authorization"], "PVEAPIToken=bob@pve!t=secret")
 
     def test_wrong_password(self):
-        with self.assertRaisesRegex(pvereach.Failure, "refused the login of bob@pve"):
+        with self.assertRaisesRegex(latchwend.Failure, "refused the login of bob@pve"):
             self.api.login("bob@pve", "wrong", None)
 
     def test_only_the_login_is_no_get(self):
         self.api.login("bob@pve", "x", None)
-        pvereach.examine(self.api, "bob@pve")
+        latchwend.examine(self.api, "bob@pve")
         self.assertGreater(len(Server.seen), 5)
         self.assertEqual({entry[0] for entry in Server.seen[1:]}, {"GET"})
 
     def test_user_without_realm(self):
         with contextlib.redirect_stderr(io.StringIO()) as text, self.assertRaises(SystemExit):
-            pvereach.main(["pve", "-u", "bob"])
+            latchwend.main(["pve", "-u", "bob"])
         self.assertIn("bob@pve or bob@pam", text.getvalue())
 
 
