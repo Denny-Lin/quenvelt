@@ -1178,6 +1178,177 @@ def pool_and_group():
     same("pool: not inherited", look(*me)["guests"], [])
 
 
+def mover():
+    """VM.Allocate on all guests, which forums suggest so that a customer can make guests in the own pool."""
+    role("Allocator", "VM.Audit VM.Allocate")
+    node("pvesh create /pools --poolid ours; pvesh create /pools --poolid theirs; pvesh set /pools --poolid theirs --vms 102")
+    me = user("mover", ("/vms", "Allocator"), ("/pool/ours", "PVEAdmin"))
+    r, c = look(*me), Client(*me)
+    want = "move it into the pool ours and switch its console to a root shell and restart it"
+    same("mover: claimed", ways(r, 200), [want])
+    only = [w.get("only") for g in r["guests"] if g["id"] in (102, 200) for w in g["ways"]]
+    same("mover: with a condition", [str(o).startswith("if it is in no other pool") for o in only], [True, True])
+    base = "/nodes/pve/lxc/200"
+    same("mover: not before", c("PUT", base + "/config", cmode="shell")[0], 403)
+    same("mover: not out of another pool", c("PUT", "/pools", poolid="ours", vms=102, allow_move=1)[0] == 200, False)
+    same("mover: moves it", c("PUT", "/pools", poolid="ours", vms=200)[0], 200)
+    same("mover: switches the console", c("PUT", base + "/config", cmode="shell")[0], 200)
+    same("mover: stops it", c.task("POST", base + "/status/stop"), "OK")
+    same("mover: is root", open_copy("mover", c, 200), True)
+    node("pvesh set /pools --poolid ours --vms 200 --delete 1; pvesh set /pools --poolid theirs --vms 102 --delete 1; "
+         "pvesh delete /pools --poolid ours; pvesh delete /pools --poolid theirs; pct set 200 --delete cmode; pct stop 200; pct start 200")
+
+
+def pool_by_name():
+    """Rights on all pools, but not the one to list them."""
+    role("Copier", "VM.Audit VM.Backup")
+    node("pvesh create /pools --poolid quiet")
+    me = user("guesser", ("/pool", "PVEVMAdmin"), ("/vms/200", "Copier"), ("/storage", "PVEDatastoreUser"), ("/sdn/zones/localnetwork/vmbr0", "PVESDNUser"))
+    r, c = look(*me), Client(*me)
+    same("pool by name: sees none", c("GET", "/pools")[1], [])
+    step = [w for g in r["guests"] if g["id"] == 200 for w in g["ways"]]
+    same("pool by name: claimed", [(w["how"], w.get("only")) for w in step],
+         [("back it up, restore it as a new guest in a pool and open that", "if it knows the name of a pool")])
+    same("pool by name: backup", c.task("POST", "/nodes/pve/vzdump", vmid=200, storage="nightly", mode="stop"), "OK")
+    given = {"ostemplate": newest_backup(c, 200), "restore": 1, "storage": "disks", "unique": 1}
+    same("pool by name: not without the pool", c("POST", "/nodes/pve/lxc", vmid=903, **given)[0], 403)
+    same("pool by name: restores", c.task("POST", "/nodes/pve/lxc", vmid=903, pool="quiet", **given), "OK")
+    same("pool by name: switches the console", c("PUT", "/nodes/pve/lxc/903/config", cmode="shell")[0], 200)
+    same("pool by name: is root in the copy", open_copy("pool by name", c, 903), True)
+    node("pct stop 903; pct destroy 903; pvesh delete /pools --poolid quiet")
+
+
+def groups_without_access():
+    """A member of a group with NoAccess has to leave it, and a limited token gains from its user."""
+    if not NINE:
+        return
+    node("pveum group add locked; pveum acl modify / --groups locked --roles NoAccess")
+    me = user("lockedmgr", ("/access", "PVEUserAdmin"), ("/access", "PVEAuditor"), groups="locked")
+    r, c = look(*me), Client(*me)
+    want = f'move {me[0]} from its groups to the group "admins", which can do everything'
+    same("locked: claimed", (want in full(r), JOIN.format(me[0]) in full(r)), (True, False))
+    same("locked: joining is not enough", (c("PUT", f"/access/users/{me[0]}", groups="admins", append=1)[0], admin_now(c)), (200, False))
+    same("locked: moves", (c("PUT", f"/access/users/{me[0]}", groups="admins")[0], admin_now(c)), (200, True))
+    node(f"pveum user delete {me[0]}; pveum group delete locked")
+    me = user("weakmgr", ("/access", "PVEUserAdmin"), ("/access", "PVEAuditor"))
+    t = token(me[0], "strong", 1, ("/", "Administrator"))
+    r, c = look(*t), Client(*t)
+    same("strong token: is no admin yet", admin_now(c), False)
+    same("strong token: claimed", JOIN.format(me[0]) in full(r), True)
+    same("strong token: joins", (c("PUT", f"/access/users/{me[0]}", groups="admins", append=1)[0], admin_now(c)), (200, True))
+    node(f"pveum user delete {me[0]}")
+
+
+def what_a_restore_deletes():
+    """A volume without a tick at "Backup" is gone after a restore over the container."""
+    if not NINE:
+        return
+    role("Renewer2", "VM.Audit VM.Backup VM.PowerMgmt VM.Console VM.Config.Network")
+    node("file=$(pvesm list nightly --vmid 200 | awk 'END{print $1}'); pct restore 904 $file --storage disks --unique 1; pct set 904 --mp0 disks:1,mp=/data; "
+         "pct start 904; pct exec 904 -- sh -c 'echo precious > /data/file; sync'")
+    settle()
+    me = user("loser", ("/vms/904", "Renewer2"), ("/storage", "PVEDatastoreUser"))
+    r, c = look(*me), Client(*me)
+    want = "back it up and restore it over itself with a new root password, which deletes mp0 and its network"
+    same("restore deletes: said", ways(r, 904), [want])
+    same("restore deletes: backup", c.task("POST", "/nodes/pve/vzdump", vmid=904, storage="nightly", mode="stop"), "OK")
+    same("restore deletes: stops it", c.task("POST", "/nodes/pve/lxc/904/status/stop"), "OK")
+    given = {"ostemplate": newest_backup(c, 904), "restore": 1, "force": 1, "storage": "disks", "password": "new-password-904"}
+    same("restore deletes: not with the network", c.task("POST", "/nodes/pve/lxc", vmid=904, **given) == "OK", False)
+    same("restore deletes: restores", c.task("POST", "/nodes/pve/lxc", vmid=904, net0="name=eth0", **given), "OK")
+    same("restore deletes: is root", open_copy("restore deletes", c, 904, "new-password-904"), True)
+    same("restore deletes: the data is gone", "precious" in node("pct exec 904 -- cat /data/file", check=False), False)
+
+    node("pct set 904 --ostype unmanaged --delete net0")
+    same("unmanaged: not claimed", ways(look(*me), 904), [])
+    same("unmanaged: backup", c.task("POST", "/nodes/pve/vzdump", vmid=904, storage="nightly", mode="stop"), "OK")
+    c.task("POST", "/nodes/pve/lxc/904/status/stop")
+    given.update(ostemplate=newest_backup(c, 904), password="another-password")
+    same("unmanaged: restores", c.task("POST", "/nodes/pve/lxc", vmid=904, **given), "OK")
+    same("unmanaged: ignores the password", open_copy("unmanaged", c, 904, "another-password"), False)
+    node("pct stop 904; pct destroy 904; for f in $(pvesm list nightly --vmid 904 | awk 'NR>1{print $1}'); do pvesm free $f; done")
+
+
+def start_with_a_restore():
+    """Version 8 starts what it restores for an account that may not start guests."""
+    role("NoStart", "VM.Audit VM.Allocate VM.Console VM.Config.Options VM.Config.Cloudinit")
+    role("Copier", "VM.Audit VM.Backup")
+    me = user("nostart", ("/vms", "NoStart"), ("/vms/200", "Copier"), ("/vms/100", "Copier"), ("/storage", "PVEDatastoreUser"),
+              ("/sdn/zones/localnetwork/vmbr0", "PVESDNUser"))
+    r, c = look(*me), Client(*me)
+    for number in (100, 200):
+        same(f"start with a restore: {number} claimed on 8 only", ways(r, number), [] if NINE else [COPY])
+        same(f"start with a restore: backup of {number}", c.task("POST", "/nodes/pve/vzdump", vmid=number, storage="nightly", mode="stop"), "OK")
+    more = {"storage": "disks", "unique": 1, "start": 1}
+    done = c.task("POST", "/nodes/pve/lxc", vmid=905, ostemplate=newest_backup(c, 200), restore=1, cmode="shell", **more)
+    same("start with a restore: container on 8 only", done == "OK", not NINE)
+    if not NINE:
+        time.sleep(20)
+        same("start with a restore: may not start", c("POST", "/nodes/pve/lxc/905/status/stop")[0], 403)
+        same("start with a restore: is root in the copy", "uid=0(root)" in c.shell("/nodes/pve/lxc/905", [("id\n", 5)]), True)
+    done = c.task("POST", "/nodes/pve/qemu", vmid=906, archive=newest_backup(c, 100), cipassword="restored-password", **more)
+    same("start with a restore: machine on 8 only", done == "OK", not NINE)
+    if not NINE:
+        same("start with a restore: machine runs", "running" in node("qm status 906"), True)
+    node("pct stop 905; pct destroy 905; qm stop 906; qm destroy 906", check=False)
+
+
+def clone_needs_more():
+    """The storage for its memory, the CD drive of the node, and on version 8 a card without a network."""
+    role("CtClone", "VM.Audit VM.Clone VM.PowerMgmt")
+    role("PoolMaker", "VM.Audit VM.Allocate VM.PowerMgmt VM.Console VM.Config.Options")
+    role("RealDrive", "Sys.Console")
+    role("NetUse", "SDN.Use")
+    node("pvesh create /pools --poolid farm 2>/dev/null; qm stop 101", check=False)
+    settle()
+    me = user("clerk4", ("/vms/101", "CtClone"), ("/pool/farm", "PoolMaker"), ("/storage/disks", "PVEDatastoreUser"),
+              ("/sdn/zones/localnetwork", "PVESDNUser"))
+    c, want = Client(*me), ["clone it as a new guest in the pool farm and open that"]
+    given = {"newid": 907, "pool": "farm", "full": 1, "storage": "disks"}
+    for what, setting, remove, path, right in (
+        ("memory", "--vmstatestorage local", "vmstatestorage", "/storage/local", "PVEDatastoreUser"),
+        ("drive", "--ide3 cdrom", "ide3", "/", "RealDrive"),
+        ("card", "--net1 virtio", "net1", "/sdn/zones", "NetUse"),
+    ):
+        node(f"qm set 101 {setting}")
+        free = what == "card" and NINE
+        same(f"clone, {what}: claimed", ways(look(*me), 101), want if free else [])
+        if not free:
+            same(f"clone, {what}: refused", c("POST", "/nodes/pve/qemu/101/clone", **given)[0], 403)
+            node(f"pveum acl modify {path} --propagate 0 --users clerk4@pve --roles {right}")
+            same(f"clone, {what}: claimed with the right", ways(look(*me), 101), want)
+        same(f"clone, {what}: clones it", c.task("POST", "/nodes/pve/qemu/101/clone", **given), "OK")
+        node(f"qm destroy 907; qm set 101 --delete {remove}", check=False)
+
+
+def odd_names():
+    """Letters that a header cannot have, and a name that looks like a token."""
+    me = user("jörg", ("/", "PVEAuditor"))
+    same("names: password", look(*me)["user"], me[0])
+    t = token(me[0], "x", 0)
+    same("names: token", len(look(*t)["guests"]) > 4, True)
+    me = user("a!b", ("/", "PVEAuditor"))
+    same("names: no token", len(look(*me)["guests"]) > 4, True)
+    node("pveum user delete 'jörg@pve'; pveum user delete 'a!b@pve'")
+
+
+def slow_storage():
+    """The backup server needs 45 seconds, but the node waits only 30."""
+    me = user("patient", ("/vms", "PVEVMUser"), ("/storage", "PVEDatastoreUser"))
+    before = look(*me)
+    node("cd /usr/bin && mv proxmox-backup-client pbc.real && printf '#!/bin/sh\\ncase \"$*\" in *snapshot*) sleep 45;; esac\\nexec /usr/bin/pbc.real \"$@\"\\n'"
+         " > proxmox-backup-client && chmod +x proxmox-backup-client && cat proxmox-backup-client")
+    try:
+        began = time.time()
+        after = look(*me)
+        print(f"  {int(time.time() - began)} seconds")
+    finally:
+        node("mv /usr/bin/pbc.real /usr/bin/proxmox-backup-client")
+    same("slow storage: said", any("backups in storage vault are missing" in note for note in after["notes"]), True)
+    same("slow storage: the settings are read", any("the settings of" in note for note in after["notes"]), False)
+    same("slow storage: same ways into 100", ways(after, 100), ways(before, 100))
+
+
 def backup_token():
     role("Nightly", "VM.Audit VM.Backup Datastore.Audit Datastore.AllocateSpace Sys.Audit")
     me = user("nightly", ("/", "Nightly"))
@@ -1212,7 +1383,8 @@ def main():
                  container_shell, backup_user, store_admin, backup_token, copier, renewer, container_cloner,
                  cloner, agent_switched_off, other_cd, boot_menu, deleted_guest, over_its_own_guest,
                  privileged_container, tpm_and_devices, editor_of_users, hidden_group,
-                 zones, templates, cpu_model,
+                 mover, pool_by_name, groups_without_access, what_a_restore_deletes, start_with_a_restore, clone_needs_more,
+                 odd_names, slow_storage, zones, templates, cpu_model,
                  second_factor, command_line, root, hidden_things):
         if only and case.__name__ not in only:
             continue
