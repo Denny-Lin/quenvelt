@@ -488,7 +488,7 @@ def backup_user():
     except urllib.error.HTTPError as error:
         text = f"{error.code} {error.reason}"
     same("backup: reads /etc/shadow out of the backup server", "root:" in text, True)
-    same("backup: the tool says so", "vault: can read the files inside 1 backups" in quenvelt.show(r), True)
+    same("backup: the tool says so", "vault: can read the files inside 1 backup\n" in quenvelt.show(r), True)
 
     me = user("backup2", ("/vms", "BackupOnly"))
     r = look(*me)
@@ -1096,6 +1096,52 @@ def terraform():
     same("terraform 2: is admin", admin_now(c), True)
 
 
+def tenant():
+    """As in the forum: a pool for each customer, with PVEAdmin for a group. The storages are in the pool, and others use them too."""
+    node("pveum group add pj01 2>/dev/null; pvesh create /pools --poolid pj01 && pvesh set /pools --poolid pj01 --storage nightly,disks; "
+         "pveum acl modify /pool/pj01 --groups pj01 --roles PVEAdmin; pveum acl modify /sdn/zones/localnetwork/vmbr0 --groups pj01 --roles PVEAdmin")
+    me = user("customer", groups="pj01")
+    r, c = look(*me), Client(*me)
+    same("tenant: no full control", (full(r), *unknown(r)), ([], [], []))
+    same("tenant: sees no guest", c("GET", "/cluster/resources", type="vm")[1], [])
+    same("tenant: may not touch 200", c("GET", "/nodes/pve/lxc/200/config")[0], 403)
+    same("tenant: claims a copy of it", ways(r, 200), ["restore its backup as a new guest in the pool pj01 and open that"])
+    given = {"ostemplate": newest_backup(c, 200), "restore": 1, "storage": "disks", "pool": "pj01", "unique": 1}
+    same("tenant: restores it", c.task("POST", "/nodes/pve/lxc", vmid=920, **given), "OK")
+    same("tenant: switches the console", c("PUT", "/nodes/pve/lxc/920/config", cmode="shell")[0], 200)
+    same("tenant: is root in the copy", open_copy("tenant", c, 920), True)
+    node("pct stop 920; pct destroy 920; pvesh set /pools --poolid pj01 --storage nightly,disks --delete 1; pvesh delete /pools --poolid pj01", check=False)
+
+
+def customer_without_new_guests():
+    """Another pool from the forum, with roles that do not allow a new guest."""
+    node("pvesh create /pools --poolid user2 && pvesh set /pools --poolid user2 --vms 101 --storage nightly,disks,local")
+    roles = "PVEVMUser,PVEPoolUser,PVEDatastoreUser,PVETemplateUser"
+    me = user("user2", ("/pool/user2", roles), ("/sdn/zones", "PVESDNUser"))
+    r, c = look(*me), Client(*me)
+    same("customer: sees one guest", [g["id"] for g in r["guests"]], [101])
+    same("customer: claimed", ways(r, 101), ["start it from another CD and open its disk", MENU])
+    same("customer: no clone", c("POST", "/nodes/pve/qemu/101/clone", newid=921, pool="user2", full=1, storage="disks")[0], 403)
+    given = {"archive": newest_backup(c, 101), "storage": "disks", "pool": "user2"}
+    same("customer: no restore", c("POST", "/nodes/pve/qemu", vmid=921, **given)[0], 403)
+    node("pvesh set /pools --poolid user2 --vms 101 --storage nightly,disks,local --delete 1; pvesh delete /pools --poolid user2", check=False)
+
+
+def commvault():
+    """What the manual of a backup product asks for to restore guests."""
+    role("Restore", "Datastore.Audit Datastore.Allocate Datastore.AllocateSpace SDN.Use Sys.Audit VM.Allocate VM.Audit VM.Config.CDROM "
+         "VM.Config.Cloudinit VM.Config.CPU VM.Config.Disk VM.Config.HWType VM.Config.Memory VM.Config.Network VM.Config.Options VM.PowerMgmt " + MONITOR)
+    me = user("restore", ("/", "Restore"))
+    t = token(me[0], "agent", 0)
+    r, c = look(*t), Client(*t)
+    same("commvault: no full control", (full(r), *unknown(r)), ([], [], []))
+    same("commvault: cloud-init of 100", has(r, 100, "cloud-init"), True)
+    same("commvault: 101 on 8 only", len(ways(r, 101)), 0 if NINE else 1)
+    same("commvault: no console", c("POST", "/nodes/pve/lxc/200/termproxy")[0], 403)
+    same("commvault: no container", (ways(r, 200), ways(r, 201)), ([], []))
+    agrees("commvault", r, c)
+
+
 def monitoring():
     """On version 8, a guide for service discovery asks for VM.Audit and VM.Monitor."""
     role("Discovery", "VM.Audit " + (MONITOR or "VM.GuestAgent.Audit"))
@@ -1151,7 +1197,7 @@ def main():
     same("guest 102 is up", agent_up(102), True)
     only = sys.argv[1:]
     for case in (example, auditor, user_manager, user_manager_seeing, helpdesk, permission_editor, terraform,
-                 monitoring, pool_and_group, vm_user, vm_admin, cloud_init_by_network, hidden_guest,
+                 monitoring, tenant, customer_without_new_guests, commvault, pool_and_group, vm_user, vm_admin, cloud_init_by_network, hidden_guest,
                  container_shell, backup_user, store_admin, backup_token, copier, renewer, container_cloner,
                  cloner, agent_switched_off, other_cd, boot_menu, deleted_guest, over_its_own_guest,
                  privileged_container, tpm_and_devices, editor_of_users, hidden_group,
