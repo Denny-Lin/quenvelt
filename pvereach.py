@@ -160,7 +160,7 @@ def way(how, *needs, **extra):
 
 
 def may(rights, *privileges):
-    """True if all privileges are there. Permissions.Modify is enough to add the rest."""
+    """True if all privileges are there, or can be added with Permissions.Modify."""
     return "Permissions.Modify" in rights or set(privileges) <= rights
 
 
@@ -172,7 +172,7 @@ def full_control(api, user, rights):
     if user == "root@pam":
         return [way("this is root@pam, the built-in administrator")], []
     if "Permissions.Modify" in rights.ask("/"):
-        return [way("give itself the role Administrator on /", "Permissions.Modify on /")], []
+        return [way("give itself every right", "Permissions.Modify on /")], []
 
     me, _, token = user.partition("!")
     groups = {group["groupid"]: group for group in api.get("/access/groups")}
@@ -269,53 +269,42 @@ def vm_ways(rights, config, has_cd):
     """Ways into a virtual machine. config is None if the account may not read it."""
     ways = []
     if config is None or is_on(config.get("agent")):
-        running = "if the agent runs in the guest"
         # Proxmox VE 8 has one privilege, VM.Monitor, for all of this.
-        full = "VM.Monitor" if "VM.Monitor" in rights else AGENT + "Unrestricted"
-        if may(rights, full):
-            ways.append(
-                way("run commands as root or SYSTEM with the guest agent", full, only=running)
-            )
+        full = {"VM.Monitor", AGENT + "Unrestricted"} & rights
+        only = "if the agent runs in the guest"
+        if full:
+            how = "run commands as root or SYSTEM with the guest agent"
+            ways.append(way(how, *full, only=only))
         else:
-            if may(rights, AGENT + "FileWrite"):
-                ways.append(
-                    way(
-                        "write any file as root or SYSTEM with the guest agent",
-                        AGENT + "FileWrite",
-                        only=running,
-                    )
-                )
-            if may(rights, AGENT + "FileRead"):
-                ways.append(
-                    way(
-                        "read any file with the guest agent",
-                        AGENT + "FileRead",
-                        only=running,
-                        reads=True,
-                    )
-                )
+            if AGENT + "FileWrite" in rights:
+                how = "write any file as root or SYSTEM with the guest agent"
+                ways.append(way(how, AGENT + "FileWrite", only=only))
+            if AGENT + "FileRead" in rights:
+                how = "read any file with the guest agent"
+                ways.append(way(how, AGENT + "FileRead", only=only, reads=True))
     drives = [str(value) for value in (config or {}).values()]
     if any("cloudinit" in drive and "media=cdrom" in drive for drive in drives):
         needs = ("VM.Config.Cloudinit", "VM.PowerMgmt")
-        if may(rights, *needs):
+        if rights.issuperset(needs):
             ways.append(way("set a new password or SSH key with cloud-init and restart it", *needs))
     needs = ("VM.Config.CDROM", "VM.PowerMgmt", "VM.Console")
-    if has_cd and may(rights, *needs):
-        ways.append(
-            way("start it from another CD and open its disk", *needs, only="if it is not encrypted")
-        )
+    if has_cd and rights.issuperset(needs):
+        how = "start it from another CD and open its disk"
+        ways.append(way(how, *needs, only="if it is not encrypted"))
     return ways
 
 
 def container_ways(rights, config):
-    if (config or {}).get("cmode") == "shell":
-        if may(rights, "VM.Console"):
-            return [way("open its console, which is a root shell", "VM.Console")]
-    elif may(rights, "VM.Console", "VM.Config.Options"):
-        return [
-            way("switch its console to a root shell", "VM.Console", "VM.Config.Options"),
-        ]
-    return []
+    config = config or {}
+    if config.get("cmode") == "shell" and "VM.Console" in rights:
+        found = way("open its console, which is a root shell", "VM.Console")
+    elif rights.issuperset(("VM.Console", "VM.Config.Options")):
+        found = way("switch its console to a root shell", "VM.Console", "VM.Config.Options")
+    else:
+        return []
+    if config and not config.get("unprivileged"):
+        found["only"] = "and the container is privileged, so the node is at risk too"
+    return [found]
 
 
 def bridges(config):
@@ -333,6 +322,8 @@ def bridges(config):
 def copy_way(rights, mine, kind, config, storages, has_cd):
     """Copy the guest into a new one, which the account then owns, and open the copy."""
     new = rights.on("/vms", UNUSED_ID)
+    if "Permissions.Modify" in new:
+        return []  # then it can give itself every right on the guest as well
     target = "rootdir" if kind == "lxc" else "images"
 
     def storage_for(content):
@@ -342,7 +333,7 @@ def copy_way(rights, mine, kind, config, storages, has_cd):
             for name, storage in storages.items()
         )
 
-    if not may(new, "VM.Allocate", "VM.PowerMgmt", "VM.Console") or not storage_for(target):
+    if not new.issuperset(("VM.Allocate", "VM.PowerMgmt", "VM.Console")) or not storage_for(target):
         return []
     if kind == "lxc" and not config.get("unprivileged"):
         if not may(rights.ask("/"), "Sys.Modify"):
@@ -354,11 +345,11 @@ def copy_way(rights, mine, kind, config, storages, has_cd):
         return []
     connected = all(may(rights.ask(path), "SDN.Use") for path in bridges(config))
     common = ("VM.Allocate on a new ID", "Datastore.AllocateSpace")
-    if may(mine, "VM.Backup") and storage_for("backup"):
-        if connected or may(new, "VM.Config.Network"):
+    if "VM.Backup" in mine and storage_for("backup"):
+        if connected or "VM.Config.Network" in new:
             how = "back it up, restore it as a new guest and open that"
             return [way(how, "VM.Backup", *common)]
-    if kind != "lxc" and may(mine, "VM.Clone") and connected:
+    if kind != "lxc" and "VM.Clone" in mine and connected:
         return [way("clone it and open the clone", "VM.Clone", "SDN.Use", *common)]
     return []
 
@@ -383,12 +374,18 @@ def guest_ways(api, rights, storages):
         mine = rights.on("/vms", number)
         kind = guest.get("type")
         config = None
-        if kind and may(mine, "VM.Audit"):
+        if kind:
             try:
                 config = api.get(f"/nodes/{quote(guest['node'])}/{kind}/{number}/config")
-            except Refused:
+            except (Refused, Failure):
                 pass
-        ways = container_ways(mine, config) if kind == "lxc" else vm_ways(mine, config, has_cd)
+        ways = []
+        if "Permissions.Modify" in mine:
+            ways.append(way("give itself every right on it", "Permissions.Modify"))
+        if kind == "lxc":
+            ways += container_ways(mine, config)
+        elif not guest.get("template"):  # a template never runs, but it can be cloned
+            ways += vm_ways(mine, config, has_cd)
         if config is not None:
             ways += copy_way(rights, mine, kind, config, storages, has_cd)
         guests.append(
@@ -413,7 +410,7 @@ def read_storages(api, notes):
     for node in sorted(node["node"] for node in api.get("/nodes")):
         try:
             entries = api.get(f"/nodes/{quote(node)}/storage")
-        except Refused as error:
+        except (Refused, Failure) as error:
             notes.append(f"node {node} did not list its storages: {error}")
             continue
         for entry in entries:
@@ -438,7 +435,7 @@ def read_storages(api, notes):
                 if "iso" in storage["content"]:
                     storage["cds"] += len(api.get(base, content="iso"))
                 storage["read"] = True
-            except Refused as error:
+            except (Refused, Failure) as error:
                 notes.append(f"storage {name} on {node} was not read: {error}")
     return storages
 
@@ -508,7 +505,7 @@ def show(report):
 
     def add(ways):
         for step in ways:
-            only = f", {step['only']}" if step.get("only") else ""
+            only = f" ({step['only']})" if step.get("only") else ""
             lines.append(f"  - {step['how']}{only}")
             if step["needs"]:
                 lines.append(f"      with {', '.join(step['needs'])}")

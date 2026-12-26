@@ -161,10 +161,27 @@ class Guests(unittest.TestCase):
         run = ["run commands as root or SYSTEM with the guest agent"]
         self.assertEqual(self.ways(["VM.GuestAgent.Unrestricted"], on), run)
         self.assertEqual(self.ways(["VM.Monitor"], on), run)
-        self.assertEqual(self.ways([ADMIN], on), run)
+        self.assertEqual(self.ways([ADMIN], on), ["give itself every right on it"])
         self.assertEqual(self.ways(["VM.GuestAgent.Unrestricted"], {}), [])
         self.assertEqual(len(self.ways(["VM.GuestAgent.FileWrite", "VM.GuestAgent.FileRead"], on)), 2)
         self.assertEqual(self.ways(["VM.GuestAgent.Audit"], on), [])
+
+    def test_a_template_never_runs(self):
+        config = {"agent": 1, "ide2": "disks:vm-100-cloudinit,media=cdrom"}
+        privs = ["VM.Audit", "VM.GuestAgent.Unrestricted", "VM.Config.Cloudinit", "VM.PowerMgmt"]
+        fake = Fake(
+            {"/vms/100": privs},
+            answers={
+                "/cluster/resources": [guest(100, template=1)],
+                "/nodes/one/qemu/100/config": config,
+            },
+        )
+        self.assertEqual(pvereach.guest_ways(fake, pvereach.Rights(fake), {})[0]["ways"], [])
+
+    def test_a_guest_that_cannot_be_read(self):
+        fake = Fake({"/vms/100": ["VM.GuestAgent.Unrestricted"]})
+        found = pvereach.guest_ways(fake, pvereach.Rights(fake), {})
+        self.assertEqual((found[0]["id"], len(found[0]["ways"])), (100, 1))
 
     def test_settings(self):
         for text in ("1", "enabled=1", "1,type=virtio", "type=virtio,enabled=1"):
@@ -190,6 +207,9 @@ class Guests(unittest.TestCase):
         self.assertEqual(self.ways(["VM.Console"], {}, "lxc"), [])
         self.assertEqual(len(self.ways(["VM.Console"], {"cmode": "shell"}, "lxc")), 1)
         self.assertEqual(len(self.ways(["VM.Console", "VM.Config.Options"], {}, "lxc")), 1)
+        for value, risk in ((1, False), (0, True)):
+            found = pvereach.container_ways({"VM.Console"}, {"cmode": "shell", "unprivileged": value})
+            self.assertEqual("only" in found[0], risk)
 
     def test_copy(self):
         storages = {
