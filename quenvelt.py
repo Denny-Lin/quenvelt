@@ -30,18 +30,25 @@ AGENT = "VM.GuestAgent."
 RESTORE_SETS_PASSWORD = (9, 2, 31)  # pve-container 6.1.16
 FOREIGN_TOKENS_REFUSED = (9, 2, 31)  # libpve-access-control 9.2.1
 CLOUD_INIT_HAS_ITS_OWN_RIGHT = (9, 2, 29)  # qemu-server 9.2.11
+MIGRATION_NEEDS_MORE = (9, 2, 31)  # qemu-server 9.2.13 and pve-container 6.1.15
+START_COMMAND = (9, 1, 12)  # pve-container 6.0.15
+CARD_WITHOUT_BRIDGE = (9, 1, 13)  # qemu-server 9.0.25
 # What opens a copy. Who holds Permissions.Modify on it can give itself all of this.
 GUEST_RIGHTS = {
     AGENT + "Unrestricted",
     "VM.Allocate",
     "VM.Clone",
+    "VM.Config.CDROM",
     "VM.Config.Cloudinit",
     "VM.Config.Disk",
+    "VM.Config.HWType",
     "VM.Config.Network",
     "VM.Config.Options",
     "VM.Console",
     "VM.PowerMgmt",
 }
+LATER = "after its next restart"
+COPIES_SNAPSHOTS = "if its storage can copy a snapshot, which ZFS cannot"
 
 
 class Failure(Exception):
@@ -563,6 +570,20 @@ def is_on(setting):
     return False
 
 
+def is_cd(value):
+    """Is this drive a CD drive? The one for cloud-init does not count."""
+    return "media=cdrom" in str(value) and "cloudinit" not in str(value)
+
+
+def starts_from_cd(config):
+    """True if a virtual machine tries its CD drive before its disks."""
+    boot = str(config.get("boot", ""))
+    first = re.search(r"order=([a-z]+\d+)", boot)
+    if first:
+        return is_cd(config.get(first[1]))
+    return bool(re.match("(legacy=)?d", boot))
+
+
 def vm_ways(rights, config, cd, version):
     """Ways into a virtual machine. config is None if the account may not read it."""
     ways, switch, only = [], [], "if the agent runs in the guest and allows it"
@@ -585,20 +606,27 @@ def vm_ways(rights, config, cd, version):
                 ways.append(way(how, AGENT + "FileRead", *switch, only=only, reads=True))
     drives = [str(value) for value in (config or {}).values()]
     if any("cloudinit" in drive and "media=cdrom" in drive for drive in drives):
-        how = "set a new password or SSH key with cloud-init and restart it"
-        if rights.issuperset(("VM.Config.Cloudinit", "VM.PowerMgmt")):
-            ways.append(way(how, "VM.Config.Cloudinit", "VM.PowerMgmt"))
-        elif rights.issuperset(("VM.Config.Network", "VM.PowerMgmt")):
-            if version < CLOUD_INIT_HAS_ITS_OWN_RIGHT:
-                only = "with qemu-server older than 9.2.11" if version >= (9,) else None
-                ways.append(way(how, "VM.Config.Network", "VM.PowerMgmt", only=only))
-    needs = ("VM.Config.CDROM", "VM.PowerMgmt", "VM.Console")
+        how, more, later = "set a new password or SSH key with cloud-init", [], LATER
+        if "VM.PowerMgmt" in rights:
+            how, more, later = how + " and restart it", ["VM.PowerMgmt"], None
+        if "VM.Config.Cloudinit" in rights:
+            ways.append(way(how, "VM.Config.Cloudinit", *more, only=later))
+        elif "VM.Config.Network" in rights and version < CLOUD_INIT_HAS_ITS_OWN_RIGHT:
+            only = "with qemu-server older than 9.2.11" if version >= (9,) else None
+            ways.append(way(how, "VM.Config.Network", *more, only=also(only, later)))
+    needs = ["VM.Config.CDROM", "VM.PowerMgmt"]
     if cd and rights.issuperset(needs):
         images, own = cd
         only = "if its disk is not encrypted"
-        if not own:
-            only += " and one of the CD images starts a system"
-        ways.append(way("start it from another CD and open its disk", *needs, *images, only=only))
+        order = [] if starts_from_cd(config or {}) else ["VM.Config.Disk"]
+        if "VM.Console" in rights:  # there it can choose the CD in the boot menu
+            if not own:
+                only += " and one of the CD images starts a system"
+            how = "start it from another CD and open its disk"
+            ways.append(way(how, *needs, "VM.Console", *images, only=only))
+        elif own and rights.issuperset(order):
+            how = "upload a CD image that opens the disk by itself and start it from that"
+            ways.append(way(how, *needs, *order, *images, only=only))
     system = str((config or {}).get("ostype", "other"))
     if "VM.Console" in rights and re.match("l|other", system):
         only = "if neither its boot menu nor its disk has a password"
@@ -614,22 +642,24 @@ def vm_ways(rights, config, cd, version):
     return ways
 
 
-def container_ways(rights, config):
-    """Ways to a root shell on the console of a container."""
-    config = config or {}
-    if "VM.Console" not in rights:
+def container_ways(rights, config, version):
+    """Ways to become root in a container."""
+    if "VM.Console" in rights and (config or {}).get("cmode") == "shell":
+        return [way("open its console, which is a root shell", "VM.Console")]
+    if "VM.Config.Options" not in rights:
         return []
-    if config.get("cmode") == "shell":
-        found = way("open its console, which is a root shell", "VM.Console")
-    elif "VM.Config.Options" in rights:
-        how, needs = "switch its console to a root shell", ["VM.Console", "VM.Config.Options"]
-        if "VM.PowerMgmt" in rights:
-            found = way(how + " and restart it", *needs, "VM.PowerMgmt")
-        else:
-            found = way(how, *needs, only="after its next restart")
+    needs, only = ["VM.Config.Options"], None
+    if "VM.Console" in rights:
+        how, needs = "switch its console to a root shell", ["VM.Console", *needs]
+    elif version >= (9,):
+        how = "give it another start command, which runs as root,"
+        if version < START_COMMAND:
+            only = "with pve-container 6.0.15 or later"
     else:
         return []
-    return [found]
+    if "VM.PowerMgmt" in rights:
+        return [way(how + " and restart it", *needs, "VM.PowerMgmt", only=only)]
+    return [way(how.rstrip(","), *needs, only=also(only, LATER))]
 
 
 def networks(config):
@@ -687,6 +717,10 @@ class Guests:
         self.version, self.notes = version, notes
         self.targets = {}
         self.zones = self.find_zones()
+        try:
+            self.replicated = {str(job["guest"]) for job in api.get("/cluster/replication")}
+        except Refused:
+            self.replicated = set()
         # A new guest gets the rights of /vms, and those of the pool that it is made in.
         others = rights.ask(f"/vms/{UNUSED_ID}")
         self.places = [("a new guest", others, "VM.Allocate", None)]
@@ -744,13 +778,15 @@ class Guests:
             return None
         needs = []
         for name, tag, trunks in networks(config):
-            if not name and self.version >= (9,):
+            if not name:  # older versions allow this only for root
+                if self.version < CARD_WITHOUT_BRIDGE:
+                    return None
                 continue
             path = f"/sdn/zones/{self.zones.get(name, 'localnetwork')}/{name}"
-            if not name:  # version 8 looks for this name in all zones
-                path, tag, trunks = "/sdn/zones", None, None
             if trunks:
-                trunks = f"{tag or 1};{trunks}"  # without a tag, the server takes VLAN 1
+                # Without a tag, version 9 takes VLAN 1.
+                untagged = tag or ("1" if self.version >= (9,) else "")
+                trunks = ";".join(filter(None, (untagged, trunks)))
                 each = [self.rights.on(path, vlan) for vlan in vlans(trunks)]
                 right = held(set.intersection(*each), "SDN.Use", f"{path}/{trunks}")
             else:
@@ -795,18 +831,24 @@ class Guests:
         return None if needs is None else (needs, [], unsure)
 
     def devices(self, config):
-        """What it takes to copy the devices of the node that a guest uses, or None."""
-        needs = []
-        for name, value in config.items():
+        """What it takes to copy the devices of the node that a guest uses, or None.
+
+        The rights on them, and the settings that replace the others in a restore.
+        """
+        needs, settings = [], []
+        for name, value in sorted(config.items()):
             kind = re.fullmatch(r"(usb|hostpci|virtiofs|rng)\d+", name)
             if not kind:
                 continue
             parts = dict(part.rpartition("=")[::2] for part in str(value).split(","))
             first = parts.get("")  # the one value that may stand without its name
-            path = None
-            if kind[1] == "usb" and parts.get("host", first or "").lower() == "spice":
-                continue
+            path = other = None
+            if kind[1] == "usb":
+                other = "spice"
+                if parts.get("host", first or "").lower() == other:
+                    continue
             if kind[1] == "rng":
+                other = "/dev/urandom"
                 if parts.get("source", first) != "/dev/hwrng":
                     continue
                 path = "/mapping/hwrng"
@@ -815,10 +857,13 @@ class Guests:
             elif "mapping" in parts:
                 path = f"/mapping/{'usb' if kind[1] == 'usb' else 'pci'}/{parts['mapping']}"
             right = path and held(self.rights.ask(path), "Mapping.Use", path)
-            if not right:
+            if right:
+                needs.append(right)
+            elif other:
+                settings.append(f"{name}={other}")
+            else:
                 return None
-            needs.append(right)
-        return needs
+        return needs, settings
 
     def sources(self, guest, config, mine):
         """How it can get a copy: words, needs, a condition, nodes, and is it a restore."""
@@ -852,7 +897,7 @@ class Guests:
                 clone.append(held(self.rights.ask(path), "Mapping.Use", path))
             state = config.get("vmstatestorage")
             if state:
-                space = self.rights.on("/storage", state)
+                space = self.rights.ask(f"/storage/{state}")
                 clone.append(held(space, "Datastore.AllocateSpace", f"/storage/{state}"))
             if any(re.match(r"(file=)?cdrom(,|$)", str(value)) for value in config.values()):
                 clone.append(held(self.rights.ask("/"), "Sys.Console", "/"))  # the real drive
@@ -864,8 +909,11 @@ class Guests:
             elif "VM.PowerMgmt" in mine:
                 yield "stop it, clone it", [*clone, "VM.PowerMgmt"], None, {node}, False
             elif "VM.Snapshot" in mine:
-                only = "if its storage can make snapshots"
-                yield "clone a snapshot of it", [*clone, "VM.Snapshot"], only, {node}, False
+                needs = [*clone, "VM.Snapshot"]
+                yield "clone a snapshot of it", needs, COPIES_SNAPSHOTS, {node}, False
+            elif config.get("parent"):
+                how = f"clone its snapshot {config['parent']}"
+                yield how, clone, COPIES_SNAPSHOTS, {node}, False
             else:
                 yield "clone it", clone, "once somebody stops it", {node}, False
 
@@ -875,43 +923,53 @@ class Guests:
         With replace, this is not a new guest but another one that it already controls.
         """
         home, kind, template = guest.get("node"), guest["type"], guest.get("template")
-        devices = [] if kind == "lxc" else self.devices(config or {})
-        if devices is None:
+        found = ([], []) if kind == "lxc" else self.devices(config or {})
+        if found is None:
             return []
+        devices, others = found
         sources, missing = list(self.sources(guest, config, mine)), list(left_out(config or {}))
         if template:
             sources.sort(key=lambda source: source[-1])  # to clone it is easier
         if missing:  # and a clone has everything
             sources.sort(key=lambda source: source[-1] or source[2] is not None)
         for how, needs, only, nodes, restored in sources:
+            if others and not restored:
+                continue
             if restored and missing:
                 how += f" without {' and '.join(missing)}"
-            extra, last = [], "open that"
-            if template and restored:
-                # The backup of a template becomes a template again, which never runs.
-                if kind == "qemu":
-                    how += " with template=0"
-                    extra = ["VM.Allocate" if self.version >= (9,) else "VM.Config.Options"]
-                elif replace:
+            extra, last, settings = ["VM.Config.HWType"] if others else [], "open that", others
+            turned = template and restored and kind == "qemu"
+            if turned:  # the backup of a template becomes a template again, which never runs
+                settings = [*others, "template=0"]
+                extra.append("VM.Allocate" if self.version >= (9,) else "VM.Config.Options")
+            elif template and restored:
+                if replace:
                     continue
-                else:
-                    extra, last = ["VM.Clone"], "open a clone of that"
+                extra, last = ["VM.Clone"], "open a clone of that"
+            if settings:
+                how += f" with {' and '.join(settings)}"
             for node in sorted(nodes, key=lambda node: (node != home, node)):
                 disks = ("rootdir", "ct-vol") if kind == "lxc" else ("images", "vm-vol")
                 target = storage_for(self.storages, node, *disks)
                 if not target:
                     continue
-                places = [(f"as {place}", place, *more) for place, *more in self.places]
+                places = [(f"as {place}", place, *more, False) for place, *more in self.places]
                 if replace:
                     places = [
-                        (f"over {place}, which is then lost,", place, *more, None)
+                        (f"over {place}, which is then lost,", place, *more)
                         for place, *more in self.targets.get((kind, node), [])
                         if restored and place != f"guest {guest['vmid']}"
                     ]
-                for words, place, rights, right, known in places:
-                    found = self.open_copy(rights, [right, *extra], config, node, kind, restored)
+                for words, place, rights, right, known, stop in places:
+                    first = [right, *extra, *(["VM.PowerMgmt"] if stop else [])]
+                    found = self.open_copy(rights, first, config, node, kind, restored)
                     if found:
                         inside, more, condition = found
+                        if turned and self.version >= (9,) and not {
+                            "VM.Config.Options",
+                            "Permissions.Modify",
+                        } & rights:
+                            known = also(known, "with qemu-server 9.2.25 or later")
                         condition = also(known, condition)
                         needs = [*needs, target, *devices, *more, f"{', '.join(inside)} on {place}"]
                         how = f"{how} {words} and {last}"
@@ -923,39 +981,34 @@ class Guests:
         every = "Permissions.Modify" in rights
         if every:
             rights = rights | GUEST_RIGHTS
-        starts = restored and self.version < (9,)  # a restore may start it without this right
+        # On version 8, a restore may start the copy without this right.
+        starts = restored and self.version < (9,) and "VM.PowerMgmt" not in first
         if starts:
             rights = rights | {"VM.PowerMgmt"}
         network = self.reach(config, rights, restored)
         if network is None:
             return None
         more, change, unsure = network
-        inside, only = [*first, "VM.PowerMgmt", *change], None
+        inside = [*first, "VM.PowerMgmt", *change]
         if kind == "lxc":
-            inside.append("VM.Console")
             if has_folder(config or {}):
                 inside.append("VM.Config.Disk")  # to leave out the folders of the node
-            if (config or {}).get("cmode") != "shell":
-                if "VM.Config.Options" in rights:
-                    inside.append("VM.Config.Options")
-                elif restored and self.version >= (9,) and takes_password(config or {}):
-                    only = self.new_password()
-                else:
-                    return None
+            found = container_ways(rights, config, self.version)
+            if not found and restored and self.version >= (9,) and takes_password(config or {}):
+                found = [way("log in", "VM.Console", only=self.new_password())]
         else:
             found = vm_ways(rights, config, cd_for(self.storages, node), self.version)
             found = [step for step in found if not step.get("reads")]
-            if not found:
-                return None
-            step = min(found, key=lambda step: "only" in step)  # best without a condition
-            inside += [need for need in step["needs"] if " on " not in need]
-            more = more + [need for need in step["needs"] if " on " in need]
-            only = step.get("only")
+        if not found:
+            return None
+        step = min(found, key=lambda step: "only" in step)  # best without a condition
+        inside += [need for need in step["needs"] if " on " not in need]
+        more = more + [need for need in step["needs"] if " on " in need]
         if not rights.issuperset(inside):
             return None
         if starts:
             inside = [need for need in inside if need != "VM.PowerMgmt"]
-        only = also(unsure, only)
+        only = also(unsure, step.get("only"))
         return ["Permissions.Modify"] if every else list(dict.fromkeys(inside)), more, only
 
     def new_password(self):
@@ -990,6 +1043,41 @@ class Guests:
             how += f", which deletes {' and '.join(lost)}"
         only = also(unsure, self.new_password())
         return [way(how, *needs, *change, backup, disk, *nets, only=only)]
+
+    def migrate_ways(self, guest, config, mine):
+        """Send the guest to another cluster, where the account may do everything."""
+        kind, number = guest["type"], str(guest["vmid"])
+        if "VM.Migrate" not in mine or config is None or "parent" in config:
+            return []
+        if guest.get("template") or guest.get("hastate") or number in self.replicated:
+            return []
+        needs, more, only = ["VM.Migrate"], [], None
+        for name, value in config.items():
+            value = str(value)
+            if re.fullmatch(r"(usb|hostpci|virtiofs|serial|parallel)\d+", name):
+                if not re.match("socket|(host=)?spice", value):
+                    return []
+            if re.fullmatch(r"(mp|unused|scsi|sata|ide|virtio)\d+|rootfs", name):
+                # A clone that shares its disk with a template has the name of both.
+                if re.match(r"(volume=|file=)?(/|cdrom(,|$))|.*base(vol)?-\d+-[^/,]+/", value):
+                    return []
+                if is_cd(value) and not value.startswith("none"):
+                    needs.append("VM.Config.CDROM")  # to take out the CD first
+        if self.version >= (9,):
+            more = ["VM.Audit", "VM.Config.Disk"]
+            if {"cicustom", "cipassword"} & set(config):
+                more.append("VM.Config.Cloudinit")
+            if self.version < MIGRATION_NEEDS_MORE and not mine.issuperset(more):
+                old = "pve-container older than 6.1.15"
+                only = f"with {old if kind == 'lxc' else 'qemu-server older than 9.2.13'}"
+                more = []
+        if not mine.issuperset([*needs, *more]):
+            return []
+        how = "migrate it to a Proxmox VE that you control"
+        if guest.get("status") == "running":
+            how += ", which stops it here,"
+        only = also("if the node can connect to that one", only)
+        return [way(how + " and open it there", *needs, *more, only=only)]
 
     def move_ways(self, guest, config, mine):
         """Move the guest into a pool where the account may do more."""
@@ -1026,7 +1114,7 @@ class Guests:
             cd = cd_for(self.storages, None)
             for name, found in (
                 ("virtual machine", vm_ways(mine, None, cd, self.version)),
-                ("container", container_ways(mine, None)),
+                ("container", container_ways(mine, None, self.version)),
             ):
                 for step in found:
                     step["only"] = also(f"if it is a {name}", step.get("only"))
@@ -1035,15 +1123,17 @@ class Guests:
         # A template never runs, but it can be cloned. Of a deleted guest, only backups are left.
         if not template and guest.get("status") != "deleted":
             if kind == "lxc":
-                found = container_ways(mine, config) or self.overwrite_ways(guest, config, mine)
+                found = container_ways(mine, config, self.version)
+                found = found or self.overwrite_ways(guest, config, mine)
             else:
                 cd = cd_for(self.storages, guest.get("node"))
                 found = vm_ways(mine, config, cd, self.version)
             if guest.get("status") == "stopped" and "VM.PowerMgmt" not in mine:
                 for step in found:
-                    step["only"] = also(step.get("only"), "once somebody starts it")
+                    only = step.get("only", "").removesuffix(LATER).removesuffix(" and ")
+                    step["only"] = also(only, "once somebody starts it")
             ways += found
-        ways += self.copy_ways(guest, config, mine, False)
+        ways += self.copy_ways(guest, config, mine, False) or self.migrate_ways(guest, config, mine)
         if all(step.get("reads") for step in ways) and not moved:
             ways += self.move_ways(guest, config, mine)
         if all(step.get("reads") for step in ways) and not moved:
@@ -1095,11 +1185,18 @@ class Guests:
             guests.append((guest, config, mine))
             right = next((r for r in ("VM.Allocate", "VM.Backup") if held(mine, r)), None)
             if config is not None and right and not guest.get("template"):
-                # One of the guests with the same rights is enough.
-                same = (guest["type"], guest["node"], frozenset(mine))
+                # One of the guests with the same rights is enough. It has to be off. Version 9
+                # always asks for the right to start it, which is the one to stop it as well.
+                runs = guest.get("status") == "running" and self.version < (9,)
+                stop = runs and "VM.PowerMgmt" in mine
+                known = f"once somebody stops {number}" if runs and not stop else None
+                same = (guest["type"], guest["node"], frozenset(mine), known is None)
                 if not is_on(config.get("protection")) and same not in seen:
                     seen.add(same)
-                    self.targets.setdefault(same[:2], []).append((f"guest {number}", mine, right))
+                    target = (f"guest {number}", mine, right, known, stop)
+                    self.targets.setdefault(same[:2], []).append(target)
+        for targets in self.targets.values():
+            targets.sort(key=lambda target: target[3] is not None)
         for error, numbers in unread.items():
             self.notes.append(
                 f"the settings of {', '.join(numbers)} were not read, "
