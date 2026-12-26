@@ -708,7 +708,7 @@ class Guests:
             if number in seen:
                 try:
                     node, kind = quote(guest["node"]), guest["type"]
-                    config = self.api.get(f"/nodes/{node}/{kind}/{number}/config")
+                    config = self.api.get(f"/nodes/{node}/{kind}/{number}/config", current=1)
                 except (Refused, Failure) as error:
                     unread.setdefault(str(error), []).append(number)
             guests.append(
