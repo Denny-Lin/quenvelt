@@ -28,13 +28,10 @@ AGENT = "VM.GuestAgent."
 RESTORE_SETS_PASSWORD = (9, 2, 32)  # pve-container 6.1.16
 FOREIGN_TOKENS_REFUSED = (9, 2, 33)  # libpve-access-control 9.2.1
 CLOUD_INIT_HAS_ITS_OWN_RIGHT = (9, 2, 38)  # qemu-server 9.2.11
-# Who holds Permissions.Modify on a guest can give itself these as well.
+# What opens a copy. Who holds Permissions.Modify on it can give itself all of this.
 GUEST_RIGHTS = {
+    AGENT + "Unrestricted",
     "VM.Allocate",
-    "VM.Audit",
-    "VM.Backup",
-    "VM.Clone",
-    "VM.Config.CDROM",
     "VM.Config.Cloudinit",
     "VM.Config.Disk",
     "VM.Config.Network",
@@ -285,9 +282,20 @@ def full_control(api, user, rights, version):
             (right for name, right in editable.items() if account in groups[name]), None
         )
 
+    accounts = {account["userid"]: account for account in api.get("/access/users")}
+
+    def switched_off(name):
+        """What to do first if the account is disabled or expired."""
+        account = accounts.get(name, {})
+        expired = 0 < int(account.get("expire") or 0) < time.time()
+        if expired or not int(account.get("enable", 1)):
+            return "the account is switched off, but it can switch it on"
+        return None
+
     if over("root@pam"):
         if version < (9,):
-            return [way("make an API token for root@pam", over("root@pam"))], maybe
+            only = switched_off("root@pam")
+            return [way("make an API token for root@pam", over("root@pam"), only=only)], maybe
         if version < FOREIGN_TOKENS_REFUSED:
             maybe["tokens"].append("root@pam")
 
@@ -340,15 +348,16 @@ def full_control(api, user, rights, version):
         if not (listing | {"Group.Allocate"}) & rights.ask(f"{top}/not-in-use"):
             maybe["groups"].append("*")
 
-    for account in api.get("/access/users"):
-        name = account["userid"]
+    for name in accounts:
         realm, right = name.rpartition("@")[2], over(name)
         if not right or name == "root@pam" or (name == me and not limited):
             continue
         if version < (9,):
-            step = way(f"make an API token for {name}", right)
+            step = way(f"make an API token for {name}", right, only=switched_off(name))
         elif not token and realm in realms:
-            step = way(f"set a new password for {name}", right, realms[realm])
+            step = way(
+                f"set a new password for {name}", right, realms[realm], only=switched_off(name)
+            )
         elif version < FOREIGN_TOKENS_REFUSED:
             step = None
         else:
@@ -363,11 +372,8 @@ def full_control(api, user, rights, version):
             maybe["users"].append(name)
         else:
             step["how"] += ", who can do everything"
-            expired = 0 < int(account.get("expire") or 0) < time.time()
-            if expired or not int(account.get("enable", 1)):
-                step["only"] = "the account is switched off, but it can switch it on"
             ways.append(step)
-    if everyone and realms and not token and not sees and not listing & rights.ask(top):
+    if everyone and realms and not token and not listing & rights.ask(top):
         maybe["users"].append("*")
     return ways, maybe
 
@@ -606,10 +612,10 @@ class Guests:
         """What it takes to put a copy on another network than the original."""
         if self.version >= (9,):
             return []  # it may have none at all
-        for path, privileges in sorted(self.rights.known.items()):
-            if re.match(r"/sdn/zones/[^/]+/.", path) and held(privileges, "SDN.Use"):
-                return [held(privileges, "SDN.Use", path)]
-        return None
+        paths = {path for path in self.rights.known if re.match(r"/sdn/zones/[^/]+/.", path)}
+        paths |= {f"/sdn/zones/{zone}/{name}" for name, zone in self.zones.items()}
+        rights = (held(self.rights.ask(path), "SDN.Use", path) for path in sorted(paths))
+        return next(([right] for right in rights if right), None)
 
     def devices(self, config):
         """What it takes to copy the devices of the node that a guest uses, or None."""
@@ -640,8 +646,8 @@ class Guests:
     def sources(self, guest, config, mine):
         """How it can get a copy: words, needs, a condition, nodes, and is it a restore."""
         number, node = str(guest["vmid"]), guest.get("node")
-        template, running = guest.get("template"), guest.get("status") == "running"
-        if not template and "VM.Backup" in mine:
+        template, status = guest.get("template"), guest.get("status")
+        if not template and status != "deleted" and "VM.Backup" in mine:
             for storage, right in storages_for(self.storages, node, "backup"):
                 nodes = storage["nodes"] if storage["shared"] else {node}
                 yield "back it up, restore it", ["VM.Backup", right], None, nodes, True
@@ -662,7 +668,8 @@ class Guests:
                 for name, value in config.items()
             ):
                 return
-            if not running or template or not (guest["type"] == "lxc" or "tpmstate0" in config):
+            blocks = guest["type"] == "lxc" or "tpmstate0" in config
+            if status != "running" or template or not blocks:
                 yield "clone it", ["VM.Clone"], None, {node}, False
             elif "VM.PowerMgmt" in mine:
                 yield "stop it, clone it", ["VM.Clone", "VM.PowerMgmt"], None, {node}, False
@@ -707,7 +714,7 @@ class Guests:
         """The privileges on the copy that open it, other rights, and a condition."""
         every = "Permissions.Modify" in rights
         if every:
-            rights = rights | GUEST_RIGHTS | {AGENT + "Unrestricted"}
+            rights = rights | GUEST_RIGHTS
         inside, more, only = [right, "VM.PowerMgmt"], self.connected(config), None
         if more is None:  # then the copy needs another network, or none
             more = self.other_network()
@@ -716,7 +723,7 @@ class Guests:
             inside.append("VM.Config.Network")
         if kind == "lxc":
             inside.append("VM.Console")
-            if restored and has_folder(config or {}):
+            if has_folder(config or {}):
                 inside.append("VM.Config.Disk")  # to leave out the folders of the node
             if (config or {}).get("cmode") != "shell":
                 if "VM.Config.Options" in rights:
@@ -726,14 +733,14 @@ class Guests:
                 else:
                     return None
         else:
-            for step in vm_ways(rights, config, cd_for(self.storages, node), self.version):
-                if not step.get("reads"):
-                    inside += [need for need in step["needs"] if " on " not in need]
-                    more = more + [need for need in step["needs"] if " on " in need]
-                    only = step.get("only")
-                    break
-            else:
+            found = vm_ways(rights, config, cd_for(self.storages, node), self.version)
+            found = [step for step in found if not step.get("reads")]
+            if not found:
                 return None
+            step = min(found, key=lambda step: "only" in step)  # best without a condition
+            inside += [need for need in step["needs"] if " on " not in need]
+            more = more + [need for need in step["needs"] if " on " in need]
+            only = step.get("only")
         if not rights.issuperset(inside):
             return None
         return ["Permissions.Modify"] if every else list(dict.fromkeys(inside)), more, only
@@ -750,9 +757,9 @@ class Guests:
     def overwrite_ways(self, guest, config, mine):
         """Restore a container over itself, which sets a new root password."""
         needs = ["VM.Backup", "VM.PowerMgmt", "VM.Console"]
-        if config is not None and has_folder(config):
+        if has_folder(config or {}):
             needs.append("VM.Config.Disk")  # to leave out the folders of the node
-        if self.version < (9,) or config is None or not mine.issuperset(needs):
+        if self.version < (9,) or not mine.issuperset(needs):
             return []
         needed = (
             storage_for(self.storages, guest.get("node"), "backup"),
@@ -808,11 +815,10 @@ class Guests:
                     about = {"vmid": item["vmid"], "type": backup_kind(item), "node": item["node"]}
                     listed.setdefault(str(item["vmid"]), {**about, "visible": False})
         # A right on one guest does not include seeing its name.
-        for path in list(self.rights.known):
-            number = path[len("/vms/"):]
-            if path.startswith("/vms/") and number.isdigit() and number != UNUSED_ID:
-                if self.rights.known[path]:
-                    listed.setdefault(number, {"vmid": int(number), "visible": False})
+        for path, privileges in self.rights.known.items():
+            found = re.fullmatch(r"/vms/(\d+)", path)
+            if found and found[1] != UNUSED_ID and privileges:
+                listed.setdefault(found[1], {"vmid": int(found[1]), "visible": False})
         return listed
 
     def is_free(self, number):
