@@ -82,17 +82,20 @@ the answer can be `MAYBE`, with the names of the groups and users that it can ta
 |---|---|
 | run commands or set a password with the guest agent | `VM.GuestAgent.Unrestricted`, on Proxmox VE 8 `VM.Monitor`. If the agent is off, also `VM.Config.Options` and `VM.PowerMgmt` |
 | write or read files with the guest agent, on Proxmox VE 9 | `VM.GuestAgent.FileWrite` or `VM.GuestAgent.FileRead`, and the same if the agent is off |
-| set a new password or SSH key with cloud-init | `VM.Config.Cloudinit` and `VM.PowerMgmt`. Before qemu-server 9.2.11, `VM.Config.Network` instead of the first is enough |
+| set a new password or SSH key with cloud-init | `VM.Config.Cloudinit`. Before qemu-server 9.2.11, `VM.Config.Network` is enough. `VM.PowerMgmt` to restart the guest, or it works after the next restart |
 | start a virtual machine from another CD | `VM.Config.CDROM`, `VM.PowerMgmt`, `VM.Console`, and `Datastore.Audit` or `Datastore.AllocateSpace` on a storage with a CD image. With `Datastore.AllocateTemplate` as well, it can bring its own |
+| start a virtual machine from a CD image that works without a console | `VM.Config.CDROM`, `VM.Config.Disk` for the boot order, `VM.PowerMgmt`, and `Datastore.AllocateTemplate` with one of the two rights above on a storage for CD images |
 | restart a virtual machine and start a root shell from its boot menu | `VM.Console` and `VM.PowerMgmt`. Works on many Linux guests, because few boot menus have a password. `VM.Console` alone is enough if the guest restarts on Ctrl+Alt+Del |
 | turn the console of a container into a root shell | `VM.Console`, `VM.Config.Options` and `VM.PowerMgmt` |
+| give a container another start command, which runs as root | `VM.Config.Options` and `VM.PowerMgmt`, on Proxmox VE 9 since pve-container 6.0.15 |
 | move the guest into a pool where the account may do more | `VM.Allocate` on the guest, and `Pool.Allocate` on this pool and on the one that the guest is in |
 | restore a container over itself with a new root password | `VM.Backup`, `VM.PowerMgmt` and `VM.Console`, only on Proxmox VE 9. This deletes its snapshots and everything that is not in the backup |
+| migrate the guest to a Proxmox VE that you control | `VM.Migrate`. On Proxmox VE 9 also `VM.Audit` and `VM.Config.Disk`, since qemu-server 9.2.13 and pve-container 6.1.15 |
 | copy the guest and open the copy | `VM.Clone`, or `VM.Backup`, on the guest |
 | open an existing backup as a new guest, also of a guest that is deleted | `VM.Backup` on the old guest, or `Datastore.Allocate` on the storage with the backup |
 | restore a backup over another guest that the account controls, whose data is then lost | the same, and `VM.Allocate` or `VM.Backup` on that guest |
 
-The last four also need:
+The last three and a restore of a container over itself also need:
 
 - `Datastore.AllocateSpace` on a storage for the disks, and on the one with the backup, unless the
   account has `Datastore.Allocate` there
@@ -101,14 +104,16 @@ The last four also need:
 - for a new guest, `VM.Allocate` and whatever opens it, on `/vms` or in a pool. `VM.PowerMgmt` to
   start it, but not for a restore on Proxmox VE 8
 - `Mapping.Use` on every mapped device of the guest, and for a clone also on its CPU model if the
-  cluster has its own
+  cluster has its own. With `VM.Config.HWType` on the copy, a restore can replace USB devices and
+  the random number generator of the node
 - `VM.Config.Disk` on the copy of a container that uses folders of the node, to leave them out
 
 `without mp0` after a way means that the backup does not have this disk. Mount points of
 containers are left out unless somebody ticked "Backup" for them.
 
-If you try a restore: a container that is not an unprivileged one needs `unprivileged=1`, and over
-another guest you need `force=1`, on current versions also `allow-identity-mismatch=1`.
+If you try a restore: a new container needs `unprivileged=1` if the old one is not unprivileged.
+Over a guest you need `force=1`, and over another one on current versions also
+`allow-identity-mismatch=1`.
 
 A guest that it can only read files from, with `VM.GuestAgent.FileRead`, is in a list of its own.
 
@@ -117,7 +122,7 @@ A guest that it can only read files from, with `VM.GuestAgent.FileRead`, is in a
 | Way | Privileges |
 |---|---|
 | delete a backup | `VM.Backup` on the guest and `Datastore.AllocateSpace` on the storage |
-| delete all but the newest backup of every guest | `Datastore.Allocate` on the storage |
+| delete all but the newest backup of every guest, and those that belong to no guest | `Datastore.Allocate` on the storage |
 
 Both also allow it to remove the protection of a protected backup, and to read single files out
 of the backups in a Proxmox Backup Server storage.
@@ -149,14 +154,16 @@ again.
   Words in brackets after a way say what else has to be true.
   The agent of Red Hat Enterprise Linux and its relatives allows setting a password, but no
   commands and files, unless somebody changed that.
-- Holes in old versions of Proxmox VE. It knows the rules of version 8.4 and 9.3, and three
-  rules that changed shortly before 9.3. Then it names the package that has to be older or newer.
+- Holes in old versions of Proxmox VE. It knows the rules of version 8.4 and 9.3. Where a rule
+  changed during version 9, it names the package that has to be older or newer.
   It takes the version of the node that you name for all nodes of the cluster.
 - What the backup server allows. It has permissions of its own.
 - Rights that a `NoAccess` on `/vms` or on a single VLAN takes away again. Proxmox VE does not say
   so in the permissions, and the rights of a pool then do not count.
-- What an account can do with rights on nodes and storages, such as `Sys.Modify` or
-  `Datastore.Allocate` on all of `/storage`.
+- What an account can do with rights on nodes, storages and mappings, such as `Sys.Modify`,
+  `Datastore.Allocate` on all of `/storage`, or `Mapping.Modify`, which can open folders of a node
+  to a guest.
+- That a template can be turned back into a normal guest and started. It only looks for copies.
 - Ways over a realm, such as an LDAP server that the account can change, over the disk of one
   guest in another guest, over the network that a guest starts from, and over devices of the
   node that a guest uses.
