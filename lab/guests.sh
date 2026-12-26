@@ -2,6 +2,8 @@
 set -euxo pipefail
 uname -r; pveversion -v | head -20
 for _ in $(seq 30); do pvesh get /version >/dev/null 2>&1 && break; sleep 2; done
+ip -br address; systemctl is-active networking || true
+[ -d /sys/class/net/vmbr0 ] || ifup vmbr0
 pvesm set local --content iso,vztmpl,backup
 mkdir -p /srv/disks /srv/backups /srv/pbs /root/files
 pvesm add dir disks --path /srv/disks --content images,rootdir
@@ -42,13 +44,17 @@ pveam download local "$template"
 pct create 200 "local:vztmpl/$template" --hostname web --unprivileged 1 --memory 128 --rootfs disks:1 --password web-password --net0 name=eth0,bridge=vmbr0,ip=10.10.10.200/24
 pct create 201 "local:vztmpl/$template" --hostname old --unprivileged 0 --memory 128 --rootfs disks:1 --password old-password
 
-proxmox-backup-manager datastore create main /srv/pbs
+proxmox-backup-manager datastore create main /srv/pbs | tail -2
 proxmox-backup-manager user create pve@pbs --password backup-server-password
 proxmox-backup-manager acl update /datastore/main DatastoreAdmin --auth-id pve@pbs
 print=$(proxmox-backup-manager cert info | awk '/Fingerprint/{print $NF}')
 pvesm add pbs vault --server 127.0.0.1 --datastore main --username pve@pbs --password backup-server-password --fingerprint "$print" --content backup
 
-for id in 100 101 200; do vzdump "$id" --storage nightly --mode stop --compress zstd --quiet 1; done
-vzdump 101 --storage nightly --mode stop --compress zstd --quiet 1 --protected 1
-vzdump 200 --storage vault --mode stop --quiet 1
+save() { # guest, storage, more settings
+  local id=$1 storage=$2; shift 2
+  vzdump "$id" --storage "$storage" --mode stop "$@" > /root/save.log 2>&1 || { cat /root/save.log; exit 1; }
+}
+for id in 100 101 200; do save $id nightly --compress zstd; done
+save 101 nightly --compress zstd --protected 1
+save 200 vault
 pvesm list nightly; pvesm list vault; qm list; pct list
