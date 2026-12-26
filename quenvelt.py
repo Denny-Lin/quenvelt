@@ -24,6 +24,10 @@ import urllib.parse
 # without an entry of its own inherits.
 UNUSED_ID = "999999999"
 AGENT = "VM.GuestAgent."
+# From these releases on, Proxmox VE needs packages that are new enough for the rule.
+RESTORE_SETS_PASSWORD = (9, 2, 32)  # pve-container 6.1.16
+FOREIGN_TOKENS_REFUSED = (9, 2, 33)  # libpve-access-control 9.2.1
+CLOUD_INIT_HAS_ITS_OWN_RIGHT = (9, 2, 38)  # qemu-server 9.2.11
 # Who holds Permissions.Modify on a guest can give itself these as well.
 GUEST_RIGHTS = {
     "VM.Allocate",
@@ -32,6 +36,7 @@ GUEST_RIGHTS = {
     "VM.Clone",
     "VM.Config.CDROM",
     "VM.Config.Cloudinit",
+    "VM.Config.Disk",
     "VM.Config.Network",
     "VM.Config.Options",
     "VM.Console",
@@ -41,6 +46,10 @@ GUEST_RIGHTS = {
 
 class Failure(Exception):
     """An error the user can do something about."""
+
+
+class NoAnswer(Failure):
+    """The server cannot be reached, or stopped in the middle."""
 
 
 class Refused(Exception):
@@ -87,13 +96,20 @@ class Api:
         self.headers = {}
         self.connection = None
 
+    def _no_answer(self, error):
+        reason = str(error) or type(error).__name__
+        return NoAnswer(f"no answer from {self.host} port {self.port}: {reason}")
+
     def _fingerprint(self):
         context = ssl.create_default_context()
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE
-        with socket.create_connection((self.host, self.port), self.timeout) as raw:
-            with context.wrap_socket(raw, server_hostname=self.host) as tls:
-                return fingerprint(tls)
+        try:
+            with socket.create_connection((self.host, self.port), self.timeout) as raw:
+                with context.wrap_socket(raw, server_hostname=self.host) as tls:
+                    return fingerprint(tls)
+        except OSError as error:
+            raise self._no_answer(error) from None
 
     def _request(self, method, path, params=None):
         query = urllib.parse.urlencode(params or {})
@@ -129,17 +145,14 @@ class Api:
                 self.connection = None
                 # The server closes idle connections, so an old one gets a second try.
                 if fresh or attempt == 2 or isinstance(error, TimeoutError):
-                    raise Failure(
-                        f"no answer from {self.host} port {self.port}: "
-                        f"{str(error) or type(error).__name__}"
-                    ) from None
+                    raise self._no_answer(error) from None
         if answer.status != 200:
             raise Refused(answer.status, answer.reason)
         try:
             data = json.loads(text)["data"]
-        except (ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError, RecursionError):
             data = None
-        if not isinstance(data, (dict, list)):
+        if data is None:
             raise Failure(f"{self.host} port {self.port} did not answer like Proxmox VE")
         return data
 
@@ -233,41 +246,50 @@ def quote(text):
 # ----------------------------------------------------------------- full control
 
 
-def full_control(api, user, rights, major=9):
+def full_control(api, user, rights, version):
     """Ways to get every right on every object.
 
-    Also returns the groups and the users that it can take over without seeing
-    whether they have these rights.
+    Also returns what may lead there: groups that it can put a user into and users that it
+    can log in as, without seeing what they are allowed to do ("*" if it does not even see
+    their names), and users that it can make a token for if the packages are old.
     """
+    maybe = {"groups": [], "users": [], "tokens": []}
     if user == "root@pam":
-        return [way("this is root@pam, the built-in administrator")], [], []
+        return [way("this is root@pam, the built-in administrator")], maybe
     if "Permissions.Modify" in rights.ask("/"):
-        return [way("give itself every right", "Permissions.Modify on /")], [], []
+        return [way("give itself every right", "Permissions.Modify on /")], maybe
 
     me, _, token = user.partition("!")
     top = "/access/groups"
+    sees = "Sys.Audit" in rights.ask("/access")
+    acl = api.get("/access/acl") if sees else []
     groups = {
         group["groupid"]: (group.get("users") or "").split(",") for group in api.get(top)
     }
-    everyone = "User.Modify" in rights.ask(top)
-    editable = [
-        name for name in sorted(groups) if "User.Modify" in rights.ask(f"{top}/{name}")
-    ]
+    # The list leaves out the groups on which it has no rights of its own.
+    for entry in acl:
+        if entry["type"] == "group":
+            groups.setdefault(entry["ugid"], [])
+    everyone = held(rights.ask(top), "User.Modify", top)
+    editable = {}
+    for name in sorted(groups):
+        right = everyone or held(rights.ask(f"{top}/{name}"), "User.Modify", f"{top}/{name}")
+        if right:
+            editable[name] = right
+    if not everyone and not editable:
+        return [], maybe
 
     def over(account):
         """The privilege that lets it change this user."""
-        if everyone:
-            return f"User.Modify on {top}"
-        for name in editable:
-            if account in groups[name]:
-                return f"User.Modify on {top}/{name}"
-        return None
+        return everyone or next(
+            (right for name, right in editable.items() if account in groups[name]), None
+        )
 
-    if not everyone and not editable:
-        return [], [], []
-    # Version 9 lets only root@pam make a token for root@pam.
-    if major < 9 and over("root@pam"):
-        return [way("make an API token for root@pam", over("root@pam"))], [], []
+    if over("root@pam"):
+        if version < (9,):
+            return [way("make an API token for root@pam", over("root@pam"))], maybe
+        if version < FOREIGN_TOKENS_REFUSED:
+            maybe["tokens"].append("root@pam")
 
     limited = False  # a limited token does not get the new rights of its user
     if token:
@@ -276,18 +298,17 @@ def full_control(api, user, rights, major=9):
         except Refused:  # it may not even look at itself
             info = {}
         limited = bool(int(info.get("privsep", 1)))
-    own_realms = [
-        realm["realm"]
-        for realm in api.get("/access/domains")
-        if realm.get("type") == "pve"
-        and "Realm.AllocateUser" in rights.ask(f"/access/realm/{realm['realm']}")
-    ]
+    realms = {}  # the realms with passwords of their own in which it may change users
+    for realm in api.get("/access/domains"):
+        path = f"/access/realm/{realm['realm']}"
+        right = held(rights.ask(path), "Realm.AllocateUser", path)
+        if realm.get("type") == "pve" and right:
+            realms[realm["realm"]] = right
 
-    sees = "Sys.Audit" in rights.ask("/access")
     strong, held_back = set(), False
     if sees:
         roles = {r["roleid"]: (r.get("privs") or "").split(",") for r in api.get("/access/roles")}
-        for entry in api.get("/access/acl"):
+        for entry in acl:
             if entry["path"] != "/":
                 continue
             if entry["type"] == "group" and "Permissions.Modify" in roles.get(entry["roleid"], []):
@@ -296,16 +317,16 @@ def full_control(api, user, rights, major=9):
             if entry["type"] == "user" and entry["ugid"] == me:
                 held_back = True
 
-    ways, some_groups, some_users = [], [], []
-    for name in editable:
-        right = f"User.Modify on {top if everyone else top + '/' + name}"
-        if over(me) and not limited and not held_back:
+    ways = []
+    joins = over(me) and not limited and not held_back
+    for name, right in editable.items():
+        if joins and me in groups[name]:
+            continue  # it has the rights of this group already
+        if joins:
             step = way(f'add {me} to the group "{name}"', right, over(me))
-        elif own_realms:
+        elif realms:
             step = way(
-                f'create a new user in the group "{name}"',
-                right,
-                f"Realm.AllocateUser on /access/realm/{own_realms[0]}",
+                f'create a new user in the group "{name}"', right, next(iter(realms.values()))
             )
         else:
             continue
@@ -313,32 +334,42 @@ def full_control(api, user, rights, major=9):
             step["how"] += ", which can do everything"
             ways.append(step)
         elif not sees:
-            some_groups.append(name)
+            maybe["groups"].append(name)
+    listing = {"User.Modify", "Sys.Audit"}
+    if everyone and not sees and (joins or realms):
+        if not (listing | {"Group.Allocate"}) & rights.ask(f"{top}/not-in-use"):
+            maybe["groups"].append("*")
 
     for account in api.get("/access/users"):
         name = account["userid"]
-        realm = name.rpartition("@")[2]
-        right = over(name)
+        realm, right = name.rpartition("@")[2], over(name)
         if not right or name == "root@pam" or (name == me and not limited):
             continue
-        if major < 9:
+        if version < (9,):
             step = way(f"make an API token for {name}", right)
-        elif not token and realm in own_realms:
-            allowed = f"Realm.AllocateUser on /access/realm/{realm}"
-            step = way(f"set a new password for {name}", right, allowed)
+        elif not token and realm in realms:
+            step = way(f"set a new password for {name}", right, realms[realm])
+        elif version < FOREIGN_TOKENS_REFUSED:
+            step = None
         else:
             continue
-        if not sees:
-            some_users.append(name)
-        elif "Permissions.Modify" in (
+        if sees and "Permissions.Modify" not in (
             api.get("/access/permissions", userid=name, path="/").get("/") or {}
         ):
+            continue
+        if step is None:
+            maybe["tokens"].append(name)
+        elif not sees:
+            maybe["users"].append(name)
+        else:
             step["how"] += ", who can do everything"
             expired = 0 < int(account.get("expire") or 0) < time.time()
             if expired or not int(account.get("enable", 1)):
                 step["only"] = "the account is switched off, but it can switch it on"
             ways.append(step)
-    return ways, some_groups, some_users
+    if everyone and realms and not token and not sees and not listing & rights.ask(top):
+        maybe["users"].append("*")
+    return ways, maybe
 
 
 # --------------------------------------------------------------------- storages
@@ -354,7 +385,7 @@ def read_storages(api, rights, notes):
             continue
         try:
             entries = api.get(f"/nodes/{quote(node)}/storage")
-        except (Refused, Failure) as error:
+        except (Refused, NoAnswer) as error:
             notes.append(f"node {node} did not list its storages: {error}")
             continue
         for entry in entries:
@@ -366,6 +397,7 @@ def read_storages(api, rights, notes):
                     "content": set((entry.get("content") or "").split(",")),
                     "rights": rights.on("/storage", name),
                     "nodes": set(),
+                    "shared": bool(int(entry.get("shared") or 0)),
                     "backups": [],
                     "cds": set(),
                     "read": set(),
@@ -377,7 +409,7 @@ def read_storages(api, rights, notes):
                 notes.append(f"storage {name} does not work on {node}, so it was not read there")
                 continue
             storage["nodes"].add(node)
-            shared = bool(int(entry.get("shared") or 0))
+            shared = storage["shared"]
             for content in ("backup", "iso"):
                 if content not in storage["content"] or (shared and content in storage["read"]):
                     continue
@@ -385,7 +417,7 @@ def read_storages(api, rights, notes):
                     items = api.get(
                         f"/nodes/{quote(node)}/storage/{quote(name)}/content", content=content
                     )
-                except (Refused, Failure) as error:
+                except (Refused, NoAnswer) as error:
                     notes.append(f"storage {name} on {node} was not read: {error}")
                     continue
                 storage["read"].add(content)
@@ -397,28 +429,37 @@ def read_storages(api, rights, notes):
     return storages
 
 
-def storage_for(storages, node, *content):
-    """The right to put something of this kind on a storage of the node."""
+def storages_for(storages, node, *content):
+    """The storages of the node where it may put something of this kind, and the right to."""
     for name, storage in sorted(storages.items()):
-        if node is None or node in storage["nodes"]:
-            if storage["content"] & set(content):
-                right = held(storage["rights"], "Datastore.AllocateSpace", f"/storage/{name}")
-                if right:
-                    return right
-    return None
+        if node in storage["nodes"] and storage["content"] & set(content):
+            right = held(storage["rights"], "Datastore.AllocateSpace", f"/storage/{name}")
+            if right:
+                yield storage, right
+
+
+def storage_for(storages, node, *content):
+    return next((right for _, right in storages_for(storages, node, *content)), None)
 
 
 def cd_for(storages, node):
-    """What it takes to have a CD image on the node that starts, or None if there is none."""
+    """What it takes to use a CD image on the node, and if it can bring its own.
+
+    None if there is no CD image. Without a node, it looks at all of them.
+    """
+    found = None
     for name, storage in sorted(storages.items()):
-        if "iso" in storage["content"] and (node is None or node in storage["nodes"]):
-            right = held(storage["rights"], "Datastore.AllocateTemplate", f"/storage/{name}")
-            if right:
-                return [right]
-    for storage in storages.values():
-        if storage["cds"] & {None, node} or (node is None and storage["cds"]):
-            return []
-    return None
+        mine, path = storage["rights"], f"/storage/{name}"
+        if "iso" not in storage["content"] or not (node is None or node in storage["nodes"]):
+            continue
+        read = ("Datastore.Audit", "Datastore.AllocateSpace", "Datastore.Allocate")
+        use = next((held(mine, right, path) for right in read if right in mine), None)
+        own = held(mine, "Datastore.AllocateTemplate", path)
+        if own and (use or own.startswith("Permissions.Modify")):
+            return [own, use or own], True
+        if use and (storage["cds"] & {None, node} or (node is None and storage["cds"])):
+            found = found or ([use], False)
+    return found
 
 
 # ----------------------------------------------------------------------- guests
@@ -433,7 +474,7 @@ def is_on(setting):
     return False
 
 
-def vm_ways(rights, config, cd, major=9):
+def vm_ways(rights, config, cd, version):
     """Ways into a virtual machine. config is None if the account may not read it."""
     ways, switch, only = [], [], "if the agent runs in the guest and allows it"
     if config is not None and not is_on(config.get("agent")):
@@ -455,21 +496,27 @@ def vm_ways(rights, config, cd, major=9):
                 ways.append(way(how, AGENT + "FileRead", *switch, only=only, reads=True))
     drives = [str(value) for value in (config or {}).values()]
     if any("cloudinit" in drive and "media=cdrom" in drive for drive in drives):
-        # Either of the two is enough before qemu-server 9.2.11.
-        for privilege, only in (
-            ("VM.Config.Cloudinit", None),
-            ("VM.Config.Network", "with qemu-server older than 9.2.11" if major >= 9 else None),
-        ):
-            if rights.issuperset((privilege, "VM.PowerMgmt")):
-                how = "set a new password or SSH key with cloud-init and restart it"
-                ways.append(way(how, privilege, "VM.PowerMgmt", only=only))
-                break
+        how = "set a new password or SSH key with cloud-init and restart it"
+        if rights.issuperset(("VM.Config.Cloudinit", "VM.PowerMgmt")):
+            ways.append(way(how, "VM.Config.Cloudinit", "VM.PowerMgmt"))
+        elif rights.issuperset(("VM.Config.Network", "VM.PowerMgmt")):
+            if version < CLOUD_INIT_HAS_ITS_OWN_RIGHT:
+                only = "with qemu-server older than 9.2.11" if version >= (9,) else None
+                ways.append(way(how, "VM.Config.Network", "VM.PowerMgmt", only=only))
     needs = ("VM.Config.CDROM", "VM.PowerMgmt", "VM.Console")
-    if cd is not None and rights.issuperset(needs):
+    if cd and rights.issuperset(needs):
+        images, own = cd
         only = "if its disk is not encrypted"
-        if not cd:
+        if not own:
             only += " and one of the CD images starts a system"
-        ways.append(way("start it from another CD and open its disk", *needs, *cd, only=only))
+        ways.append(way("start it from another CD and open its disk", *needs, *images, only=only))
+    system = str((config or {}).get("ostype", "other"))
+    if rights.issuperset(("VM.Console", "VM.PowerMgmt")) and re.match("l|other", system):
+        only = "if neither its boot menu nor its disk has a password"
+        if system == "other":
+            only = "if it runs Linux, and neither its boot menu nor its disk has a password"
+        how = "restart it and start a root shell from its boot menu"
+        ways.append(way(how, "VM.Console", "VM.PowerMgmt", only=only))
     return ways
 
 
@@ -523,23 +570,29 @@ def backup_kind(item):
 class Guests:
     """Finds the ways into every guest that the account can see."""
 
-    def __init__(self, api, rights, storages, major, notes):
+    def __init__(self, api, rights, storages, version, notes):
         self.api, self.rights, self.storages = api, rights, storages
-        self.major, self.notes = major, notes
+        self.version, self.notes = version, notes
+        self.targets = {}
         try:
             self.zones = {net["vnet"]: net["zone"] for net in api.get("/cluster/sdn/vnets")}
         except Refused:
             self.zones = {}
+        for path in rights.known:  # networks that it may use, but not list
+            parts = path.split("/")
+            if path.startswith("/sdn/zones/") and len(parts) > 4:
+                self.zones.setdefault(parts[4], parts[3])
         # A new guest gets the rights of /vms, and those of the pool that it is made in.
-        self.places = [("a new guest", rights.ask(f"/vms/{UNUSED_ID}"))]
+        others = rights.ask(f"/vms/{UNUSED_ID}")
+        self.places = [("a new guest", others, "VM.Allocate")]
         try:
             pools = {f"/pool/{pool['poolid']}" for pool in api.get("/pools")}
         except Refused:
             pools = set()
         pools |= {path for path in rights.known if path.startswith("/pool/")}
         for path in sorted(pools):
-            both = rights.ask(path) | self.places[0][1]
-            self.places.append((f"a new guest in the pool {path[len('/pool/'):]}", both))
+            place = f"a new guest in the pool {path[len('/pool/'):]}"
+            self.places.append((place, rights.ask(path) | others, "VM.Allocate"))
 
     def connected(self, config):
         """The rights to use every network of the guest, or None if one is missing."""
@@ -551,94 +604,129 @@ class Guests:
 
     def other_network(self):
         """What it takes to put a copy on another network than the original."""
-        if self.major >= 9:
+        if self.version >= (9,):
             return []  # it may have none at all
         for path, privileges in sorted(self.rights.known.items()):
             if re.match(r"/sdn/zones/[^/]+/.", path) and held(privileges, "SDN.Use"):
                 return [held(privileges, "SDN.Use", path)]
         return None
 
-    def privileged(self, config):
-        """What it takes to restore this container, or None if it may not."""
-        if config is None or config.get("unprivileged"):
-            return []
-        right = held(self.rights.ask("/"), "Sys.Modify", "/")
-        return [right] if right else None
+    def devices(self, config):
+        """What it takes to copy the devices of the node that a guest uses, or None."""
+        needs = []
+        for name, value in config.items():
+            kind = re.fullmatch(r"(usb|hostpci|virtiofs|rng)\d+", name)
+            if not kind:
+                continue
+            parts = dict(part.rpartition("=")[::2] for part in str(value).split(","))
+            first = parts.get("")  # the one value that may stand without its name
+            path = None
+            if kind[1] == "usb" and parts.get("host", first or "").lower() == "spice":
+                continue
+            if kind[1] == "rng":
+                if parts.get("source", first) != "/dev/hwrng":
+                    continue
+                path = "/mapping/hwrng"
+            elif kind[1] == "virtiofs":
+                path = f"/mapping/dir/{parts.get('dirid', first)}"
+            elif "mapping" in parts:
+                path = f"/mapping/{'usb' if kind[1] == 'usb' else 'pci'}/{parts['mapping']}"
+            right = path and held(self.rights.ask(path), "Mapping.Use", path)
+            if not right:
+                return None
+            needs.append(right)
+        return needs
 
     def sources(self, guest, config, mine):
-        """How it can get a copy of the guest: words, privileges, is it a restore."""
-        number, template = str(guest["vmid"]), guest.get("template")
-        if not template:
-            store = storage_for(self.storages, guest.get("node"), "backup")
-            if "VM.Backup" in mine and store:
-                yield "back it up, restore it as", ["VM.Backup", store], True
-            for name, storage in sorted(self.storages.items()):
+        """How it can get a copy: words, needs, a condition, nodes, and is it a restore."""
+        number, node = str(guest["vmid"]), guest.get("node")
+        template, running = guest.get("template"), guest.get("status") == "running"
+        if not template and "VM.Backup" in mine:
+            for storage, right in storages_for(self.storages, node, "backup"):
+                nodes = storage["nodes"] if storage["shared"] else {node}
+                yield "back it up, restore it", ["VM.Backup", right], None, nodes, True
+        for name, storage in sorted(self.storages.items()):
+            # It gets to see only the backups that it may also restore.
+            nodes = {item["node"] for item in storage["backups"] if str(item.get("vmid")) == number}
+            if nodes:
                 right = held(storage["rights"], "Datastore.Allocate", f"/storage/{name}")
-                if right and any(str(item.get("vmid")) == number for item in storage["backups"]):
-                    yield "restore its backup as", [right], True
+                space = held(storage["rights"], "Datastore.AllocateSpace", f"/storage/{name}")
+                needs = [right] if right else ["VM.Backup", space]
+                nodes = storage["nodes"] if storage["shared"] else nodes
+                if right or (space and "VM.Backup" in mine):
+                    yield "restore its backup", needs, None, nodes, True
         if "VM.Clone" in mine and self.connected(config) is not None:
-            if not any(
+            if any(
                 re.match(r"(mp|rootfs|scsi|sata|ide|virtio)\d*$", name)
                 and re.match(r"(volume=|file=)?/", str(value))
                 for name, value in config.items()
             ):
-                yield "clone it to", ["VM.Clone"], False
+                return
+            if not running or template or not (guest["type"] == "lxc" or "tpmstate0" in config):
+                yield "clone it", ["VM.Clone"], None, {node}, False
+            elif "VM.PowerMgmt" in mine:
+                yield "stop it, clone it", ["VM.Clone", "VM.PowerMgmt"], None, {node}, False
+            elif "VM.Snapshot" in mine:
+                only = "if its storage can make snapshots"
+                yield "clone a snapshot of it", ["VM.Clone", "VM.Snapshot"], only, {node}, False
+            else:
+                yield "clone it", ["VM.Clone"], "once somebody stops it", {node}, False
 
-    def copy_ways(self, guest, config, mine):
-        """Copy the guest into a new one, which the account then owns, and open the copy."""
-        node, container = guest.get("node"), guest["type"] == "lxc"
-        settings = config or {}
-        disks = ("rootdir", "ct-vol") if container else ("images", "vm-vol")
-        target = storage_for(self.storages, node, *disks)
-        if not target or any(re.match(r"(hostpci|usb|virtiofs)\d", name) for name in settings):
-            return []  # devices of the node need rights of their own
-        for how, needs, restored in self.sources(guest, config, mine):
-            only = []
-            if container and restored:
-                root = self.privileged(config)
-                if root is None or has_folder(settings):
+    def copy_ways(self, guest, config, mine, replace):
+        """Copy the guest into another one, which the account then opens.
+
+        With replace, this is not a new guest but another one that it already controls.
+        """
+        home, kind = guest.get("node"), guest["type"]
+        devices = [] if kind == "lxc" else self.devices(config or {})
+        if devices is None:
+            return []
+        for how, needs, only, nodes, restored in self.sources(guest, config, mine):
+            for node in sorted(nodes, key=lambda node: (node != home, node)):
+                disks = ("rootdir", "ct-vol") if kind == "lxc" else ("images", "vm-vol")
+                target = storage_for(self.storages, node, *disks)
+                if not target:
                     continue
-                needs = needs + root
-                if config is None and not held(self.rights.ask("/"), "Sys.Modify"):
-                    only.append("if it is unprivileged")
-            elif container and guest.get("status") == "running" and not guest.get("template"):
-                if not {"VM.PowerMgmt", "VM.Snapshot"} & mine:
-                    only.append("once somebody stops it")
-            for place, rights in self.places:
-                found = self.open_copy(rights, config, node, container, restored)
-                if found:
-                    inside, more, condition = found
-                    if condition:
-                        only.append(condition)
-                    needs = [*needs, target, *more, f"{', '.join(inside)} on {place}"]
-                    how = f"{how} {place} and open that"
-                    return [way(how, *needs, only=also(*only))]
+                places = [(f"as {place}", place, *more) for place, *more in self.places]
+                if replace:
+                    places = [
+                        (f"over {place}, which is then lost,", place, *more)
+                        for place, *more in self.targets.get((kind, node), [])
+                        if restored and place != f"guest {guest['vmid']}"
+                    ]
+                for words, place, rights, right in places:
+                    found = self.open_copy(rights, right, config, node, kind, restored)
+                    if found:
+                        inside, more, condition = found
+                        needs = [*needs, target, *devices, *more, f"{', '.join(inside)} on {place}"]
+                        how = f"{how} {words} and open that"
+                        return [way(how, *needs, only=also(only, condition))]
         return []
 
-    def open_copy(self, rights, config, node, container, restored):
+    def open_copy(self, rights, right, config, node, kind, restored):
         """The privileges on the copy that open it, other rights, and a condition."""
         every = "Permissions.Modify" in rights
         if every:
             rights = rights | GUEST_RIGHTS | {AGENT + "Unrestricted"}
-        inside, more, only = ["VM.Allocate", "VM.PowerMgmt"], self.connected(config), None
+        inside, more, only = [right, "VM.PowerMgmt"], self.connected(config), None
         if more is None:  # then the copy needs another network, or none
             more = self.other_network()
             if more is None:
                 return None
             inside.append("VM.Config.Network")
-        if container:
+        if kind == "lxc":
             inside.append("VM.Console")
+            if restored and has_folder(config or {}):
+                inside.append("VM.Config.Disk")  # to leave out the folders of the node
             if (config or {}).get("cmode") != "shell":
                 if "VM.Config.Options" in rights:
                     inside.append("VM.Config.Options")
-                elif restored and self.major >= 9:
-                    # A restore sets a new root password. Older versions ignore it silently.
-                    only = "with pve-container 6.1.16 or later"
+                elif restored and self.version >= (9,):
+                    only = self.new_password()
                 else:
                     return None
         else:
-            steps = vm_ways(rights, config, cd_for(self.storages, node), self.major)
-            for step in steps:
+            for step in vm_ways(rights, config, cd_for(self.storages, node), self.version):
                 if not step.get("reads"):
                     inside += [need for need in step["needs"] if " on " not in need]
                     more = more + [need for need in step["needs"] if " on " in need]
@@ -650,23 +738,32 @@ class Guests:
             return None
         return ["Permissions.Modify"] if every else list(dict.fromkeys(inside)), more, only
 
+    def new_password(self):
+        """The condition for a restore that sets a new root password in a container.
+
+        Older versions ignore the password silently.
+        """
+        if self.version >= RESTORE_SETS_PASSWORD:
+            return None
+        return "with pve-container 6.1.16 or later"
+
     def overwrite_ways(self, guest, config, mine):
         """Restore a container over itself, which sets a new root password."""
         needs = ["VM.Backup", "VM.PowerMgmt", "VM.Console"]
-        if self.major < 9 or config is None or not mine.issuperset(needs):
+        if config is not None and has_folder(config):
+            needs.append("VM.Config.Disk")  # to leave out the folders of the node
+        if self.version < (9,) or config is None or not mine.issuperset(needs):
             return []
         needed = (
             storage_for(self.storages, guest.get("node"), "backup"),
             storage_for(self.storages, guest.get("node"), "rootdir", "ct-vol"),
             self.connected(config),
-            self.privileged(config),
         )
-        if None in needed or is_on(config.get("protection")) or has_folder(config):
+        if None in needed or is_on(config.get("protection")):
             return []
-        backup, disk, nets, root = needed
+        backup, disk, nets = needed
         how = "back it up and restore it over itself with a new root password"
-        only = "with pve-container 6.1.16 or later"
-        return [way(how, *needs, backup, disk, *nets, *root, only=only)]
+        return [way(how, *needs, backup, disk, *nets, only=self.new_password())]
 
     def ways(self, guest, config, mine):
         ways = []
@@ -674,74 +771,98 @@ class Guests:
             ways.append(way("give itself every right on it", "Permissions.Modify"))
         kind, template = guest.get("type"), guest.get("template")
         if kind is None:
+            cd = cd_for(self.storages, None)
             for name, found in (
-                ("virtual machine", vm_ways(mine, None, cd_for(self.storages, None), self.major)),
+                ("virtual machine", vm_ways(mine, None, cd, self.version)),
                 ("container", container_ways(mine, None)),
             ):
                 for step in found:
                     step["only"] = also(f"if it is a {name}", step.get("only"))
                     ways.append(step)
             return ways
-        if not template:  # a template never runs, but it can be cloned
+        # A template never runs, but it can be cloned. Of a deleted guest, only backups are left.
+        if not template and guest.get("status") != "deleted":
             if kind == "lxc":
                 found = container_ways(mine, config) or self.overwrite_ways(guest, config, mine)
             else:
                 cd = cd_for(self.storages, guest.get("node"))
-                found = vm_ways(mine, config, cd, self.major)
+                found = vm_ways(mine, config, cd, self.version)
             if guest.get("status") == "stopped" and "VM.PowerMgmt" not in mine:
                 for step in found:
                     step["only"] = also(step.get("only"), "once somebody starts it")
             ways += found
-        return ways + self.copy_ways(guest, config, mine)
+        ways += self.copy_ways(guest, config, mine, False)
+        if all(step.get("reads") for step in ways):
+            ways += self.copy_ways(guest, config, mine, True)
+        return ways
 
-    def all(self):
-        """Every guest the account can see, with the ways into it."""
+    def find(self):
+        """Every guest that it can see, or has rights on, or has a backup of."""
         listed = {
-            str(guest["vmid"]): guest for guest in self.api.get("/cluster/resources", type="vm")
+            str(guest["vmid"]): {**guest, "visible": True}
+            for guest in self.api.get("/cluster/resources", type="vm")
         }
-        seen = set(listed)
         for storage in self.storages.values():
-            if {"Datastore.Allocate", "Permissions.Modify"} & storage["rights"]:
-                for item in storage["backups"]:
-                    owner = {"vmid": item.get("vmid"), "type": backup_kind(item)}
-                    if owner["vmid"]:
-                        listed.setdefault(str(owner["vmid"]), {**owner, "node": item["node"]})
+            for item in storage["backups"]:
+                if item.get("vmid"):
+                    about = {"vmid": item["vmid"], "type": backup_kind(item), "node": item["node"]}
+                    listed.setdefault(str(item["vmid"]), {**about, "visible": False})
         # A right on one guest does not include seeing its name.
         for path in list(self.rights.known):
             number = path[len("/vms/"):]
             if path.startswith("/vms/") and number.isdigit() and number != UNUSED_ID:
                 if self.rights.known[path]:
-                    listed.setdefault(number, {"vmid": int(number)})
+                    listed.setdefault(number, {"vmid": int(number), "visible": False})
+        return listed
 
-        # Who may see every guest can tell that these no longer exist.
-        gone = set(listed) - seen if "VM.Audit" in self.places[0][1] else set()
-        guests, unread = [], {}
-        for number in sorted(listed, key=int):
-            guest = listed[number]
-            mine, config = self.rights.of_guest(number, number in seen), None
-            if number in seen:
+    def is_free(self, number):
+        """Every account may ask if a number can be used for a new guest."""
+        try:
+            self.api.get("/cluster/nextid", vmid=number)
+        except Refused:
+            return False
+        return True
+
+    def all(self):
+        """Every guest with the ways into it."""
+        guests, unread, seen = [], {}, set()
+        for number, guest in sorted(self.find().items(), key=lambda entry: int(entry[0])):
+            mine, config = self.rights.of_guest(number, guest["visible"]), None
+            if guest["visible"]:
                 try:
                     node, kind = quote(guest["node"]), guest["type"]
                     config = self.api.get(f"/nodes/{node}/{kind}/{number}/config", current=1)
-                except (Refused, Failure) as error:
+                except (Refused, NoAnswer) as error:
                     unread.setdefault(str(error), []).append(number)
-            guests.append(
-                {
-                    "id": int(number),
-                    "name": guest.get("name"),
-                    "visible": number in seen,
-                    "type": guest.get("type"),
-                    "status": "deleted" if number in gone else guest.get("status"),
-                    "template": bool(guest.get("template")),
-                    "ways": self.ways(guest, config, mine),
-                }
-            )
+            elif "VM.Audit" in mine or self.is_free(number):  # then it no longer exists
+                if "type" not in guest:
+                    continue
+                guest["status"] = "deleted"
+            guests.append((guest, config, mine))
+            right = next((r for r in ("VM.Allocate", "VM.Backup") if held(mine, r)), None)
+            if config is not None and right and not guest.get("template"):
+                # One of the guests with the same rights is enough.
+                same = (guest["type"], guest["node"], frozenset(mine))
+                if not is_on(config.get("protection")) and same not in seen:
+                    seen.add(same)
+                    self.targets.setdefault(same[:2], []).append((f"guest {number}", mine, right))
         for error, numbers in unread.items():
             self.notes.append(
                 f"the settings of {', '.join(numbers)} were not read, "
                 f"so ways may be missing: {error}"
             )
-        return guests
+        return [
+            {
+                "id": int(guest["vmid"]),
+                "name": guest.get("name"),
+                "visible": guest["visible"],
+                "type": guest.get("type"),
+                "status": guest.get("status"),
+                "template": bool(guest.get("template")),
+                "ways": self.ways(guest, config, mine),
+            }
+            for guest, config, mine in guests
+        ]
 
 
 # ---------------------------------------------------------------------- backups
@@ -809,18 +930,12 @@ def backup_reach(rights, storages, seen=()):
 
 def examine(api, user):
     notes = []
-    version = str(api.get("/version").get("version"))
-    number = version.partition(".")[0]
-    major = int(number) if number.isdigit() else 9
+    release = str(api.get("/version").get("version"))
+    version = tuple(int(number) for number in re.findall(r"\d+", release)[:3]) or (9,)
     rights = Rights(api)
-    ways, groups, users = full_control(api, user, rights, major)
-    if not ways and major == 9 and "User.Modify" in rights.ask("/access/groups"):
-        notes.append(
-            "with libpve-access-control older than 9.2.4 it could also make an API token "
-            "for root@pam. The version of this package is not visible here"
-        )
+    ways, maybe = full_control(api, user, rights, version)
     storages = read_storages(api, rights, notes)
-    guests = Guests(api, rights, storages, major, notes).all()
+    guests = Guests(api, rights, storages, version, notes).all()
     seen = {guest["id"] for guest in guests if guest["visible"]}
     others = rights.ask(f"/vms/{UNUSED_ID}")
     if "VM.Audit" not in others and any(name.startswith("VM.") for name in others):
@@ -828,10 +943,9 @@ def examine(api, user):
     return {
         "host": api.host,
         "user": user,
-        "version": version,
+        "version": release,
         "full_control": ways,
-        "groups_with_unknown_rights": groups,
-        "users_with_unknown_rights": users,
+        "maybe": maybe,
         "guests": guests,
         "backups": backup_reach(rights, storages, seen),
         "notes": notes,
@@ -859,17 +973,22 @@ def show(report):
             if step["needs"]:
                 lines.append(f"{indent}    with {', '.join(step['needs'])}")
 
-    control = report["full_control"]
-    groups, users = report["groups_with_unknown_rights"], report["users_with_unknown_rights"]
-    maybe = groups or users
-    lines.append(f"Full control of Proxmox: {'YES' if control else 'MAYBE' if maybe else 'no'}")
+    def names(which):
+        return ", ".join(which).replace("*", "some that it may not list")
+
+    control, maybe = report["full_control"], report["maybe"]
+    answer = "YES" if control else "MAYBE" if any(maybe.values()) else "no"
+    lines.append(f"Full control of Proxmox: {answer}")
     add(control)
-    if groups:
-        lines.append(f"  - can put a user into these groups: {', '.join(groups)}")
-    if users:
-        lines.append(f"  - can log in as these users: {', '.join(users)}")
-    if maybe:
+    if maybe["groups"]:
+        lines.append(f"  - can put a user into these groups: {names(maybe['groups'])}")
+    if maybe["users"]:
+        lines.append(f"  - can log in as these users: {names(maybe['users'])}")
+    if maybe["groups"] or maybe["users"]:
         lines.append("      but may not see what they are allowed to do")
+    if maybe["tokens"]:
+        lines.append(f"  - can make an API token for these users: {names(maybe['tokens'])}")
+        lines.append("      but only with libpve-access-control older than 9.2.1")
     lines.append("")
 
     guests = report["guests"]
@@ -877,14 +996,16 @@ def show(report):
         lines.append("Guests and backups: all of them, because of the full control above")
         lines.append("Without it:")
     taken = [g for g in guests if any(not step.get("reads") for step in g["ways"])]
-    lines.append(f"Guests it can take over: {len(taken)} of {len(guests)}")
-    same = {}
-    for guest in guests:
-        if guest["ways"]:
+    readable = [g for g in guests if g["ways"] and g not in taken]
+    for title, found in (("take over", taken), ("only read files from", readable)):
+        if title == "take over" or found:
+            lines.append(f"Guests it can {title}: {len(found)} of {len(guests)}")
+        same = {}
+        for guest in found:
             same.setdefault(json.dumps(guest["ways"]), []).append(guest)
-    for ways, members in same.items():
-        lines.append("  " + ", ".join(f"{g['id']} {name_of(g)}" for g in members))
-        add(json.loads(ways), "    ")
+        for ways, members in same.items():
+            lines.append("  " + ", ".join(f"{g['id']} {name_of(g)}" for g in members))
+            add(json.loads(ways), "    ")
     lines.append("")
 
     backups = report["backups"]
@@ -1001,6 +1122,9 @@ def main(argv=None):
 
 
 def _run():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):  # a name may not fit the encoding of a file
+            stream.reconfigure(errors="backslashreplace")
     try:
         main()
     except (Failure, Refused) as error:
