@@ -20,6 +20,7 @@ from unittest import mock
 import quenvelt
 
 ADMIN = "Permissions.Modify"
+AGENT_RIGHT = "VM.GuestAgent.Unrestricted"
 USER_ROLE = ["User.Modify", "Realm.AllocateUser", "Group.Allocate"]
 
 
@@ -171,6 +172,45 @@ class FullControl(unittest.TestCase):
         own["path"] = "/vms"
         self.assertIn("add bob@pve", self.check(self.seeing(acl=[own]))[0][0])
 
+    def test_entries_of_others_do_not_matter(self):
+        others = [
+            {"type": "user", "ugid": "eve@pve", "path": "/", "roleid": "Administrator"},
+            {"type": "group", "ugid": "bob@pve", "path": "/", "roleid": "PVEAuditor"},
+            {"type": "user", "ugid": "ops", "path": "/", "roleid": "Administrator"},
+        ]
+        found = self.check(self.seeing(acl=others))[0]
+        self.assertEqual(len(found), 2)
+        self.assertIn('add bob@pve to the group "admins"', found[0])
+
+    def test_named_privileges(self):
+        fake = self.seeing()
+        found = quenvelt.full_control(fake, "bob@pve", quenvelt.Rights(fake), 9)[0]
+        realm = "Realm.AllocateUser on /access/realm/pve"
+        self.assertEqual(found[0]["needs"], ["User.Modify on /access/groups"])
+        self.assertEqual(found[1]["needs"], ["User.Modify on /access/groups", realm])
+        groups = [{"groupid": "leads", "users": "eve@pve"}, {"groupid": "x", "users": "bob@pve"}]
+        rights = {
+            "/access": ["Sys.Audit"],
+            "/access/groups/leads": ["User.Modify"],
+            "/access/groups/x": ["User.Modify"],
+            "/access/realm/pve": ["Realm.AllocateUser"],
+        }
+        fake = Fake(rights, answers={**self.seeing().answers, "/access/groups": groups})
+        fake.answers["/access/acl"][0]["ugid"] = "leads"
+        found = quenvelt.full_control(fake, "bob@pve", quenvelt.Rights(fake), 9)[0]
+        one, two = "User.Modify on /access/groups/leads", "User.Modify on /access/groups/x"
+        self.assertEqual([step["needs"] for step in found], [[one, two], [one, realm]])
+
+    def test_a_limited_token_makes_a_full_one_for_its_own_user(self):
+        users = [{"userid": "bob@pve"}, {"userid": "root@pam"}]
+        groups = [{"groupid": "x", "users": "bob@pve"}]
+        more = {"/access/users": users, "/access/groups": groups, "rights of": {"bob@pve": [ADMIN]}}
+        rights = {"/access": ["Sys.Audit"], "/access/groups/x": ["User.Modify"]}
+        fake = Fake(rights, answers={**self.seeing().answers, **more})
+        want = ["make an API token for bob@pve, who can do everything"]
+        self.assertEqual(self.check(fake, "bob@pve!t", 8)[0], want)
+        self.assertEqual(self.check(fake, "bob@pve!t", 9)[0], [])
+
     def test_a_user_that_is_switched_off(self):
         for state in ({"enable": 0}, {"expire": 5}):
             fake = self.seeing(**{"/access/users": [{"userid": "eve@pve", **state}]})
@@ -255,6 +295,8 @@ class Guests(unittest.TestCase):
             [step["only"].partition(" and ")[0] for step in found[0]["ways"]],
             ["if it is a virtual machine", "if it is a container"],
         )
+        text = quenvelt.show(quenvelt.examine(fake, "bob@pve"))
+        self.assertIn("(if it is a virtual machine and if the agent runs in the guest)", text)
 
     def test_settings_that_cannot_be_read(self):
         fake = Fake({"/vms/100": ["VM.Audit"]}, answers={"/cluster/resources": [guest(100)]})
@@ -293,6 +335,42 @@ class Guests(unittest.TestCase):
         self.assertEqual(found[0]["needs"][-1], "Datastore.AllocateTemplate on /storage/cds")
         self.assertEqual(found[0]["only"], "if its disk is not encrypted")
 
+    def test_cd_of_another_node(self):
+        store = {"content": {"iso"}, "rights": set(), "nodes": {"one"}, "cds": {"one"}}
+        self.assertEqual(quenvelt.cd_for({"cds": store}, "one"), [])
+        self.assertEqual(quenvelt.cd_for({"cds": store}, None), [])
+        self.assertIsNone(quenvelt.cd_for({"cds": store}, "two"))
+        store["cds"] = {None}
+        self.assertEqual(quenvelt.cd_for({"cds": store}, "two"), [])
+        store.update(cds=set(), rights={"Datastore.AllocateTemplate"})
+        self.assertIsNone(quenvelt.cd_for({"cds": store}, "two"))
+        self.assertEqual(len(quenvelt.cd_for({"cds": store}, None)), 1)
+        store["content"] = {"backup"}
+        self.assertIsNone(quenvelt.cd_for({"cds": store}, "one"))
+        self.assertIsNone(quenvelt.cd_for({}, None))
+
+    def test_networks(self):
+        config = {
+            "net0": "virtio=AA:BB,bridge=vmbr0",
+            "net1": "name=eth1,bridge=office,tag=7",
+            "net2": "virtio=AA:BB,bridge=vmbr2,tag=3,trunks=5;6",
+            "net3": "virtio=AA:BB",
+            "netmask": "bridge=no",
+        }
+        zone = "/sdn/zones/localnetwork"
+        want = {f"{zone}/vmbr0", "/sdn/zones/campus/office/7", f"{zone}/vmbr2"}
+        self.assertEqual(quenvelt.networks(config, {"office": "campus"}), want)
+
+    def test_kind_of_a_backup(self):
+        for want, item in (
+            ("lxc", {"subtype": "lxc", "volid": "x"}),
+            ("qemu", {"subtype": "qemu", "volid": "bk:backup/vzdump-lxc-1.tar"}),
+            ("lxc", {"subtype": "unknown", "volid": "bk:backup/vzdump-lxc-1.tar"}),
+            ("lxc", {"volid": "vault:backup/ct/200/2026-01-01T00:00:00Z"}),
+            ("qemu", {"volid": "vault:backup/vm/100/2026-01-01T00:00:00Z"}),
+        ):
+            self.assertEqual(quenvelt.backup_kind(item), want)
+
     def test_container_console(self):
         console, options, power = "VM.Console", "VM.Config.Options", "VM.PowerMgmt"
         self.assertEqual(self.ways([console], {}, "lxc"), [])
@@ -300,6 +378,8 @@ class Guests(unittest.TestCase):
         self.assertNotIn("only", self.ways([console, options, power], {}, "lxc")[0])
         self.assertIn("restarts", self.ways([console, options], {}, "lxc")[0]["only"])
         self.assertEqual(self.ways([options, power], {}, "lxc"), [])
+        needs = [step["needs"] for step in self.ways([console, options, power], {}, "lxc")]
+        self.assertEqual(needs, [[console, options, power]])
 
     PATHS = {"/storage/bk": SPACE, "/storage/disks": SPACE}
     BOX = {"unprivileged": 1, "net0": "name=eth0,bridge=vmbr0,tag=5"}
@@ -347,6 +427,8 @@ class Guests(unittest.TestCase):
         root = {"/": ["Sys.Modify"]}
         found = self.copy(["VM.Backup"], {}, new=new, paths=root)
         self.assertIn("Sys.Modify on /", found[0]["needs"])
+        volume = {"unprivileged": 1, "mp0": "disks:vm-100-disk-1,mp=/data", "hookscript": "/x"}
+        self.assertEqual(len(self.copy(["VM.Backup"], volume, new=new, paths=root)), 1)
         folder = {"unprivileged": 1, "mp0": "/srv/data,mp=/data"}
         self.assertEqual(self.copy(["VM.Backup"], folder, new=new, paths=root), [])
 
@@ -358,6 +440,7 @@ class Guests(unittest.TestCase):
         self.assertEqual(self.copy(privs, {**box, "protection": 1}), [])
         self.assertEqual(self.copy(privs, self.BOX), [])
         self.assertEqual(self.copy(privs, {}), [])
+        self.assertEqual(self.copy(privs, {**box, "mp0": "/srv,mp=/srv"}), [])
         self.assertEqual(self.copy(privs[:2], box), [])
 
     def test_clone(self):
@@ -382,8 +465,48 @@ class Guests(unittest.TestCase):
         self.assertIn("stops it", self.copy(["VM.Clone"], {}, new=new)[0]["only"])
         for more in ({"status": "stopped"}, {"template": 1}):
             self.assertNotIn("only", self.copy(["VM.Clone"], {}, new=new, guest=more)[0])
-        found = self.copy(["VM.Clone", "VM.Snapshot"], {}, new=new)
-        self.assertNotIn("only", found[0])
+        for more in ("VM.Snapshot", "VM.PowerMgmt"):
+            self.assertNotIn("only", self.copy(["VM.Clone", more], {}, new=new)[0])
+        net = {"net0": "name=eth0,bridge=vmbr0"}  # a clone keeps its network
+        found = self.copy(["VM.Clone"], net, new=[*new, "VM.Config.Network"])
+        self.assertEqual(found, [])
+        folder = {"mp0": "volume=/srv,mp=/srv"}
+        self.assertEqual(self.copy(["VM.Clone"], folder, new=new), [])
+        self.assertEqual(len(self.copy(["VM.Clone"], {"description": "/srv"}, new=new)), 1)
+
+    def test_a_copy_has_to_be_opened(self):
+        """Reading files is not enough, and disks for one kind do not hold the other."""
+        on, new = {"agent": 1}, ["VM.Allocate", "VM.PowerMgmt", "VM.GuestAgent.FileRead"]
+        self.assertEqual(self.copy(["VM.Clone"], on, "qemu", new=new), [])
+        new.append("VM.GuestAgent.FileWrite")
+        self.assertEqual(len(self.copy(["VM.Clone"], on, "qemu", new=new)), 1)
+        for content, count in (("rootdir", 0), ("images", 1)):
+            stores = [{**DISKS, "content": content}]
+            found = self.copy(["VM.Clone"], on, "qemu", new=new, stores=stores)
+            self.assertEqual(len(found), count)
+        new = ["VM.Allocate", "VM.PowerMgmt", "VM.Console", "VM.Config.Options"]
+        for content, count in (("rootdir", 1), ("images", 0)):
+            stores = [{**DISKS, "content": content}]
+            found = self.copy(["VM.Clone"], {}, new=new, stores=stores)
+            self.assertEqual(len(found), count)
+
+    def test_a_running_machine_can_be_cloned(self):
+        new = ["VM.Allocate", "VM.PowerMgmt", AGENT_RIGHT]
+        found = self.copy(["VM.Clone"], {"agent": 1}, "qemu", new=new)
+        self.assertEqual(found[0]["only"], "if the agent runs in the guest")
+
+    def test_storage_of_another_node(self):
+        store = {"content": {"images"}, "rights": set(SPACE), "nodes": {"one"}}
+        self.assertTrue(quenvelt.storage_for({"d": store}, "one", "images"))
+        self.assertTrue(quenvelt.storage_for({"d": store}, None, "images"))
+        self.assertIsNone(quenvelt.storage_for({"d": store}, "two", "images"))
+        store["rights"] = set()
+        self.assertIsNone(quenvelt.storage_for({"d": store}, "one", "images"))
+
+    def test_copy_of_an_open_shell(self):
+        new = ["VM.Allocate", "VM.PowerMgmt", "VM.Console"]
+        found = self.copy(["VM.Clone"], {"cmode": "shell"}, new=new)
+        self.assertEqual(found[0]["needs"][0], "VM.Clone")
 
     def test_a_pool_gives_rights_on_the_copy(self):
         pool = {"/pool/lab": ["VM.Allocate", "VM.PowerMgmt", "VM.Console", "VM.Config.Options"]}
@@ -425,6 +548,16 @@ class Guests(unittest.TestCase):
             want = ["restore its backup as a new guest in the pool p and open that"]
             self.assertEqual(how(other["ways"]), want)
             self.assertEqual(other["ways"][0]["only"], "if it is unprivileged")
+        orphan = {"volid": "bk:backup/old.tar"}
+        given = {"stores": [BACKUPS, DISKS], listed: [*backups, orphan]}
+        self.assertEqual(self.examine(paths, {}, **given)["guests"][0]["ways"], [])  # not 100
+        self.assertEqual(len(self.examine(paths, {}, **given)["guests"]), 2)
+        paths["/storage/bk"] = SPACE
+        report = self.examine(paths, {}, stores=[BACKUPS, DISKS], **{listed: backups})
+        self.assertEqual([found["id"] for found in report["guests"]], [100])
+        paths["/storage/bk"] = [ADMIN]
+        report = self.examine(paths, {}, stores=[BACKUPS, DISKS], **{listed: backups})
+        self.assertIn("Permissions.Modify on /storage/bk", report["guests"][1]["ways"][0]["needs"])
 
     def test_one_question_for_all_guests_without_an_entry(self):
         fake = Fake({"/vms": ["VM.Audit"]}, {"/vms": ["VM.Audit"]})
@@ -465,6 +598,31 @@ class Backups(unittest.TestCase):
         self.assertEqual((entry["deletable"], entry["guests"], entry["protected"]), (2, [100], 0))
         self.assertEqual(len(entry["ways"]), 2)
 
+    def test_whole_storage_and_the_guest(self):
+        """VM.Backup on the guest needs another right on the storage."""
+        rights = {"/storage/bk": ["Datastore.Allocate"], "/vms/100": ["VM.Backup"]}
+        self.assertEqual(self.reach(rights, [backup(100, 1)])["deletable"], 0)
+        rights["/storage/bk"] = ["Datastore.Audit"]
+        entry = self.reach(rights, [backup(100, 1), backup(100, 2)])
+        self.assertEqual(entry["deletable"], 0)
+
+    def test_backup_server(self):
+        """Its backups have other names, and the newest of each kind stays."""
+        names = ("vm/100/2026-01-01", "vm/100/2026-01-02", "ct/100/2026-01-01")
+        backups = [
+            {"volid": f"vault:backup/{name}T00:00:00Z", "vmid": 100, "ctime": when}
+            for when, name in enumerate(names)
+        ]
+        rights = {"/storage/bk": ["Datastore.Allocate"]}
+        self.assertEqual(self.reach(rights, backups, kind="pbs")["deletable"], 1)
+        self.assertEqual(self.reach(rights, backups)["deletable"], 0)
+
+    def test_storage_without_backups(self):
+        fake = Fake({"/storage/x": ["Datastore.Allocate"]})
+        rights = quenvelt.Rights(fake)
+        store = {"content": {"iso"}, "type": "dir", "backups": [], "rights": set()}
+        self.assertEqual(quenvelt.backup_reach(rights, {"x": store}), [])
+
     def test_a_guest_without_rights(self):
         """NoAccess on one guest is not in the first answer of the server."""
         entry = self.reach({"/storage/bk": SPACE, "/vms": ["VM.Backup"]}, [backup(100, 1)])
@@ -490,6 +648,33 @@ class Backups(unittest.TestCase):
             self.assertIn(part, text)
 
 
+WHOLE = """\
+bob@pve on pve (Proxmox VE 9.3.1)
+
+Full control of Proxmox: MAYBE
+  - can put a user into these groups: ops
+  - can log in as these users: eve@pve
+      but may not see what they are allowed to do
+
+Guests it can take over: 2 of 4
+  100 web, 101 (deleted)
+    - open it (on Mondays)
+        with VM.Console, SDN.Use
+  102 (name not visible)
+    - read it
+
+Backups it can delete: 4 of 7
+  a: 3, of guests 100, 101
+    - open it (on Mondays)
+        with VM.Console, SDN.Use
+    1 protected, but it can remove the protection
+  b: 1
+    the Proxmox Backup Server has its own rules and may refuse
+  b: can read the files inside 2 backups
+
+Note: something"""
+
+
 class Report(unittest.TestCase):
     def test_text(self):
         fake = Fake(
@@ -505,9 +690,53 @@ class Report(unittest.TestCase):
         self.assertIn("100 files?[31m", text)
         self.assertNotIn("Note", text)
 
+    def test_whole_text(self):
+        """Every kind of line once."""
+        ways = [quenvelt.way("open it", "VM.Console", "SDN.Use", only="on Mondays")]
+        entry = {"name": None, "type": "lxc", "status": None, "visible": False, "template": False}
+        report = {
+            "host": "pve",
+            "user": "bob@pve",
+            "version": "9.3.1",
+            "full_control": [],
+            "groups_with_unknown_rights": ["ops"],
+            "users_with_unknown_rights": ["eve@pve"],
+            "guests": [
+                {**entry, "id": 100, "name": "web", "ways": ways},
+                {**entry, "id": 101, "status": "deleted", "ways": ways},
+                {**entry, "id": 102, "ways": [quenvelt.way("read it", reads=True)]},
+                {**entry, "id": 103, "ways": []},
+            ],
+            "backups": [
+                {"storage": "a", "type": "dir", "seen": 5, "deletable": 3, "protected": 1,
+                 "guests": [100, 101], "ways": ways},
+                {"storage": "b", "type": "pbs", "seen": 2, "deletable": 1, "protected": 0,
+                 "guests": [], "ways": []},
+                {"storage": "c", "type": "pbs", "seen": 0, "deletable": 0, "protected": 0,
+                 "guests": [], "ways": []},
+            ],
+            "notes": ["something"],
+        }
+        self.assertEqual(quenvelt.show(report), WHOLE)
+        report["full_control"] = [quenvelt.way("this is root@pam")]
+        text = quenvelt.show(report)
+        self.assertIn("Full control of Proxmox: YES\n  - this is root@pam\n", text)
+        self.assertIn("Guests and backups: all of them", text)
+        report.update(full_control=[], groups_with_unknown_rights=[])
+        self.assertIn("MAYBE\n  - can log in as these users: eve@pve\n", quenvelt.show(report))
+        report.update(users_with_unknown_rights=[], groups_with_unknown_rights=["ops"])
+        text = quenvelt.show(report)
+        self.assertIn("MAYBE\n  - can put a user into these groups: ops\n", text)
+        self.assertNotIn("log in as", text)
+
     def test_note_about_older_packages(self):
         fake = Fake({"/access/groups": ["User.Modify"]}, answers={"/access/users": []})
         self.assertIn("older than 9.2.4", quenvelt.show(quenvelt.examine(fake, "bob@pve")))
+        fake.rights["/"] = {ADMIN: 1}
+        self.assertEqual(quenvelt.examine(fake, "bob@pve")["notes"], [])
+        del fake.rights["/"]
+        fake.answers["/version"] = {"version": "8.4.1"}
+        self.assertEqual(quenvelt.examine(fake, "bob@pve")["notes"], [])
 
     def test_note_about_guests_that_are_not_listed(self):
         for privs, notes in ((["VM.Backup"], 1), (["Datastore.Audit"], 0), (["VM.Audit"], 0)):
@@ -542,12 +771,13 @@ class Target(unittest.TestCase):
 class Server(http.server.BaseHTTPRequestHandler):
     seen = []
     text = None
+    status = 200
 
     def answer(self, body=""):
         self.seen.append((self.command, self.path, dict(self.headers), body))
-        status, data = 200, {}
+        status, data = self.status, {}
         if self.path.endswith("/access/ticket"):
-            status = 401 if "wrong" in body else 200
+            status = 401 if "wrong" in body else status
             data = {"ticket": "PVE:x:y", "CSRFPreventionToken": "z"}
             if "Bob" in body:
                 data["username"] = "bob@corp"
@@ -575,6 +805,7 @@ class Login(unittest.TestCase):
     def setUp(self):
         Server.seen = []
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Server)
+        self.server.handle_error = lambda *_: None  # clients that hang up
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
@@ -582,7 +813,7 @@ class Login(unittest.TestCase):
         def plain(host, port, timeout, context):
             return http.client.HTTPConnection(host, port, timeout=timeout)
 
-        patch = mock.patch.object(quenvelt.http.client, "HTTPSConnection", plain)
+        patch = mock.patch.object(quenvelt, "Connection", plain)
         patch.start()
         self.addCleanup(patch.stop)
         self.api = quenvelt.Api("127.0.0.1", self.server.server_port)
@@ -656,6 +887,41 @@ class Login(unittest.TestCase):
         with mock.patch.object(Server, "text", '{"data": []}'):
             self.assertIn("does not understand", self.run_main("-u", "a@pve", "-p", "x"))
 
+    def test_a_connection_that_the_server_has_closed(self):
+        self.api.login("bob@pve", "x", None)
+        for error in (http.client.RemoteDisconnected("closed"), ConnectionResetError()):
+            old = self.api.connection
+            with mock.patch.object(old, "getresponse", side_effect=error):
+                self.api.get("/version")
+            self.assertIsNot(self.api.connection, old)
+
+    def test_a_server_that_does_not_answer(self):
+        old = self.api.connection = mock.Mock()
+        old.getresponse.side_effect = TimeoutError()
+        with self.assertRaisesRegex(quenvelt.Failure, "no answer from .*: TimeoutError"):
+            self.api.get("/version")
+        self.server.shutdown()
+        self.server.server_close()
+        with self.assertRaisesRegex(quenvelt.Failure, "no answer from .*refused"):
+            self.api.get("/version")
+
+    def test_other_errors_of_the_login(self):
+        with mock.patch.object(Server, "status", 500):
+            with self.assertRaisesRegex(quenvelt.Refused, "500"):
+                self.api.login("bob@pve", "x", None)
+            self.assertIn("500", self.run_main("-u", "bob@pve", "-p", "x"))
+
+    def test_a_token_is_refused_at_the_first_question(self):
+        with mock.patch.object(Server, "status", 401):
+            text = self.run_main("-u", "bob@pve!t", "-p", "x")
+        self.assertIn("refused the login of bob@pve!t", text)
+
+    def test_what_it_asks_for(self):
+        for user, want in (("bob@pve", "Password bob"), ("bob@pve!t", "Secret of the token bob")):
+            with mock.patch.object(quenvelt.getpass, "getpass", return_value="x") as asked:
+                self.run_main("-u", user)
+            self.assertIn(want, asked.call_args[0][0])
+
     def test_nobody_types_the_password(self):
         with mock.patch.object(quenvelt.getpass, "getpass", side_effect=EOFError):
             self.assertIn("nothing was typed in", self.run_main("-u", "bob@pve"))
@@ -678,24 +944,29 @@ class Certificate(unittest.TestCase):
     """Nothing may be sent to a server whose certificate was not accepted."""
 
     @classmethod
+    def certificate(cls, name):
+        """Make a new certificate, use it from now on and return its fingerprint."""
+        path = os.path.join(cls.folder, name + ".pem")
+        command = "openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=pve".split()
+        subprocess.run(
+            [*command, "-keyout", path, "-out", path + ".crt"],
+            check=True,
+            stderr=subprocess.DEVNULL,
+        )
+        cls.context.load_cert_chain(path + ".crt", path)
+        command = "openssl x509 -noout -fingerprint -sha256 -in".split()
+        shown = subprocess.run([*command, path + ".crt"], check=True, stdout=subprocess.PIPE)
+        return shown.stdout.decode().strip().partition("=")[2]
+
+    @classmethod
     def setUpClass(cls):
-        with tempfile.TemporaryDirectory() as folder:
-            cert, key = os.path.join(folder, "cert.pem"), os.path.join(folder, "key.pem")
-            command = "openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=pve".split()
-            subprocess.run(
-                [*command, "-keyout", key, "-out", cert], check=True, stderr=subprocess.DEVNULL
-            )
-            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            context.load_cert_chain(cert, key)
-            shown = subprocess.run(
-                ["openssl", "x509", "-in", cert, "-noout", "-fingerprint", "-sha256"],
-                check=True,
-                stdout=subprocess.PIPE,
-            )
-        cls.fingerprint = shown.stdout.decode().strip().partition("=")[2]
+        cls.folder = tempfile.mkdtemp()
+        cls.addClassCleanup(shutil.rmtree, cls.folder)
+        cls.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        cls.fingerprint = cls.certificate("first")
         cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Server)
         cls.server.handle_error = lambda *_: None  # clients that hang up
-        cls.server.socket = context.wrap_socket(
+        cls.server.socket = cls.context.wrap_socket(
             cls.server.socket, server_side=True, do_handshake_on_connect=False
         )
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
@@ -704,9 +975,9 @@ class Certificate(unittest.TestCase):
 
     def login(self, **given):
         Server.seen = []
-        quenvelt.Api("127.0.0.1", self.server.server_port, timeout=5, **given).login(
-            "bob@pve", "x", None
-        )
+        api = quenvelt.Api("127.0.0.1", self.server.server_port, timeout=5, **given)
+        api.login("bob@pve", "x", None)
+        return api
 
     def test_not_trusted(self):
         with self.assertRaisesRegex(quenvelt.Failure, "--fingerprint " + self.fingerprint):
@@ -724,6 +995,14 @@ class Certificate(unittest.TestCase):
 
     def test_any_certificate(self):
         self.login(insecure=True)
+        self.assertEqual(len(Server.seen), 1)
+
+    def test_another_certificate_after_the_login(self):
+        """The server closes the connection after every answer, so this is a new one."""
+        api = self.login(pin=self.fingerprint)
+        type(self).fingerprint = self.certificate("second")
+        with self.assertRaisesRegex(quenvelt.Failure, "another fingerprint"):
+            api.get("/version")
         self.assertEqual(len(Server.seen), 1)
 
 
