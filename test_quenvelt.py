@@ -518,6 +518,10 @@ class Guests(unittest.TestCase):
                 self.assertIn(f"{right} on /storage/bk", report["notes"][0])
             report = self.examine({}, {}, inherited={"/storage": [right]})
             self.assertEqual(len(report["notes"]), notes)
+        paths = {"/storage/bk": ["Datastore.Allocate"]}  # another storage is on the list
+        report = self.examine(paths, {}, stores=[BACKUPS, DISKS], **{listed: []},
+                              inherited={"/storage": WHOLE_STORAGE})
+        self.assertEqual(len(report["notes"]), 1)
         for more in (AUDIT, "Datastore.AllocateSpace"):
             report = self.examine({}, {}, inherited={"/storage": ["Datastore.Allocate", more]})
             self.assertEqual(report["notes"], [])
@@ -633,10 +637,13 @@ class Guests(unittest.TestCase):
     def network(self, net, paths, **more):
         """What a clone of a container on this network needs for it, or None."""
         config = {"cmode": "shell", "net0": f"name=eth0,{net}"}
-        more = {"/nodes/one/network": self.NETS, **more}
+        more = {"/nodes/one/network": self.NETS, "guest": {"status": "stopped"}, **more}
         found = self.copy(["VM.Clone"], config, new=self.NEW, paths=paths, **more)
         needs = [need for step in found for need in step["needs"] if "/sdn" in need]
+        needs += [step["only"] for step in found if "only" in step]
         return needs if found else None
+
+    UNSURE = "if office is a bridge of the node and not a network of a zone"
 
     def test_a_network_that_the_account_may_not_list(self):
         """A right on the bridges of the nodes is no right on a network of another zone."""
@@ -648,7 +655,8 @@ class Guests(unittest.TestCase):
                 for bridge in ("vmbr0", "vmbr1"):
                     found = self.network(f"bridge={bridge}", {local: rights}, **given)
                     self.assertEqual(found, [f"SDN.Use on {local}/{bridge}"])
-                self.assertIsNone(self.network("bridge=office", {local: rights}, **given))
+                found = self.network("bridge=office", {local: rights}, **given)
+                self.assertEqual(found, [f"SDN.Use on {local}/office", self.UNSURE])
                 given["inherited"] = {campus: rights}
                 self.assertIsNone(self.network("bridge=vmbr0", {campus: rights}, **given))
                 found = self.network("bridge=office", {campus: rights}, **given)
@@ -664,8 +672,30 @@ class Guests(unittest.TestCase):
         looks = {"inherited": {"/sdn": ["SDN.Audit"]}, **listed}
         self.assertIsNone(self.network("bridge=office", {"/sdn": ["SDN.Audit"]}, **looks))
         broken = {"/nodes/one/network": quenvelt.Refused(500, "broken")}
-        self.assertIsNone(self.network("bridge=office", {"/sdn": ["SDN.Use"]}, **given, **broken))
+        found = self.network("bridge=office", {"/sdn": ["SDN.Use"]}, **given, **broken)
+        self.assertEqual(found, [f"SDN.Use on {local}/office", self.UNSURE])
         self.assertIn("networks of node one", self.examine({}, {}, **broken)["notes"][0])
+
+    def test_a_restore_away_from_a_network_that_is_not_listed(self):
+        local = {"/sdn/zones/localnetwork": ["SDN.Use"]}
+        config = {"cmode": "shell", "net0": "name=eth0,bridge=office"}
+        given = {"paths": local, "inherited": local}
+        found = self.copy(["VM.Backup"], config, new=self.NEW, **given)
+        self.assertEqual(found[0]["only"], self.UNSURE)
+        for version in ("9.3.1", "8.4.1"):
+            new = [*self.NEW, "VM.Config.Network"]
+            found = self.copy(["VM.Backup"], config, new=new, version=version, **given)
+            self.assertNotIn("only", found[0])
+            self.assertIn("VM.Config.Network", found[0]["needs"][-1])
+            vmbr0 = "SDN.Use on /sdn/zones/localnetwork/vmbr0"
+            self.assertEqual(vmbr0 in found[0]["needs"], version[0] == "8")
+        # A clone keeps its network.
+        found = self.copy(["VM.Clone"], config, new=new, guest={"status": "stopped"}, **given)
+        self.assertEqual(found[0]["only"], self.UNSURE)
+        privs = ["VM.Backup", "VM.PowerMgmt", "VM.Console"]
+        config = {"net0": "name=eth0,bridge=office", "net1": "name=eth1,bridge=lab"}
+        want = "if lab and office are bridges of the node and not a network of a zone"
+        self.assertEqual(self.copy(privs, config, **given)[0]["only"], want)
 
     def test_vlans(self):
         bridge, use = "/sdn/zones/localnetwork/vmbr0", ["SDN.Use"]

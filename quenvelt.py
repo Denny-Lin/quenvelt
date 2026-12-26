@@ -193,6 +193,7 @@ class Rights:
     def __init__(self, api):
         self.api = api
         self.known = {path: set(privs) for path, privs in api.get("/access/permissions").items()}
+        self.entries = dict(self.known)  # known gets more with every question
         self.inherited = {}
 
     def ask(self, path):
@@ -209,8 +210,8 @@ class Rights:
         same parent have the same rights, so one question covers them.
         """
         path = f"{kind}/{name}"
-        if path in self.known:
-            return self.known[path]
+        if path in self.entries:
+            return self.entries[path]
         if kind not in self.inherited:
             unused = {"vms": UNUSED_ID, "sdn": UNUSED_VLAN}.get(kind.split("/")[1], "not-in-use")
             self.inherited[kind] = self.ask(f"{kind}/{unused}")
@@ -268,7 +269,7 @@ def full_control(api, user, rights, version):
     }
     # The list leaves out groups that it may not look at. Their members are not known.
     hidden = {entry["ugid"] for entry in acl if entry["type"] == "group"}
-    hidden |= {path[len(top) + 1 :] for path in rights.known if path.startswith(top + "/")}
+    hidden |= {path[len(top) + 1 :] for path in rights.entries if path.startswith(top + "/")}
     hidden -= set(groups)
     groups.update((name, []) for name in hidden)
     accounts = {account["userid"]: account for account in api.get("/access/users", full=1)}
@@ -474,8 +475,8 @@ def read_storages(nodes, rights, notes):
 
 def hidden_storages(rights, storages, notes):
     """Say which storages it has power over although the server does not list them."""
-    paths = {path for path in rights.known if re.fullmatch("/storage/.+", path)}
-    paths = {path: rights.known[path] for path in paths if path[len("/storage/") :] not in storages}
+    paths = {path for path in rights.entries if re.fullmatch("/storage/.+", path)}
+    paths = {path: rights.entries[path] for path in paths if path[len("/storage/") :] not in storages}
     paths["/storage"] = rights.on("/storage", "not-in-use")
     for path, mine in sorted(paths.items()):
         right = held(mine, "Datastore.Allocate", path)
@@ -646,7 +647,7 @@ class Guests:
             pools = {f"/pool/{pool['poolid']}" for pool in api.get("/pools")}
         except Refused:
             pools = set()
-        pools |= {path for path in rights.known if path.startswith("/pool/")}
+        pools |= {path for path in rights.entries if path.startswith("/pool/")}
         for path in sorted(pools):
             place = f"a new guest in the pool {path[len('/pool/'):]}"
             self.places.append((place, rights.ask(path) | others, "VM.Allocate"))
@@ -657,7 +658,7 @@ class Guests:
             zones = {net["vnet"]: net["zone"] for net in self.api.get("/cluster/sdn/vnets")}
         except Refused:
             zones = {}
-        known = sorted(path.split("/") for path in self.rights.known if "/sdn/zones/" in path)
+        known = sorted(path.split("/") for path in self.rights.entries if "/sdn/zones/" in path)
         for parts in known:
             if len(parts) > 4:
                 zones.setdefault(parts[4], parts[3])
@@ -688,10 +689,7 @@ class Guests:
             return None
         needs = []
         for name, tag, trunks in networks(config):
-            # The server lists every bridge and network that the account may use.
-            path = f"/sdn/zones/{self.zones.get(name)}/{name}"
-            if name not in self.zones:
-                return None
+            path = f"/sdn/zones/{self.zones.get(name, 'localnetwork')}/{name}"
             if trunks:
                 trunks = f"{tag or 1};{trunks}"  # without a tag, the server takes VLAN 1
                 each = [self.rights.on(path, vlan) for vlan in vlans(trunks)]
@@ -704,11 +702,23 @@ class Guests:
             needs.append(right)
         return needs
 
+    def unlisted(self, config):
+        """The condition if a network is in no list of the server.
+
+        It is a network of a zone that the account may not use, or a bridge that Proxmox did
+        not make itself, for example from /etc/network/interfaces.d.
+        """
+        names = {name for name, *_ in networks(config or {}) if name not in self.zones}
+        if not names:
+            return None
+        what = "is a bridge" if len(names) == 1 else "are bridges"
+        return f"if {' and '.join(sorted(names))} {what} of the node and not a network of a zone"
+
     def other_network(self):
         """What it takes to put a copy on another network than the original."""
         if self.version >= (9,):
             return []  # it may have none at all
-        paths = {path for path in self.rights.known if re.match(r"/sdn/zones/[^/]+/.", path)}
+        paths = {path for path in self.rights.entries if re.match(r"/sdn/zones/[^/]+/.", path)}
         paths |= {f"/sdn/zones/{zone}/{name}" for name, zone in self.zones.items()}
         rights = (held(self.rights.ask(path), "SDN.Use", path) for path in sorted(paths))
         return next(([right] for right in rights if right), None)
@@ -831,12 +841,15 @@ class Guests:
         every = "Permissions.Modify" in rights
         if every:
             rights = rights | GUEST_RIGHTS
-        inside, more, only = [*first, "VM.PowerMgmt"], self.connected(config), None
-        if more is None:  # then the copy needs another network, or none
-            more = self.other_network()
-            if more is None:
+        inside, only = [*first, "VM.PowerMgmt"], None
+        more, unsure = self.connected(config), self.unlisted(config)
+        if more is None or (unsure and restored):  # better give the copy another network, or none
+            other = self.other_network()
+            if other is not None and "VM.Config.Network" in rights:
+                more, unsure = other, None
+                inside.append("VM.Config.Network")
+            elif more is None:
                 return None
-            inside.append("VM.Config.Network")
         if kind == "lxc":
             inside.append("VM.Console")
             if has_folder(config or {}):
@@ -859,6 +872,7 @@ class Guests:
             only = step.get("only")
         if not rights.issuperset(inside):
             return None
+        only = also(unsure, only)
         return ["Permissions.Modify"] if every else list(dict.fromkeys(inside)), more, only
 
     def new_password(self):
@@ -886,7 +900,8 @@ class Guests:
             return []
         backup, disk, nets = needed
         how = "back it up and restore it over itself with a new root password"
-        return [way(how, *needs, backup, disk, *nets, only=self.new_password())]
+        only = also(self.unlisted(config), self.new_password())
+        return [way(how, *needs, backup, disk, *nets, only=only)]
 
     def ways(self, guest, config, mine):
         ways = []
@@ -931,7 +946,7 @@ class Guests:
                     about = {"vmid": item["vmid"], "type": backup_kind(item), "node": item["node"]}
                     listed.setdefault(str(item["vmid"]), {**about, "visible": False})
         # A right on one guest does not include seeing its name.
-        for path, privileges in self.rights.known.items():
+        for path, privileges in self.rights.entries.items():
             found = re.fullmatch(r"/vms/(\d+)", path)
             if found and found[1] != UNUSED_ID and privileges:
                 listed.setdefault(found[1], {"vmid": int(found[1]), "visible": False})
