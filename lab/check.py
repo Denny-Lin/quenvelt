@@ -126,6 +126,11 @@ class Client:
         return shown
 
 
+def settle():
+    """The node reads the status of its guests only every ten seconds."""
+    time.sleep(25)
+
+
 def look(user, secret):
     api = quenvelt.Api(HOST, PORT, True)
     api.login(user, secret, None)
@@ -605,6 +610,7 @@ def container_cloner():
     r, c = look(*me), Client(*me)
     clone = {"newid": 902, "pool": "farm", "full": 1, "storage": "disks"}
     c.task("POST", "/nodes/pve/lxc/200/status/stop")
+    settle()
     same("container cloner: not without the network", ways(r, 200), [])
     same("container cloner: refused", c("POST", "/nodes/pve/lxc/200/clone", **clone)[0], 403)
     node("pveum acl modify /sdn/zones/localnetwork/vmbr0 --users ctclone@pve --roles PVESDNUser")
@@ -635,7 +641,7 @@ MENU = "restart it and start a root shell from its boot menu"
 
 def boot_menu():
     """The image is as Alpine makes it: a boot loader without a password, on the serial console."""
-    print(node("qm guest exec 100 -- cat /boot/extlinux.conf | jq -r '.\"out-data\"'"))
+    print(node("qm guest exec 100 -- cat /boot/extlinux.conf").replace("\\n", "\n"))
     role("Helper", "VM.Audit VM.Console VM.PowerMgmt")
     me = user("helper", ("/vms/101", "Helper"))
     r, c = look(*me), Client(*me)
@@ -730,12 +736,15 @@ def tpm_and_devices():
               ("/sdn/zones/localnetwork/vmbr0", "PVESDNUser"))
     r, c = look(*me), Client(*me)
     given = {"pool": "farm", "full": 1}
+    settle()
+    r = look(*me)
     same("TPM: claimed", ways(r, 101), ["stop it, clone it as a new guest in the pool farm and open that"])
     done = c.task("POST", "/nodes/pve/qemu/101/clone", newid=908, **given)
     same("TPM: not while it runs", "TPM" in done, True)
     same("TPM: stops it", c.task("POST", "/nodes/pve/qemu/101/status/stop"), "OK")
     same("TPM: clones it", c.task("POST", "/nodes/pve/qemu/101/clone", newid=908, **given), "OK")
     node("qm destroy 908; qm set 101 --delete tpmstate0; qm set 101 --usb0 spice")
+    settle()
     same("USB of SPICE: claimed", ways(look(*me), 101), ["clone it as a new guest in the pool farm and open that"])
     same("USB of SPICE: clones it", c.task("POST", "/nodes/pve/qemu/101/clone", newid=908, **given), "OK")
     node("qm destroy 908; qm set 101 --delete usb0; qm set 101 --rng0 source=/dev/hwrng")
