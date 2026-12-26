@@ -351,6 +351,16 @@ class FullControl(unittest.TestCase):
         answers["/access/users"] = []  # this is what a token gets
         fake = Fake(rights, answers=answers)
         self.assertEqual(self.check(fake, "bob@pve!t"), ([], ["admins", "x"], []))
+        shown = {path: ["User.Modify"] for path in rights}  # then the list has the members
+        answers["/access/groups"][0]["users"] = "amy@pve"
+        self.assertEqual(self.check(Fake(shown, answers=answers), "bob@pve!t"), ([], [], []))
+        acl = self.seeing().answers  # it sees which of the groups is a strong one
+        more = {**answers, **{path: acl[path] for path in ("/access/acl", "/access/roles")}}
+        sees = {**rights, "/access": ["Sys.Audit"]}
+        self.assertEqual(self.check(Fake(sees, answers=more), "bob@pve!t"), ([], ["admins"], []))
+        own = {"type": "user", "ugid": "bob@pve", "path": "/", "roleid": "PVEAuditor"}
+        more["/access/acl"] = [*more["/access/acl"], own]
+        self.assertEqual(self.check(Fake(sees, answers=more), "bob@pve!t"), ([], [], []))
         answers["/access/users/bob%40pve/token/t"] = {"privsep": 1}
         self.assertEqual(self.check(Fake(rights, answers=answers), "bob@pve!t"), ([], [], []))
         rights["/access/realm/pve"] = ["Realm.AllocateUser"]
@@ -370,8 +380,9 @@ class FullControl(unittest.TestCase):
             groups = [{"groupid": "admins"}, {"groupid": "ops", "users": users}]
             fake = self.seeing(acl=[nothing], **{"/access/groups": groups})
             self.assertEqual(self.check(fake)[0][0].partition(" the group")[0], want)
-        nothing["path"] = "/vms"
-        self.assertIn("add bob@pve", self.check(self.seeing(acl=[nothing]))[0][0])
+        for more in ({"path": "/vms"}, {"type": "user", "ugid": "admins"}):
+            found = self.check(self.seeing(acl=[{**nothing, **more}]))[0]
+            self.assertIn("add bob@pve", found[0])
 
     def test_a_group_that_the_list_leaves_out(self):
         """With NoAccess on a group, only the permissions show that it exists."""
@@ -507,6 +518,9 @@ class Guests(unittest.TestCase):
                 self.assertIn(f"{right} on /storage/bk", report["notes"][0])
             report = self.examine({}, {}, inherited={"/storage": [right]})
             self.assertEqual(len(report["notes"]), notes)
+        for more in (AUDIT, "Datastore.AllocateSpace"):
+            report = self.examine({}, {}, inherited={"/storage": ["Datastore.Allocate", more]})
+            self.assertEqual(report["notes"], [])
         for paths in ({"/storage/bk": WHOLE_STORAGE}, {"/storage": ["Datastore.Allocate"]}):
             report = self.examine(paths, {}, stores=[BACKUPS], **{listed: []})
             self.assertEqual(report["notes"], [])  # the second one is not propagated
@@ -642,10 +656,16 @@ class Guests(unittest.TestCase):
         given = {"inherited": {"/sdn": ["SDN.Use"]}}
         found = self.network("bridge=office", {"/sdn": ["SDN.Use"]}, **given)
         self.assertEqual(found, ["SDN.Use on /sdn/zones/not-listed/office"])
+        found = self.network("bridge=vmbr0", {"/sdn": ["SDN.Use"]}, **given)
+        self.assertEqual(found, [f"SDN.Use on {local}/vmbr0"])
+        two = {"/sdn/zones/alpha": ["SDN.Audit"], campus: ["SDN.Use"]}
+        found = self.network("bridge=office", two, inherited=two)
+        self.assertEqual(found, [f"SDN.Use on {campus}/office"])
         looks = {"inherited": {"/sdn": ["SDN.Audit"]}, **listed}
         self.assertIsNone(self.network("bridge=office", {"/sdn": ["SDN.Audit"]}, **looks))
-        given["/nodes/one/network"] = quenvelt.Refused(500, "broken")
-        self.assertIsNone(self.network("bridge=office", {"/sdn": ["SDN.Use"]}, **given))
+        broken = {"/nodes/one/network": quenvelt.Refused(500, "broken")}
+        self.assertIsNone(self.network("bridge=office", {"/sdn": ["SDN.Use"]}, **given, **broken))
+        self.assertIn("networks of node one", self.examine({}, {}, **broken)["notes"][0])
 
     def test_vlans(self):
         bridge, use = "/sdn/zones/localnetwork/vmbr0", ["SDN.Use"]
@@ -807,9 +827,11 @@ class Guests(unittest.TestCase):
         want = ["back it up, restore it as a new guest and open a clone of that"]
         self.assertEqual(how(found), want)
         self.assertIn("VM.Allocate, VM.Clone, VM.PowerMgmt", found[0]["needs"][-1])
+        given["new"] = [ADMIN]
+        self.assertEqual(how(self.copy(["VM.Backup"], {}, **given)), want)
 
     def test_a_template_over_another_guest(self):
-        privs = ["VM.Audit", "VM.PowerMgmt", "VM.Console", "VM.Config.Options"]
+        privs = ["VM.Audit", "VM.PowerMgmt", "VM.Console", "VM.Config.Options", "VM.Clone"]
         listed = "/nodes/one/storage/bk/content?backup"
         for kind, right, version, count in (
             ("qemu", "VM.Allocate", "9.3.1", 1),
