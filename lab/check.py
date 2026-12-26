@@ -838,14 +838,14 @@ def zones():
     node("qm destroy 911")
 
     # VLANs, each with a right of its own
-    node("qm set 101 --net0 'virtio,bridge=vmbr0,tag=5,trunks=7;9'")
     bridge = "/sdn/zones/localnetwork/vmbr0"
-    for tags, works in (((5, 7), False), ((5, 7, 9), True)):
+    for tag, tags, works in (("tag=5,", (5, 7), False), ("tag=5,", (5, 7, 9), True), ("", (7, 9), not NINE), ("", (1, 7, 9), True)):
+        node(f"qm set 101 --net0 'virtio,bridge=vmbr0,{tag}trunks=7;9'")
         me = user("clerk5", ("/vms/101", "CtClone"), ("/pool/farm", "PoolMaker"), ("/storage/disks", "PVEDatastoreUser"),
                   *((f"{bridge}/{tag}", "NetUse") for tag in tags))
         r, c = look(*me), Client(*me)
-        same(f"VLANs {tags}: claimed", ways(r, 101), want if works else [])
-        same(f"VLANs {tags}: clones it", c.task("POST", "/nodes/pve/qemu/101/clone", **given) == "OK", works)
+        same(f"VLANs {tag}{tags}: claimed", ways(r, 101), want if works else [])
+        same(f"VLANs {tag}{tags}: clones it", c.task("POST", "/nodes/pve/qemu/101/clone", **given) == "OK", works)
         node("qm destroy 910", check=False)
     node("qm set 101 --net0 virtio,bridge=vmbr0; ip link delete office")
 
@@ -1097,6 +1097,9 @@ def terraform():
     same("terraform: no full control", r["full_control"], [])
     same("terraform: really none", c("PUT", "/access/acl", path="/", users=me[0], roles="Administrator")[0], 403)
     same("terraform: sees all guests", [g["id"] for g in r["guests"]], [100, 101, 102, 200, 201])
+    own = "upload a CD image that opens the disk by itself and start it from that"
+    same("terraform: a CD of its own", (own in ways(r, 100), own in ways(r, 101)), (True, True))
+    same("terraform: start command on 9 only", has(r, 200, "start command"), NINE)
     agrees("terraform", r, c)
     role("TerraformAll", TERRAFORM + " Permissions.Modify User.Modify Realm.AllocateUser")
     me = user("terraform2", ("/", "TerraformAll"))
@@ -1149,7 +1152,8 @@ def commvault():
     same("commvault: cloud-init of 100", has(r, 100, "cloud-init"), True)
     same("commvault: 101 on 8 only", len(ways(r, 101)), 0 if NINE else 2)
     same("commvault: no console", c("POST", "/nodes/pve/lxc/200/termproxy")[0], 403)
-    same("commvault: no container", (ways(r, 200), ways(r, 201)), ([], []))
+    command = ["give it another start command, which runs as root, and restart it"] if NINE else []
+    same("commvault: containers on 9 only", (ways(r, 200), ways(r, 201)), (command, command))
     agrees("commvault", r, c)
 
 
@@ -1314,11 +1318,248 @@ def clone_needs_more():
         free = what == "card" and NINE
         same(f"clone, {what}: claimed", ways(look(*me), 101), want if free else [])
         if not free:
-            same(f"clone, {what}: refused", c("POST", "/nodes/pve/qemu/101/clone", **given)[0], 403)
+            same(f"clone, {what}: refused", c.task("POST", "/nodes/pve/qemu/101/clone", **given) == "OK", False)
             node(f"pveum acl modify {path} --propagate 0 --users clerk4@pve --roles {right}")
-            same(f"clone, {what}: claimed with the right", ways(look(*me), 101), want)
+            works = what != "card"  # on version 8, only root may use it
+            same(f"clone, {what}: claimed with the right", ways(look(*me), 101), want if works else [])
+            if not works:
+                same(f"clone, {what}: still refused", c.task("POST", "/nodes/pve/qemu/101/clone", **given) == "OK", False)
+                node(f"qm set 101 --delete {remove}", check=False)
+                continue
         same(f"clone, {what}: clones it", c.task("POST", "/nodes/pve/qemu/101/clone", **given), "OK")
         node(f"qm destroy 907; qm set 101 --delete {remove}", check=False)
+
+
+def start_command():
+    """Without the console, another start command makes the account root in a container."""
+    role("NoConsole", "VM.Audit VM.Config.Options VM.PowerMgmt")
+    me = user("noconsole", ("/vms/200", "NoConsole"))
+    r, c = look(*me), Client(*me)
+    want = "give it another start command, which runs as root, and restart it"
+    same("start command: claimed on 9 only", ways(r, 200), [want] if NINE else [])
+    base = "/nodes/pve/lxc/200"
+    same("start command: no console", c("POST", base + "/termproxy")[0], 403)
+    status = c("PUT", base + "/config", entrypoint="/bin/sh -c 'id > /made-by-lab; exec /sbin/init'")[0]
+    same("start command: sets it on 9 only", status == 200, NINE)
+    if NINE:
+        same("start command: stops", c.task("POST", base + "/status/stop"), "OK")
+        same("start command: starts", c.task("POST", base + "/status/start"), "OK")
+        time.sleep(15)
+        same("start command: ran as root", "uid=0(root)" in node("pct exec 200 -- cat /made-by-lab", check=False), True)
+        same("start command: the guest works", "running" in node("pct status 200"), True)
+        node("pct exec 200 -- rm -f /made-by-lab; pct set 200 --delete entrypoint; pct stop 200; pct start 200", check=False)
+
+
+OWN_CD = r"""
+set -eu
+export DEBIAN_FRONTEND=noninteractive
+command -v xorriso >/dev/null || { apt-get update -q; apt-get install -qy xorriso; } >/dev/null 2>&1
+rm -rf /root/own; mkdir -p /root/own/etc/runlevels/default /root/own/etc/local.d; cd /root/own
+ln -s /etc/init.d/local etc/runlevels/default/local; touch etc/.default_boot_services
+cat > etc/local.d/lab.start <<'END'
+#!/bin/sh
+mkdir -p /disk; modprobe ext4
+for d in /dev/sda /dev/sda[0-9]*; do
+  mount -t ext4 $d /disk 2>/dev/null || continue
+  [ -f /disk/etc/shadow ] && id > /disk/etc/made-by-lab
+  umount /disk
+done
+sync; poweroff
+END
+chmod +x etc/local.d/lab.start
+tar czf /root/lab.apkovl.tar.gz etc; rm -f /var/lib/vz/template/iso/own.iso
+xorriso -indev /var/lib/vz/template/iso/alpine-virt.iso -outdev /var/lib/vz/template/iso/own.iso -map /root/lab.apkovl.tar.gz /lab.apkovl.tar.gz -boot_image any replay 2>&1 | tail -3
+"""
+
+
+def own_cd():
+    """A CD of the account opens the disk without anybody at the console."""
+    subprocess.run(["bash", "lab/vm.sh", "run", "bash -s"], input=OWN_CD, text=True, check=True, timeout=600)
+    role("NoConsoleVm", "VM.Audit VM.PowerMgmt VM.Config.CDROM VM.Config.Disk")
+    role("NoConsoleVm2", "VM.Audit VM.PowerMgmt VM.Config.CDROM")
+    role("CdMaker", "Datastore.AllocateTemplate Datastore.Audit")
+    me = user("nocd", ("/vms/101", "NoConsoleVm2"), ("/storage/local", "CdMaker"))
+    r, c = look(*me), Client(*me)
+    base = "/nodes/pve/qemu/101"
+    order = "order=ide2;scsi0"
+    same("own CD: not claimed without the boot order", ways(r, 101), [])
+    same("own CD: puts it in", c("PUT", base + "/config", ide2="local:iso/own.iso,media=cdrom")[0], 200)
+    same("own CD: may not change the order", c("PUT", base + "/config", boot=order)[0], 403)
+    node(f"qm set 101 --boot '{order}'")
+    want = ["upload a CD image that opens the disk by itself and start it from that"]
+    same("own CD: claimed if the CD is first", ways(look(*me), 101), want)
+    node("qm set 101 --boot order=scsi0 --delete ide2; qm stop 101")
+    settle()
+    me = user("nocd2", ("/vms/101", "NoConsoleVm"), ("/storage/local", "CdMaker"))
+    r, c = look(*me), Client(*me)
+    same("own CD: claimed", ways(r, 101), want)
+    same("own CD: no console", c("POST", base + "/termproxy")[0], 403)
+    same("own CD: uploads one", upload(c, "local", "tiny.iso", b"x" * 4096), 200)
+    same("own CD: puts it in again", c("PUT", base + "/config", ide2="local:iso/own.iso,media=cdrom")[0], 200)
+    same("own CD: changes the order", c("PUT", base + "/config", boot=order)[0], 200)
+    same("own CD: starts it", c.task("POST", base + "/status/start"), "OK")
+    end = time.time() + 900
+    while "stopped" not in node("qm status 101") and time.time() < end:
+        time.sleep(10)
+    same("own CD: did its work and stopped", "stopped" in node("qm status 101"), True)
+    shown = node("modprobe nbd max_part=8; file=$(pvesm path $(qm config 101 | sed -n 's/^scsi0: \\([^,]*\\).*/\\1/p')); "
+                 "qemu-nbd --read-only -f $(qemu-img info $file | sed -n 's/^file format: //p') --connect=/dev/nbd1 $file; sleep 3; "
+                 "for d in /dev/nbd1 /dev/nbd1p*; do mount -o ro,noload $d /mnt 2>/dev/null || continue; cat /mnt/etc/made-by-lab; umount /mnt; done; "
+                 "qemu-nbd --disconnect /dev/nbd1", check=False)
+    same("own CD: was root on the disk", "uid=0(root)" in shown, True)
+    node("qm stop 101; qm set 101 --boot order=scsi0 --delete ide2; rm -f /var/lib/vz/template/iso/tiny.iso", check=False)
+
+
+def upload(c, storage, name, data):
+    line = "----lab" + str(int(time.time()))
+    part = f'--{line}\r\nContent-Disposition: form-data; name="content"\r\n\r\niso\r\n'
+    part += f'--{line}\r\nContent-Disposition: form-data; name="filename"; filename="{name}"\r\n'
+    part += "Content-Type: application/octet-stream\r\n\r\n"
+    body = part.encode() + data + f"\r\n--{line}--\r\n".encode()
+    head = {**c.head, "Content-Type": f"multipart/form-data; boundary={line}"}
+    ask = urllib.request.Request(f"https://{HOST}:{PORT}/api2/json/nodes/pve/storage/{storage}/upload", body, head)
+    try:
+        with urllib.request.urlopen(ask, context=TLS, timeout=120) as answer:
+            return answer.status
+    except urllib.error.HTTPError as error:
+        return error.code
+
+
+def balancer():
+    """What a load balancer for Proxmox asks for. It can send guests to another cluster, here to the same node."""
+    role("Balancer", "Datastore.Audit Sys.Audit VM.Audit VM.Migrate")
+    me = user("balancer", ("/", "Balancer"))
+    r, c = look(*me), Client(*me)
+    how = "migrate it to a Proxmox VE that you control, which stops it here, and open it there"
+    same("balancer: claimed on 8 only", (ways(r, 200), ways(r, 100)), ([], []) if NINE else ([how], [how]))
+    print_ = node("openssl x509 -in /etc/pve/local/pve-ssl.pem -noout -fingerprint -sha256").strip().split("=")[1]
+    end = f"apitoken=PVEAPIToken={ROOT[0]}={ROOT[1]},host=127.0.0.1,fingerprint={print_}"
+    given = {"target_endpoint": end, "target_storage": "disks", "target_bridge": "vmbr0"}
+    box = {"target_vmid": 930, "restart": 1, "timeout": 20, **given}
+    if NINE:
+        same("balancer: refused", c("POST", "/nodes/pve/lxc/200/remote_migrate", **box)[0], 403)
+        role("Balancer", "Datastore.Audit Sys.Audit VM.Audit VM.Migrate VM.Config.Disk")
+        r = look(*me)
+        same("balancer: claimed with VM.Config.Disk", (ways(r, 200), ways(r, 101)[:1]), ([how], [how]))
+        same("balancer: 100 has a password for cloud-init", ways(r, 100), [])
+        same("balancer: 100 refused", c("POST", "/nodes/pve/qemu/100/remote_migrate", target_vmid=931, online=1, **given)[0], 403)
+    before = node("pct exec 200 -- grep ^root: /etc/shadow")
+    same("balancer: sends the container", c.task("POST", "/nodes/pve/lxc/200/remote_migrate", **box), "OK")
+    print(node("pct list; pct status 930; pct start 930; sleep 5", check=False))
+    same("balancer: it is there", node("pct exec 930 -- grep ^root: /etc/shadow", check=False), before)
+    same("balancer: it is stopped here", "stopped" in node("pct status 200"), True)
+    print(node("pct stop 930; pct destroy 930; pct unlock 200; pct start 200", check=False))
+
+    node("qm status 101 | grep -q running || qm start 101")
+    settle()
+    node("qm set 101 --ide2 local:iso/alpine-virt.iso,media=cdrom")
+    machine = {"target_vmid": 931, "online": 1, **given}
+    same("balancer: not with a CD: no claim", ways(look(*me), 101), [])
+    same("balancer: not with a CD", c.task("POST", "/nodes/pve/qemu/101/remote_migrate", **machine) == "OK", False)
+    node("qm unlock 101; qm destroy 931", check=False)
+    node("qm set 101 --delete ide2")
+    same("balancer: claims the machine", ways(look(*me), 101), [how])
+    done = c.task("POST", "/nodes/pve/qemu/101/remote_migrate", **machine)
+    same("balancer: sends the machine", done, "OK")
+    print(node("qm list; qm status 931; ls -l /srv/disks/images/931", check=False))
+    same("balancer: the machine is there", "running" in node("qm status 931", check=False), True)
+    same("balancer: the machine is stopped here", "stopped" in node("qm status 101"), True)
+    print(node("qm stop 931; qm destroy 931; qm unlock 101; qm config 101", check=False))
+
+
+def replaced_devices():
+    """A USB stick of the node, as home automation uses it, keeps others from the copy, but not from a restore."""
+    role("Copier", "VM.Audit VM.Backup VM.Clone")
+    role("StickMaker", "VM.Audit VM.Allocate VM.PowerMgmt VM.Console VM.Config.Options VM.Config.HWType")
+    node("pvesh create /pools --poolid farm 2>/dev/null; qm stop 101; qm set 101 --usb0 host=1234:5678 --rng0 source=/dev/hwrng", check=False)
+    settle()
+    me = user("sticky", ("/vms/101", "Copier"), ("/pool/farm", "StickMaker"), ("/storage", "PVEDatastoreUser"),
+              ("/sdn/zones/localnetwork", "PVESDNUser"))
+    r, c = look(*me), Client(*me)
+    same("devices: claimed", ways(r, 101), ["back it up, restore it with rng0=/dev/urandom and usb0=spice as a new guest in the pool farm and open that"])
+    same("devices: no clone", c.task("POST", "/nodes/pve/qemu/101/clone", newid=932, pool="farm", full=1) == "OK", False)
+    node("qm destroy 932", check=False)
+    same("devices: backup", c.task("POST", "/nodes/pve/vzdump", vmid=101, storage="nightly", mode="stop"), "OK")
+    again = {"archive": newest_backup(c, 101), "storage": "disks", "pool": "farm", "unique": 1}
+    for more in ({}, {"usb0": "spice"}, {"rng0": "/dev/urandom"}):
+        same(f"devices: not with {more}", c.task("POST", "/nodes/pve/qemu", vmid=932, **more, **again) == "OK", False)
+        node("qm destroy 932", check=False)
+    same("devices: restores it", c.task("POST", "/nodes/pve/qemu", vmid=932, usb0="spice", rng0="/dev/urandom", **again), "OK")
+    same("devices: starts it", c.task("POST", "/nodes/pve/qemu/932/status/start"), "OK")
+    same("devices: has a console", c("POST", "/nodes/pve/qemu/932/termproxy")[0], 200)
+    node("qm stop 932; qm destroy 932; qm set 101 --delete usb0,rng0")
+
+
+def target_that_runs():
+    """A restore over a guest that runs. On version 8, the right to stop it is not always needed."""
+    node("qm create 206 --name busy --memory 256 --kvm 0 --cpu qemu64 --serial0 socket; qm start 206")
+    settle()
+    role("Owner", "VM.Audit VM.Allocate VM.Console VM.Config.Options VM.Config.Network VM.Config.Cloudinit")
+    me = user("owner", ("/vms/206", "Owner"), ("/storage", "PVEDatastoreAdmin"), ("/sdn/zones/localnetwork/vmbr0", "PVESDNUser"))
+    r, c = look(*me), Client(*me)
+    over = "restore its backup over guest 206, which is then lost, and open that"
+    step = next(g["ways"] for g in r["guests"] if g["id"] == 101)
+    same("runs: claimed on 8 only", [w["how"] for w in step], [] if NINE else [over])
+    if not NINE:
+        same("runs: with a condition", step[0]["only"].startswith("once somebody stops 206"), True)
+    given = {"archive": newest_backup(c, 101), "storage": "disks", "net0": "virtio,bridge=vmbr0", "force": 1, "start": 1}
+    same("runs: not while it runs", c.task("POST", "/nodes/pve/qemu", vmid=206, **given) == "OK", False)
+    same("runs: may not stop it", c("POST", "/nodes/pve/qemu/206/status/stop")[0], 403)
+    node("qm stop 206")
+    if not NINE:
+        same("runs: restores and starts it", c.task("POST", "/nodes/pve/qemu", vmid=206, **given), "OK")
+        same("runs: has a console", c("POST", "/nodes/pve/qemu/206/termproxy")[0], 200)
+    node("qm stop 206; qm destroy 206", check=False)
+
+
+def later():
+    """Cloud-init works without the right to restart the guest, but only once somebody does it."""
+    role("CloudOnly", "VM.Audit VM.Config.Cloudinit")
+    me = user("cloudy", ("/vms/102", "CloudOnly"))
+    r, c = look(*me), Client(*me)
+    step = r["guests"][0]["ways"]
+    same("later: claimed", [(w["how"], w.get("only")) for w in step], [("set a new password or SSH key with cloud-init", "after its next restart")])
+    before = node("qm guest exec 102 -- grep ^alpine: /etc/shadow")
+    same("later: sets a password", c("PUT", "/nodes/pve/qemu/102/config", cipassword="later-password")[0], 200)
+    same("later: may not restart it", c("POST", "/nodes/pve/qemu/102/status/stop")[0], 403)
+    node("qm stop 102; qm start 102")
+    same("later: guest is back", agent_up(102), True)
+    after, end = before, time.time() + 600
+    while after == before and time.time() < end:
+        time.sleep(10)
+        after = node("qm guest exec 102 -- grep ^alpine: /etc/shadow", check=False) or before
+    same("later: the password in the guest changed", after != before, True)
+
+
+def snapshots():
+    """The clone of a container that runs, from a snapshot that somebody made, on two kinds of storage."""
+    role("CtClone2", "VM.Audit VM.Clone")
+    role("PoolMaker", "VM.Audit VM.Allocate VM.PowerMgmt VM.Console VM.Config.Options")
+    print(node("pvesh create /pools --poolid farm 2>/dev/null; truncate -s 3G /srv/thin.img /srv/zfs.img; loop=$(losetup -f --show /srv/thin.img); "
+               "pvcreate -f $loop && vgcreate labthin $loop && lvcreate -L 2G -T labthin/pool && pvesm add lvmthin thin --vgname labthin --thinpool pool --content rootdir,images; "
+               "modprobe zfs; zpool create -f labzfs /srv/zfs.img && pvesm add zfspool tank --pool labzfs --content rootdir,images; "
+               "pct stop 200; for p in '940 thin' '941 tank'; do set -- $p; pct clone 200 $1 --full 1 --storage $2 --hostname snap$1; pct start $1; pct snapshot $1 before; done; "
+               "pct start 200; pct list; pvesm status", check=False))
+    settle()
+    for number, storage, works in ((940, "thin", True), (941, "tank", False)):
+        me = user("snapper", (f"/vms/{number}", "CtClone2"), ("/pool/farm", "PoolMaker"), ("/storage/disks", "PVEDatastoreUser"),
+                  ("/sdn/zones/localnetwork/vmbr0", "PVESDNUser"))
+        r, c = look(*me), Client(*me)
+        step = next(g["ways"] for g in r["guests"] if g["id"] == number)
+        same(f"snapshot on {storage}: claimed", [(w["how"], w["only"]) for w in step],
+             [("clone its snapshot before as a new guest in the pool farm and open that", "if its storage can copy a snapshot, which ZFS cannot")])
+        given = {"newid": 942, "pool": "farm", "full": 1, "storage": "disks"}
+        same(f"snapshot on {storage}: not without it", c.task("POST", f"/nodes/pve/lxc/{number}/clone", **given) == "OK", False)
+        node("pct destroy 942", check=False)
+        done = c.task("POST", f"/nodes/pve/lxc/{number}/clone", snapname="before", **given)
+        same(f"snapshot on {storage}: clones it", done == "OK", works)
+        if not works:
+            print(done)
+        else:
+            same("snapshot: switches the console", c("PUT", "/nodes/pve/lxc/942/config", cmode="shell")[0], 200)
+            same("snapshot: is root in the clone", open_copy("snapshot", c, 942), True)
+        node(f"pct stop 942; pct destroy 942; pct stop {number}; pct destroy {number}", check=False)
+    node("pvesm remove thin; pvesm remove tank; zpool destroy labzfs; vgremove -fy labthin; losetup -D; rm -f /srv/thin.img /srv/zfs.img", check=False)
 
 
 def odd_names():
@@ -1384,6 +1625,7 @@ def main():
                  cloner, agent_switched_off, other_cd, boot_menu, deleted_guest, over_its_own_guest,
                  privileged_container, tpm_and_devices, editor_of_users, hidden_group,
                  mover, pool_by_name, groups_without_access, what_a_restore_deletes, start_with_a_restore, clone_needs_more,
+                 start_command, own_cd, balancer, replaced_devices, target_that_runs, later, snapshots,
                  odd_names, slow_storage, zones, templates, cpu_model,
                  second_factor, command_line, root, hidden_things):
         if only and case.__name__ not in only:
