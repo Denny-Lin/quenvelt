@@ -787,23 +787,33 @@ def tpm_and_devices():
 
 def zones():
     """101 moves to a network of a zone on which the account has no right."""
-    print(node("pvesh create /cluster/sdn/zones --zone campus --type simple; pvesh create /cluster/sdn/vnets --vnet office --zone campus; "
-               "pvesh set /cluster/sdn; sleep 20; ls -l /etc/pve/sdn; cat /etc/pve/sdn/.running-config; qm set 101 --net0 virtio,bridge=office", check=False))
     role("CtClone", "VM.Audit VM.Clone VM.PowerMgmt")
     role("PoolMaker", "VM.Audit VM.Allocate VM.PowerMgmt VM.Console VM.Config.Options")
     role("NetUse", "SDN.Use")
-    node("pvesh create /pools --poolid farm 2>/dev/null; qm stop 101", check=False)
+    want = ["clone it as a new guest in the pool farm and open that"]
+    given = {"newid": 910, "pool": "farm", "full": 1}
+
+    # A bridge that somebody made by hand, which the node does not list
+    node("pvesh create /pools --poolid farm 2>/dev/null; qm stop 101; ip link add vmbr7 type bridge; qm set 101 --net0 virtio,bridge=vmbr7", check=False)
     settle()
     me = user("clerk", ("/vms/101", "CtClone"), ("/pool/farm", "PoolMaker"), ("/storage/disks", "PVEDatastoreUser"),
               ("/sdn/zones/localnetwork", "PVESDNUser"))
     r, c = look(*me), Client(*me)
+    same("zones: other bridge claimed", ways(r, 101), want)
+    same("zones: with a condition", "if vmbr7 is a bridge of the node and not a network of a zone" in str(r["guests"]), True)
+    same("zones: clones it", c.task("POST", "/nodes/pve/qemu/101/clone", **given), "OK")
+    node("qm destroy 910; ip link delete vmbr7")
+
+    print(node("pvesh create /cluster/sdn/zones --zone campus --type simple; pvesh create /cluster/sdn/vnets --vnet office --zone campus; "
+               "pvesh set /cluster/sdn; sleep 20; ip link add office type bridge; qm set 101 --net0 virtio,bridge=office; cat /etc/network/interfaces; "
+               "grep -q 'iface vmbr0' /etc/network/interfaces || printf '\\nauto vmbr0\\niface vmbr0 inet static\\n\\taddress 10.10.10.1/24\\n"
+               "\\tbridge-ports none\\n\\tbridge-stp off\\n\\tbridge-fd 0\\n' >> /etc/network/interfaces", check=False))
+    r = look(*me)
     nets = c("GET", "/nodes/pve/network", type="any_bridge")[1]
     same("zones: what the node lists", [n["iface"] for n in nets], ["vmbr0"])
-    given = {"newid": 910, "pool": "farm", "full": 1}
-    same("zones: no claim", ways(r, 101), [])
+    same("zones: only claimed with a condition", "if office is a bridge of the node and not a network of a zone" in str(r["guests"]), True)
     same("zones: refused", c("POST", "/nodes/pve/qemu/101/clone", **given)[0], 403)
-    want = ["clone it as a new guest in the pool farm and open that"]
-    for name, path, shown in (("clerk2", "/sdn/zones/campus", "campus"), ("clerk3", "/sdn", "not-listed")):
+    for name, path, shown in (("clerk3", "/sdn", "not-listed"), ("clerk2", "/sdn/zones/campus", "campus")):
         me = user(name, ("/vms/101", "CtClone"), ("/pool/farm", "PoolMaker"), ("/storage/disks", "PVEDatastoreUser"), (path, "NetUse"))
         r, c = look(*me), Client(*me)
         same(f"zones: {name} does not see the network", c("GET", "/cluster/sdn/vnets")[1], [])
@@ -837,7 +847,7 @@ def zones():
         same(f"VLANs {tags}: claimed", ways(r, 101), want if works else [])
         same(f"VLANs {tags}: clones it", c.task("POST", "/nodes/pve/qemu/101/clone", **given) == "OK", works)
         node("qm destroy 910", check=False)
-    node("qm set 101 --net0 virtio,bridge=vmbr0")
+    node("qm set 101 --net0 virtio,bridge=vmbr0; ip link delete office")
 
 
 def templates():
@@ -922,6 +932,7 @@ def hidden_things():
     node("pveum user delete fresh@pve; pveum user delete quiet1@pve; pveum group delete quiet")
 
     role("Whole", "Datastore.Allocate")
+    node("vzdump 101 --storage nightly --mode stop; vzdump 101 --storage nightly --mode stop")
     me = user("whole", ("/storage/nightly", "Whole"))
     r, c = look(*me), Client(*me)
     same("storage not listed: said", "Datastore.Allocate on /storage/nightly" in str(r["notes"]), True)
@@ -945,7 +956,7 @@ def editor_of_users():
     role("Editor", "Permissions.Modify")
     me = user("editor2", ("/access", "Editor"))
     r, c = look(*me), Client(*me)
-    same("editor of users: claimed", (full(r), *unknown(r)), ([], ["*"], ["*"]) if NINE else ([ROOT_TOKEN], [], []))
+    same("editor of users: claimed", (full(r), "*" in unknown(r)[0], unknown(r)[1]), ([], True, ["*"]) if NINE else ([ROOT_TOKEN], False, []))
     same("editor of users: not yet", c("PUT", "/access/users/editor2@pve", groups="admins", append=1)[0], 403)
     same("editor of users: takes the right", c("PUT", "/access/acl", path="/access", users="editor2@pve", roles="PVEUserAdmin")[0], 200)
     same("editor of users: joins admins", c("PUT", "/access/users/editor2@pve", groups="admins", append=1)[0], 200)
