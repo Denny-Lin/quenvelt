@@ -431,15 +431,16 @@ def is_on(setting):
 
 def vm_ways(rights, config, cd, major=9):
     """Ways into a virtual machine. config is None if the account may not read it."""
-    ways, switch, only = [], [], "if the agent runs in the guest"
+    ways, switch, only = [], [], "if the agent runs in the guest and allows it"
     if config is not None and not is_on(config.get("agent")):
-        switch, only = ["VM.Config.Options", "VM.PowerMgmt"], "if the agent is installed in it"
+        switch = ["VM.Config.Options", "VM.PowerMgmt"]
+        only = "if the agent is installed in the guest and allows it"
     if rights.issuperset(switch):
         first = "switch on the guest agent, restart it and " if switch else ""
         # Proxmox VE 8 has one privilege, VM.Monitor, for all of this.
         full = {"VM.Monitor", AGENT + "Unrestricted"} & rights
         if full:
-            how = first + "run commands as root or SYSTEM with the guest agent"
+            how = first + "run commands or set a password as root or SYSTEM with the guest agent"
             ways.append(way(how, *full, *switch, only=only))
         else:
             if AGENT + "FileWrite" in rights:

@@ -230,9 +230,11 @@ class FullControl(unittest.TestCase):
 
     def test_limited_to_one_group(self):
         groups = [{"groupid": "staff", "users": "bob@pve,amy@pve"}, {"groupid": "admins"}]
-        answers = {"/access/groups": groups, "/access/users": [{"userid": "amy@pve"}]}
+        users = [{"userid": "amy@pve"}, {"userid": "eve@pve"}]  # eve is in no group
+        answers = {"/access/groups": groups, "/access/users": users}
         fake = Fake({"/access/groups/staff": ["User.Modify"]}, answers=answers)
         self.assertEqual(self.check(fake), ([], ["staff"], []))
+        self.assertEqual(self.check(fake, major=8), ([], ["staff"], ["amy@pve"]))
         groups[0]["users"] = "amy@pve"  # bob is no member, so bob may not edit bob
         self.assertEqual(self.check(fake), ([], [], []))
 
@@ -266,7 +268,7 @@ class Guests(unittest.TestCase):
 
     def test_agent(self):
         on = {"agent": "1"}
-        run = ["run commands as root or SYSTEM with the guest agent"]
+        run = ["run commands or set a password as root or SYSTEM with the guest agent"]
         self.assertEqual(how(self.ways(["VM.GuestAgent.Unrestricted"], on)), run)
         self.assertEqual(how(self.ways(["VM.Monitor"], on, version="8.4.1")), run)
         self.assertEqual(how(self.ways([ADMIN], on)), ["give itself every right on it"])
@@ -296,7 +298,7 @@ class Guests(unittest.TestCase):
             ["if it is a virtual machine", "if it is a container"],
         )
         text = quenvelt.show(quenvelt.examine(fake, "bob@pve"))
-        self.assertIn("(if it is a virtual machine and if the agent runs in the guest)", text)
+        self.assertIn("(if it is a virtual machine and if the agent runs in the guest", text)
 
     def test_settings_that_cannot_be_read(self):
         fake = Fake({"/vms/100": ["VM.Audit"]}, answers={"/cluster/resources": [guest(100)]})
@@ -493,7 +495,7 @@ class Guests(unittest.TestCase):
     def test_a_running_machine_can_be_cloned(self):
         new = ["VM.Allocate", "VM.PowerMgmt", AGENT_RIGHT]
         found = self.copy(["VM.Clone"], {"agent": 1}, "qemu", new=new)
-        self.assertEqual(found[0]["only"], "if the agent runs in the guest")
+        self.assertEqual(found[0]["only"], "if the agent runs in the guest and allows it")
 
     def test_storage_of_another_node(self):
         store = {"content": {"images"}, "rights": set(SPACE), "nodes": {"one"}}
@@ -550,7 +552,10 @@ class Guests(unittest.TestCase):
             self.assertEqual(other["ways"][0]["only"], "if it is unprivileged")
         orphan = {"volid": "bk:backup/old.tar"}
         given = {"stores": [BACKUPS, DISKS], listed: [*backups, orphan]}
-        self.assertEqual(self.examine(paths, {}, **given)["guests"][0]["ways"], [])  # not 100
+        config = {"cmode": "shell"}  # 100 would be easy to open, but this is not its backup
+        report = self.examine({**paths, "/": ["Sys.Modify"]}, config, "lxc", **given)
+        self.assertEqual(report["guests"][0]["ways"], [])
+        self.assertEqual(len(report["guests"][1]["ways"]), 1)
         self.assertEqual(len(self.examine(paths, {}, **given)["guests"]), 2)
         paths["/storage/bk"] = SPACE
         report = self.examine(paths, {}, stores=[BACKUPS, DISKS], **{listed: backups})
