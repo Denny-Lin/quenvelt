@@ -370,6 +370,10 @@ def vm_admin():
     time.sleep(5)
     done = c("GET", "/nodes/pve/qemu/100/agent/exec-status", pid=data["pid"])
     same("vm admin: is root", "uid=0(root)" in str(done), True)
+    before = node("qm guest exec 100 -- grep ^root: /etc/shadow")
+    status = c("POST", "/nodes/pve/qemu/100/agent/set-user-password", username="root", password="set-by-lab")[0]
+    after = node("qm guest exec 100 -- grep ^root: /etc/shadow")
+    same("vm admin: sets the password of root", (status, before != after), (200, True))
     same("vm admin: no agent in 101", (has(r, 101, "agent"), has(r, 101, "cloud-init")), (False, False))
 
 
@@ -391,7 +395,7 @@ def agent_switched_off():
     role("Switch", f"VM.Audit VM.PowerMgmt VM.Config.Options {AGENT}")
     me = user("switch", ("/vms/101", "Switch"))
     r, c = look(*me), Client(*me)
-    same("agent off: claimed", ways(r, 101), ["switch on the guest agent, restart it and run commands as root or SYSTEM with the guest agent"])
+    same("agent off: claimed", ways(r, 101), ["switch on the guest agent, restart it and run commands or set a password as root or SYSTEM with the guest agent"])
     base = "/nodes/pve/qemu/101"
     same("agent off: refused at first", c("POST", base + "/agent/exec", command="id")[0] != 200, True)
     same("agent off: switches it on", c("PUT", base + "/config", agent=1)[0], 200)
