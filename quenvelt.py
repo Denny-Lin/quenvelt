@@ -214,6 +214,10 @@ def way(how, *needs, only=None, **more):
     return step
 
 
+def also(*conditions):
+    return " and ".join(condition for condition in conditions if condition)
+
+
 def held(rights, privilege, path=None):
     """By which privilege it has this one: itself, or the one that lets it hand out all."""
     for name in (privilege, "Permissions.Modify"):
@@ -481,7 +485,7 @@ def container_ways(rights, config):
         if "VM.PowerMgmt" in rights:
             found = way(how + " and restart it", *needs, "VM.PowerMgmt")
         else:
-            found = way(how, *needs, only="once somebody restarts it")
+            found = way(how, *needs, only="after its next restart")
     else:
         return []
     return [found]
@@ -608,7 +612,7 @@ class Guests:
                         only.append(condition)
                     needs = [*needs, target, *more, f"{', '.join(inside)} on {place}"]
                     how = f"{how} {place} and open that"
-                    return [way(how, *needs, only=" and ".join(only))]
+                    return [way(how, *needs, only=also(*only))]
         return []
 
     def open_copy(self, rights, config, node, container, restored):
@@ -675,17 +679,19 @@ class Guests:
                 ("container", container_ways(mine, None)),
             ):
                 for step in found:
-                    step["only"] = f"if it is a {name}" + (
-                        " and " + step["only"] if step.get("only") else ""
-                    )
+                    step["only"] = also(f"if it is a {name}", step.get("only"))
                     ways.append(step)
             return ways
         if not template:  # a template never runs, but it can be cloned
             if kind == "lxc":
-                ways += container_ways(mine, config) or self.overwrite_ways(guest, config, mine)
+                found = container_ways(mine, config) or self.overwrite_ways(guest, config, mine)
             else:
                 cd = cd_for(self.storages, guest.get("node"))
-                ways += vm_ways(mine, config, cd, self.major)
+                found = vm_ways(mine, config, cd, self.major)
+            if guest.get("status") == "stopped" and "VM.PowerMgmt" not in mine:
+                for step in found:
+                    step["only"] = also(step.get("only"), "once somebody starts it")
+            ways += found
         return ways + self.copy_ways(guest, config, mine)
 
     def all(self):

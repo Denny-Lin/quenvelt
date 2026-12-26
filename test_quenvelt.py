@@ -277,6 +277,15 @@ class Guests(unittest.TestCase):
         self.assertEqual([step.get("reads", False) for step in files], [False, True])
         self.assertEqual(self.ways(["VM.GuestAgent.Audit"], on), [])
 
+    def test_a_guest_that_does_not_run(self):
+        stopped = {"guest": {"status": "stopped"}}
+        found = self.ways([AGENT_RIGHT], {"agent": 1}, **stopped)
+        self.assertTrue(found[0]["only"].endswith(" and once somebody starts it"))
+        found = self.ways([AGENT_RIGHT, "VM.PowerMgmt"], {"agent": 1}, **stopped)
+        self.assertNotIn("starts it", found[0]["only"])
+        found = self.ways(["VM.Console"], {"cmode": "shell"}, "lxc", **stopped)
+        self.assertEqual(found[0]["only"], "once somebody starts it")
+
     def test_agent_that_is_off(self):
         privs = ["VM.GuestAgent.Unrestricted", "VM.Config.Options", "VM.PowerMgmt"]
         found = self.ways(privs, {"agent": 0})
@@ -378,7 +387,7 @@ class Guests(unittest.TestCase):
         self.assertEqual(self.ways([console], {}, "lxc"), [])
         self.assertEqual(len(self.ways([console], {"cmode": "shell"}, "lxc")), 1)
         self.assertNotIn("only", self.ways([console, options, power], {}, "lxc")[0])
-        self.assertIn("restarts", self.ways([console, options], {}, "lxc")[0]["only"])
+        self.assertIn("restart", self.ways([console, options], {}, "lxc")[0]["only"])
         self.assertEqual(self.ways([options, power], {}, "lxc"), [])
         needs = [step["needs"] for step in self.ways([console, options, power], {}, "lxc")]
         self.assertEqual(needs, [[console, options, power]])
