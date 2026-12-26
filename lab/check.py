@@ -18,7 +18,7 @@ import urllib.parse
 import urllib.request
 
 sys.path.insert(0, ".")
-import latchwend  # noqa: E402
+import quenvelt  # noqa: E402
 
 HOST, PORT = "127.0.0.1", 8006
 NINE = os.environ["PVE"] == "9"
@@ -49,7 +49,7 @@ class Client:
             self.head["Cookie"] = "PVEAuthCookie=" + urllib.parse.quote(data["ticket"], safe="")
             self.head["CSRFPreventionToken"] = data["CSRFPreventionToken"]
 
-    def __call__(self, method, path, **params):
+    def __call__(self, method, path, /, **params):
         text = urllib.parse.urlencode({k.replace("_", "-"): v for k, v in params.items()})
         url = f"https://{HOST}:{PORT}/api2/json{path}"
         body = None
@@ -64,7 +64,7 @@ class Client:
         except urllib.error.HTTPError as error:
             return error.code, error.reason + " " + error.read().decode("utf-8", "replace")[:300]
 
-    def task(self, method, path, seconds=900, **params):
+    def task(self, method, path, /, seconds=900, **params):
         """Start a task and wait for it. Returns "OK" or what went wrong."""
         status, upid = self(method, path, **params)
         if status != 200:
@@ -127,10 +127,10 @@ class Client:
 
 
 def look(user, secret):
-    api = latchwend.Api(HOST, PORT, True)
+    api = quenvelt.Api(HOST, PORT, True)
     api.login(user, secret, None)
-    report = latchwend.examine(api, user)
-    text = latchwend.show(report)
+    report = quenvelt.examine(api, user)
+    text = quenvelt.show(report)
     print(text)
     name = re.sub(r"\W", "_", user)
     with open(f"work/out/{name}.json", "w") as file:
@@ -191,10 +191,29 @@ def agent_up(number, seconds=900):
 # ------------------------------------------------------------------- the cases
 
 
+def full(r):
+    return [w["how"] for w in r["full_control"]]
+
+
+def unknown(r):
+    return r["groups_with_unknown_rights"], r["users_with_unknown_rights"]
+
+
+def makes_token(c, owner):
+    """Try to make a token with all rights of the owner, and see if it is an administrator."""
+    name = "lab" + str(int(time.time()))
+    status, made = c("POST", f"/access/users/{owner}/token/{name}", privsep=0)
+    if status != 200:
+        return status
+    works = admin_now(Client(f"{owner}!{name}", made["value"]))
+    node(f"pveum user token remove {owner} {name}")
+    return works
+
+
 def auditor():
     me = user("auditor", ("/", "PVEAuditor"))
     r, c = look(*me), Client(*me)
-    same("auditor: no full control", (r["full_control"], r["groups_with_unknown_rights"]), ([], []))
+    same("auditor: no full control", (r["full_control"], *unknown(r)), ([], [], []))
     same("auditor: sees all guests", [g["id"] for g in r["guests"]], [100, 101, 102, 200, 201])
     same("auditor: no way into a guest", [g["ways"] for g in r["guests"]], [[]] * 5)
     same("auditor: no backup to delete", sum(b["deletable"] for b in r["backups"]), 0)
@@ -202,52 +221,108 @@ def auditor():
     same("auditor: really no console", c("POST", "/nodes/pve/lxc/200/termproxy")[0], 403)
     same("auditor: really no group", c("PUT", "/access/users/auditor@pve", groups="admins")[0], 403)
     same("auditor: really no ACL", c("PUT", "/access/acl", path="/", users="auditor@pve", roles="Administrator")[0], 403)
+    same("auditor: really no token for root", makes_token(c, "root@pam"), 403)
+
+
+ROOT_TOKEN = "make an API token for root@pam"
 
 
 def user_manager():
+    """Manages users, but may not see what they are allowed to do."""
+    user("chief", ("/", "Administrator"))
     me = user("usermgr", ("/access", "PVEUserAdmin"))
     r, c = look(*me), Client(*me)
-    same("user manager: groups found", r["groups_with_unknown_rights"], ["admins", "staff"])
+    if NINE:
+        groups, users = unknown(r)
+        same("user manager: groups found", (full(r), {"admins", "staff"} <= set(groups)), ([], True))
+        same("user manager: users found", ("chief@pve" in users, "root@pam" in users), (True, False))
+        same("user manager: really no token for root", makes_token(c, "root@pam"), 403)
+        same("user manager: sets a password", c("PUT", "/access/password", userid="chief@pve", password="taken-over",
+                                                confirmation_password=me[1])[0], 200)
+        same("user manager: is chief", admin_now(Client("chief@pve", "taken-over")), True)
+    else:
+        same("user manager: token for root claimed", full(r), [ROOT_TOKEN])
+        same("user manager: makes it", makes_token(c, "root@pam"), True)
+        t = token(me[0], "part", 1, ("/access", "PVEUserAdmin"))
+        same("user manager, token: claimed", full(look(*t)), [ROOT_TOKEN])
+        same("user manager, token: makes it", makes_token(Client(*t), "root@pam"), True)
     same("user manager: not admin yet", admin_now(c), False)
     same("user manager: joins admins", c("PUT", "/access/users/usermgr@pve", groups="admins", append=1)[0], 200)
     same("user manager: is admin now", admin_now(c), True)
+    node("pveum user delete usermgr@pve")
+
+
+JOIN = 'add {} to the group "admins", which can do everything'
+CREATE = 'create a new user in the group "admins", which can do everything'
 
 
 def user_manager_seeing():
+    """The same, but it sees all permissions. Version 8 stops at the token for root@pam."""
+    if not NINE:
+        return
     user("chief", ("/", "Administrator"))
     me = user("usermgr2", ("/access", "PVEUserAdmin"), ("/access", "PVEAuditor"))
     r, c = look(*me), Client(*me)
-    how = [w["how"] for w in r["full_control"]]
-    same("user manager 2: ways", how, [
-        'add usermgr2@pve to the group "admins", which can do everything',
-        "set a new password for chief@pve, who can do everything",
-    ])
+    same("user manager 2: ways", full(r)[0], JOIN.format(me[0]))
+    same("user manager 2: password of chief", "set a new password for chief@pve, who can do everything" in full(r), True)
     status, _ = c("PUT", "/access/password", userid="chief@pve", password="taken-over", confirmation_password=me[1])
     same("user manager 2: sets the password", status, 200)
     same("user manager 2: logs in as chief", admin_now(Client("chief@pve", "taken-over")), True)
-    for sep in (0, 1):
-        rights = [("/access", "PVEUserAdmin"), ("/access", "PVEAuditor")] if sep else []
-        t = token(me[0], f"sep{sep}", sep, *rights)
-        r, c = look(*t), Client(*t)
-        how = [w["how"] for w in r["full_control"]]
-        if sep:
-            same("token, separated: ways", how, ['create a new user in the group "admins", which can do everything'])
-            same("token, separated: creates", c("POST", "/access/users", userid="made@pve", password="made-password", groups="admins")[0], 200)
-            same("token, separated: new user is admin", admin_now(Client("made@pve", "made-password")), True)
-            same("token, separated: joining does not help it", (c("PUT", f"/access/users/{me[0]}", groups="admins", append=1)[0], admin_now(c)), (200, False))
-        else:
-            same("token, full: ways", how, ['add usermgr2@pve to the group "admins", which can do everything'])
-            same("token, full: joins", c("PUT", f"/access/users/{me[0]}", groups="admins", append=1)[0], 200)
-            same("token, full: is admin now", admin_now(c), True)
-            node(f"pveum user modify {me[0]} --groups ''")
+
+    node("pveum user modify chief@pve --enable 0")
+    step = next(w for w in look(*me)["full_control"] if "chief@pve" in w["how"])
+    same("switched off: said", step.get("only"), "the account is switched off, but it can switch it on")
+    same("switched off: switches it on", c("PUT", "/access/users/chief@pve", enable=1)[0], 200)
+    same("switched off: logs in", admin_now(Client("chief@pve", "taken-over")), True)
+
+    t = token(me[0], "sep0", 0)
+    r, c = look(*t), Client(*t)
+    same("token, full: ways", full(r), [JOIN.format(me[0])])
+    same("token, full: no password", c("PUT", "/access/password", userid="chief@pve", password="by-a-token")[0] != 200, True)
+    same("token, full: joins", c("PUT", f"/access/users/{me[0]}", groups="admins", append=1)[0], 200)
+    same("token, full: is admin now", admin_now(c), True)
+    node(f"pveum user modify {me[0]} --groups ''")
+
+    t = token(me[0], "sep1", 1, ("/access", "PVEUserAdmin"), ("/access", "PVEAuditor"))
+    r, c = look(*t), Client(*t)
+    same("token, separated: ways", full(r), [CREATE])
+    same("token, separated: creates", c("POST", "/access/users", userid="made@pve", password="made-password", groups="admins")[0], 200)
+    same("token, separated: new user is admin", admin_now(Client("made@pve", "made-password")), True)
+    same("token, separated: joining does not help it", (c("PUT", f"/access/users/{me[0]}", groups="admins", append=1)[0], admin_now(c)), (200, False))
+    node("pveum user delete made@pve")
+
+    me = user("usermgr3", ("/access", "PVEUserAdmin"), ("/access", "PVEAuditor"), ("/", "PVEAuditor"))
+    r, c = look(*me), Client(*me)
+    same("own entry: creates instead", (JOIN.format(me[0]) in full(r), CREATE in full(r)), (False, True))
+    same("own entry: joining does not help it", (c("PUT", f"/access/users/{me[0]}", groups="admins", append=1)[0], admin_now(c)), (200, False))
+    same("own entry: creates", c("POST", "/access/users", userid="made@pve", password="made-password", groups="admins")[0], 200)
+    same("own entry: new user is admin", admin_now(Client("made@pve", "made-password")), True)
+    node("pveum user delete made@pve; pveum user delete usermgr3@pve")
 
 
 def helpdesk():
     role("GroupOnly", "User.Modify")
     me = user("helpdesk", ("/access/groups/staff", "GroupOnly"), groups="staff")
     r, c = look(*me), Client(*me)
-    same("helpdesk: only its group", (r["full_control"], r["groups_with_unknown_rights"]), ([], ["staff"]))
+    same("helpdesk: only its group", (r["full_control"], *unknown(r)), ([], ["staff"], []))
     same("helpdesk: really not admins", c("PUT", "/access/users/helpdesk@pve", groups="admins", append=1)[0], 403)
+    same("helpdesk: really no token for root", makes_token(c, "root@pam"), 403)
+
+    node("pveum group add leads 2>/dev/null", check=False)
+    user("boss", ("/", "Administrator"), groups="leads")
+    me = user("helpdesk2", ("/access/groups/leads", "GroupOnly"), ("/access", "PVEAuditor"))
+    r, c = look(*me), Client(*me)
+    want = [] if NINE else ["make an API token for boss@pve, who can do everything"]
+    same("helpdesk 2: token of a member", full(r), want)
+    same("helpdesk 2: as claimed", makes_token(c, "boss@pve"), 403 if NINE else True)
+    role("RealmOnly", "Realm.AllocateUser")
+    node("pveum acl modify /access/realm/pve --users helpdesk2@pve --roles RealmOnly")
+    r = look(*me)
+    if NINE:
+        same("helpdesk 2: password of a member", full(r), ["set a new password for boss@pve, who can do everything"])
+    same("helpdesk 2: sets it", c("PUT", "/access/password", userid="boss@pve", password="taken-over", confirmation_password=me[1])[0], 200)
+    same("helpdesk 2: is boss", admin_now(Client("boss@pve", "taken-over")), True)
+    same("helpdesk 2: not root", c("PUT", "/access/password", userid="root@pam", password="taken-over", confirmation_password=me[1])[0] != 200, True)
 
 
 def permission_editor():
@@ -298,22 +373,80 @@ def vm_admin():
     same("vm admin: no agent in 101", (has(r, 101, "agent"), has(r, 101, "cloud-init")), (False, False))
 
 
+def cloud_init_by_network():
+    role("NetOps", "VM.Audit VM.Config.Network VM.PowerMgmt")
+    me = user("netops", ("/vms/100", "NetOps"))
+    r, c = look(*me), Client(*me)
+    step = next(w for w in r["guests"][0]["ways"] if "cloud-init" in w["how"])
+    same("network right: claimed", step.get("only"), "with qemu-server older than 9.2.11" if NINE else None)
+    status = c("PUT", "/nodes/pve/qemu/100/config", cipassword="first-password")[0]
+    same("network right: sets a password on 8 only", status, 403 if NINE else 200)
+
+
+AGENT = "VM.GuestAgent.Unrestricted" if NINE else "VM.Monitor"
+
+
+def agent_switched_off():
+    """The image has the agent, but the settings of 101 do not use it."""
+    role("Switch", f"VM.Audit VM.PowerMgmt VM.Config.Options {AGENT}")
+    me = user("switch", ("/vms/101", "Switch"))
+    r, c = look(*me), Client(*me)
+    same("agent off: claimed", ways(r, 101), ["switch on the guest agent, restart it and run commands as root or SYSTEM with the guest agent"])
+    base = "/nodes/pve/qemu/101"
+    same("agent off: refused at first", c("POST", base + "/agent/exec", command="id")[0] != 200, True)
+    same("agent off: switches it on", c("PUT", base + "/config", agent=1)[0], 200)
+    c.task("POST", base + "/status/stop")
+    same("agent off: starts", c.task("POST", base + "/status/start"), "OK")
+    same("agent off: agent answers", agent_up(101), True)
+    same("agent off: is root", "uid=0(root)" in run_in(c, 101), True)
+    node("qm stop 101; qm set 101 --delete agent")
+
+
+def run_in(c, number):
+    base = f"/nodes/pve/qemu/{number}/agent"
+    status, data = c("POST", base + "/exec", command="id")
+    if status != 200:
+        return f"{status} {data}"
+    time.sleep(5)
+    return str(c("GET", base + "/exec-status", pid=data["pid"]))
+
+
+def hidden_guest():
+    role("AgentOnly", AGENT)
+    me = user("agentonly", ("/vms/100", "AgentOnly"))
+    r, c = look(*me), Client(*me)
+    same("hidden guest: listed", [(g["id"], g["name"], g["visible"]) for g in r["guests"]], [(100, None, False)])
+    same("hidden guest: claimed", has(r, 100, "run commands"), True)
+    same("hidden guest: is root", "uid=0(root)" in run_in(c, 100), True)
+
+
 def container_shell():
     role("CtOps", "VM.Audit VM.Console VM.Config.Options")
     me = user("ctops", ("/vms/200", "CtOps"))
     r, c = look(*me), Client(*me)
-    same("container: root shell claimed", ways(r, 200), ["switch its console to a root shell"])
+    step = r["guests"][0]["ways"]
+    same("container: root shell after a restart claimed", [(w["how"], w.get("only")) for w in step],
+         [("switch its console to a root shell", "once somebody restarts it")])
     base = "/nodes/pve/lxc/200"
     same("container: changes the console", c("PUT", base + "/config", cmode="shell")[0], 200)
+    same("container: not before the restart", "uid=0" in c.shell(base, [("id; hostname\n", 5)]), False)
+    same("container: may not restart it", c("POST", base + "/status/reboot")[0], 403)
+    same("container: still not claimed as open", has(look(*me), 200, "open its console"), False)
+    role("CtOps", "VM.Audit VM.Console VM.Config.Options VM.PowerMgmt")
+    node("pveum acl modify /vms/200 --users ctops@pve --roles CtOps")
+    same("container: with a restart", ways(look(*me), 200), ["switch its console to a root shell and restart it"])
+    same("container: stops", c.task("POST", base + "/status/stop"), "OK")
+    same("container: starts", c.task("POST", base + "/status/start"), "OK")
     shown = c.shell(base, [("id; hostname\n", 5)])
     same("container: is root", "uid=0(root)" in shown and "web" in shown, True)
-    r = look(*me)
-    same("container: now an open shell", ways(r, 200), ["open its console, which is a root shell"])
-    node("pct set 200 --delete cmode")
     role("CtLook", "VM.Audit VM.Console")
     me = user("ctlook", ("/vms/200", "CtLook"))
     r, c = look(*me), Client(*me)
-    same("container: console alone claims nothing", ways(r, 200), [])
+    same("container: now an open shell", ways(r, 200), ["open its console, which is a root shell"])
+    same("container: root with the console alone", "uid=0(root)" in c.shell(base, [("id\n", 5)]), True)
+    node("pct set 200 --delete cmode; pct stop 200; pct start 200")
+    same("container: console alone claims nothing", ways(look(*me), 200), [])
+    time.sleep(10)
     shown = c.shell(base, [("\n", 5)])
     same("container: console alone asks for a login", "login:" in shown and "uid=0" not in shown, True)
     same("container: cmode refused", c("PUT", base + "/config", cmode="shell")[0], 403)
@@ -343,38 +476,136 @@ def backup_user():
     except urllib.error.HTTPError as error:
         text = f"{error.code} {error.reason}"
     same("backup: reads /etc/shadow out of the backup server", "root:" in text, True)
-    same("backup: the tool says so", "vault: can read the files inside 1 backups" in latchwend.show(r), True)
+    same("backup: the tool says so", "vault: can read the files inside 1 backups" in quenvelt.show(r), True)
 
     me = user("backup2", ("/vms", "BackupOnly"))
     r = look(*me)
     same("backup without storage: nothing", sum(b["seen"] for b in r["backups"]), 0)
-    me = user("backup3", ("/", "PVEAuditor"), ("/storage", "PVEDatastoreAdmin"))
+    me = user("backup4", ("/vms", "BackupOnly"), ("/vms/200", "NoAccess"), ("/storage", "PVEDatastoreUser"))
     r, c = look(*me), Client(*me)
-    files = [f["volid"] for f in (c("GET", "/nodes/pve/storage/nightly/content", content="backup")[1] or [])]
-    print("  datastore admin sees", files)
-    really = [c.task("DELETE", base + urllib.parse.quote(f, safe="")) for f in files[:1]]
+    files = [f["volid"] for f in Client("root@pam!all", ROOT[1])("GET", "/nodes/pve/storage/nightly/content", content="backup")[1]]
     said = next(b for b in r["backups"] if b["storage"] == "nightly")
-    same("datastore admin: as claimed", said["deletable"] > 0, really == ["OK"])
+    same("backup, not 200: said", said["guests"], [100, 101])
+    other = next(f for f in files if "-200-" in f)
+    same("backup, not 200: refused", c("DELETE", base + urllib.parse.quote(other, safe=""))[0], 403)
+
+
+def store_admin():
+    """All rights on the storage, none on the guests."""
+    node("vzdump 101 --storage nightly --compress zstd")
+    me = user("stores", ("/", "PVEAuditor"), ("/storage", "PVEDatastoreAdmin"))
+    r, c = look(*me), Client(*me)
+    base = "/nodes/pve/storage/nightly"
+    files = c("GET", base + "/content", content="backup")[1]
+    said = next(b for b in r["backups"] if b["storage"] == "nightly")
+    oldest = min((f for f in files if f["vmid"] == 101), key=lambda f: f["ctime"])["volid"]
+    same("storage admin: the older backup of 101", (said["seen"], said["deletable"], said["guests"]), (len(files), 1, [101]))
+    same("storage admin: plain delete refused", c("DELETE", base + "/content/" + urllib.parse.quote(oldest, safe=""))[0], 403)
+    node(f"pvesh set {base}/content/{oldest} --protected 1")
+    said = next(b for b in look(*me)["backups"] if b["storage"] == "nightly")
+    same("storage admin: protected", said["protected"], 1)
+    same("storage admin: removes the protection", c("PUT", base + "/content/" + urllib.parse.quote(oldest, safe=""), protected=0)[0], 200)
+    same("storage admin: prunes", c.task("DELETE", base + "/prunebackups", prune_backups="keep-last=1"), "OK")
+    left = [f["volid"] for f in c("GET", base + "/content", content="backup")[1]]
+    same("storage admin: only the older one is gone", sorted(left), sorted(f["volid"] for f in files if f["volid"] != oldest))
+
+    same("storage admin: no way into a guest", [g["ways"] for g in r["guests"]], [[]] * 5)
+    node("pvesh create /pools --poolid yard 2>/dev/null; pveum acl modify /pool/yard --users stores@pve --roles PVEVMAdmin; "
+         "pveum acl modify /sdn/zones/localnetwork/vmbr0 --users stores@pve --roles PVESDNUser")
+    r = look(*me)
+    same("storage admin: opens the backup of 100", ways(r, 100), ["restore its backup as a new guest in the pool yard and open that"])
+    archive = next(f for f in left if "-100-" in f)
+    same("storage admin: restores it", c.task("POST", "/nodes/pve/qemu", vmid=903, archive=archive, storage="disks", pool="yard", unique=1), "OK")
+    same("storage admin: starts it", c.task("POST", "/nodes/pve/qemu/903/status/start"), "OK")
+    same("storage admin: agent answers", agent_up(903), True)
+    same("storage admin: is root in it", "uid=0(root)" in run_in(c, 903), True)
+    node("qm stop 903; qm destroy 903")
+
+
+def open_copy(what, c, number, password=None):
+    """Start the copy of a container and see if there is a root shell on its console."""
+    base = f"/nodes/pve/lxc/{number}"
+    same(f"{what}: starts it", c.task("POST", base + "/status/start"), "OK")
+    time.sleep(20)
+    typed = [("\n", 4), ("root\n", 4), (password + "\n", 5), ("id\n", 4)] if password else [("id\n", 5)]
+    shown = c.shell(base, typed)
+    if "uid=0(root)" not in shown:
+        print(shown[-600:])
+    return "uid=0(root)" in shown
+
+
+def newest_backup(c, number):
+    files = c("GET", "/nodes/pve/storage/nightly/content", content="backup", vmid=number)[1]
+    return max(files, key=lambda f: f["ctime"])["volid"]
+
+
+COPY = "back it up, restore it as a new guest and open that"
 
 
 def copier():
     role("Copier", "VM.Audit VM.Backup")
     role("Maker", "VM.Audit VM.Allocate VM.PowerMgmt VM.Console VM.Config.Network")
-    me = user("copier", ("/vms", "Maker"), ("/vms/200", "Copier"), ("/storage", "PVEDatastoreUser"))
+    me = user("copier", ("/vms", "Maker"), ("/vms/200", "Copier"), ("/vms/100", "Copier"), ("/storage", "PVEDatastoreUser"))
     r, c = look(*me), Client(*me)
-    same("copier: claims a copy of 200", ways(r, 200), ["back it up, restore it as a new guest and open that"])
+    same("copier: claims a copy of 200 on 9 only", ways(r, 200), [COPY] if NINE else [])
     same("copier: backup", c.task("POST", "/nodes/pve/vzdump", vmid=200, storage="nightly", mode="stop"), "OK")
-    files = c("GET", "/nodes/pve/storage/nightly/content", content="backup", vmid=200)[1]
-    newest = max(files, key=lambda f: f["ctime"])["volid"]
-    same("copier: restore", c.task("POST", "/nodes/pve/lxc", vmid=900, ostemplate=newest, restore=1, storage="disks",
-                                    password="copied-password", net0="name=eth0", unique=1), "OK")
-    same("copier: start", c.task("POST", "/nodes/pve/lxc/900/status/start"), "OK")
-    time.sleep(20)
-    shown = c.shell("/nodes/pve/lxc/900", [("\n", 4), ("root\n", 4), ("copied-password\n", 5), ("id\n", 4)])
-    same("copier: is root in the copy", "uid=0(root)" in shown, True)
-    if "uid=0(root)" not in shown:
-        print(shown[-600:])
-    node("pct stop 900; pct destroy 900")
+    again = {"ostemplate": newest_backup(c, 200), "restore": 1, "storage": "disks", "password": "copied-password", "unique": 1}
+    same("copier: not with the old network", c.task("POST", "/nodes/pve/lxc", vmid=900, **again) == "OK", False)
+    node("pct destroy 900", check=False)
+    done = c.task("POST", "/nodes/pve/lxc", vmid=900, net0="name=eth0", **again)
+    same("copier: restores without a network on 9 only", done == "OK", NINE)
+    if NINE:
+        same("copier: is root in the copy", open_copy("copier", c, 900, "copied-password"), True)
+    node("pct stop 900; pct destroy 900", check=False)
+
+    # A virtual machine without its network
+    same("copier: 100 not claimed, it cannot open the copy", ways(r, 100), [])
+    done = c.task("POST", "/nodes/pve/qemu", vmid=901, archive=newest_backup(c, 100), storage="disks", unique=1, net0="virtio")
+    same("copier: a machine without a network on 9 only", done == "OK", NINE)
+    node("qm destroy 901", check=False)
+
+    # With another network and the switch for the console, it works on both versions.
+    role("Maker", "VM.Audit VM.Allocate VM.PowerMgmt VM.Console VM.Config.Network VM.Config.Options")
+    node("pveum acl modify /sdn/zones/localnetwork/vmbr9 --users copier@pve --roles PVESDNUser")
+    step = next(g["ways"] for g in look(*me)["guests"] if g["id"] == 200)
+    same("copier 2: claims it", [(w["how"], w.get("only")) for w in step], [(COPY, None)])
+    again["net0"] = "name=eth0,bridge=vmbr9"
+    same("copier 2: restores", c.task("POST", "/nodes/pve/lxc", vmid=900, **again), "OK")
+    same("copier 2: switches the console", c("PUT", "/nodes/pve/lxc/900/config", cmode="shell")[0], 200)
+    node("ip link add vmbr9 type bridge", check=False)
+    same("copier 2: is root in the copy", open_copy("copier 2", c, 900), True)
+    node("pct stop 900; pct destroy 900; ip link delete vmbr9")
+
+
+def renewer():
+    """Restores a container over itself. Version 8 keeps the old password."""
+    role("Renewer", "VM.Audit VM.Backup VM.PowerMgmt VM.Console")
+    me = user("renewer", ("/vms/200", "Renewer"), ("/storage", "PVEDatastoreUser"), ("/sdn/zones/localnetwork/vmbr0", "PVESDNUser"))
+    r, c = look(*me), Client(*me)
+    same("renewer: claimed on 9 only", ways(r, 200), ["back it up and restore it over itself with a new root password"] if NINE else [])
+    same("renewer: backup", c.task("POST", "/nodes/pve/vzdump", vmid=200, storage="nightly", mode="stop"), "OK")
+    c.task("POST", "/nodes/pve/lxc/200/status/stop")
+    done = c.task("POST", "/nodes/pve/lxc", vmid=200, ostemplate=newest_backup(c, 200), restore=1, force=1, storage="disks", password="renewed-password")
+    same("renewer: restores", done, "OK")
+    same("renewer: the new password works on 9 only", open_copy("renewer", c, 200, "renewed-password"), NINE)
+
+
+def container_cloner():
+    role("CtClone", "VM.Audit VM.Clone VM.PowerMgmt")
+    role("PoolMaker", "VM.Audit VM.Allocate VM.PowerMgmt VM.Console VM.Config.Options")
+    node("pvesh create /pools --poolid farm 2>/dev/null", check=False)
+    me = user("ctclone", ("/vms/200", "CtClone"), ("/pool/farm", "PoolMaker"), ("/storage/disks", "PVEDatastoreUser"))
+    r, c = look(*me), Client(*me)
+    clone = {"newid": 902, "pool": "farm", "full": 1, "storage": "disks"}
+    c.task("POST", "/nodes/pve/lxc/200/status/stop")
+    same("container cloner: not without the network", ways(r, 200), [])
+    same("container cloner: refused", c("POST", "/nodes/pve/lxc/200/clone", **clone)[0], 403)
+    node("pveum acl modify /sdn/zones/localnetwork/vmbr0 --users ctclone@pve --roles PVESDNUser")
+    same("container cloner: claimed", ways(look(*me), 200), ["clone it to a new guest in the pool farm and open that"])
+    same("container cloner: clones", c.task("POST", "/nodes/pve/lxc/200/clone", **clone), "OK")
+    same("container cloner: switches the console", c("PUT", "/nodes/pve/lxc/902/config", cmode="shell")[0], 200)
+    same("container cloner: is root in the copy", open_copy("container cloner", c, 902), True)
+    node("pct stop 902; pct destroy 902; pct start 200")
 
 
 def cloner():
@@ -386,7 +617,7 @@ def cloner():
     same("cloner without network right: refused", c("POST", "/nodes/pve/qemu/100/clone", newid=901, full=1)[0], 403)
     node("pveum acl modify /sdn/zones/localnetwork/vmbr0 --users cloner@pve --roles PVESDNUser")
     r = look(*me)
-    same("cloner: claims it", ways(r, 100), ["clone it and open the clone"])
+    same("cloner: claims it", ways(r, 100), ["clone it to a new guest and open that"])
     same("cloner: clones", c.task("POST", "/nodes/pve/qemu/100/clone", newid=901, full=1), "OK")
     same("cloner: sets a password", c("PUT", "/nodes/pve/qemu/901/config", cipassword="cloned-password")[0], 200)
     node("qm destroy 901")
@@ -435,19 +666,19 @@ def second_factor():
 
     node(f"pvesh create /access/tfa/codes@pve --type totp --description lab --totp '{uri}' --value {code()}")
     time.sleep(31)
-    api = latchwend.Api(HOST, PORT, True)
+    api = quenvelt.Api(HOST, PORT, True)
     api.login(*me, code)
-    same("second factor: works", latchwend.examine(api, me[0])["user"], me[0])
+    same("second factor: works", quenvelt.examine(api, me[0])["user"], me[0])
     try:
-        latchwend.Api(HOST, PORT, True).login(*me, lambda: "000000")
+        quenvelt.Api(HOST, PORT, True).login(*me, lambda: "000000")
         same("second factor: a wrong code", "accepted", "refused")
-    except latchwend.Failure as error:
+    except quenvelt.Failure as error:
         same("second factor: a wrong code", str(error), f"{HOST} refused the login of codes@pve")
 
 
 def command_line():
     def run(*args):
-        done = subprocess.run([sys.executable, "latchwend.py", *args], capture_output=True, text=True, timeout=120)
+        done = subprocess.run([sys.executable, "quenvelt.py", *args], capture_output=True, text=True, timeout=120)
         return done.returncode, done.stdout, done.stderr
 
     me = user("cli", ("/", "PVEAuditor"))
@@ -455,10 +686,13 @@ def command_line():
     print(err)
     true = node("openssl x509 -in /etc/pve/local/pve-ssl.pem -noout -fingerprint -sha256").strip().split("=")[1]
     same("command: untrusted certificate stops it", (code, out, true in err), (1, "", True))
+    same("command: works with the fingerprint", run(HOST, "-u", me[0], "-p", me[1], "--fingerprint", true)[0], 0)
+    code, out, err = run(HOST, "-u", me[0], "-p", me[1], "--fingerprint", "AB" * 32)
+    same("command: stops at another fingerprint", (code, out, "another fingerprint" in err), (1, "", True))
     same("command: works with -k", run(HOST, "-u", me[0], "-p", me[1], "-k")[0], 0)
     same("command: JSON", json.loads(run(f"https://{HOST}:{PORT}/", "-u", me[0], "-p", me[1], "-k", "--json")[1])["user"], me[0])
-    same("command: wrong password", run(HOST, "-u", me[0], "-p", "wrong", "-k"), (1, "", f"latchwend: {HOST} refused the login of cli@pve\n"))
-    same("command: wrong token", run(HOST, "-u", "cli@pve!no", "-p", "wrong", "-k"), (1, "", f"latchwend: {HOST} refused the login of cli@pve!no\n"))
+    same("command: wrong password", run(HOST, "-u", me[0], "-p", "wrong", "-k"), (1, "", f"quenvelt: {HOST} refused the login of cli@pve\n"))
+    same("command: wrong token", run(HOST, "-u", "cli@pve!no", "-p", "wrong", "-k"), (1, "", f"quenvelt: {HOST} refused the login of cli@pve!no\n"))
     same("command: closed port", run(HOST, "-u", me[0], "-p", "x", "-P", "1")[0], 1)
 
 
@@ -548,25 +782,36 @@ def backup_token():
     same("backup token: deletes one", c.task("DELETE", "/nodes/pve/storage/nightly/content/" + urllib.parse.quote(first, safe="")), "OK")
 
 
+ROOT = None  # a token of root@pam, only to look things up
+
+
 def main():
-    print(node("pveversion; qm list; pct list; pvesm status; pvesm list nightly; pvesm list vault"))
+    global ROOT
+    print(node("pveversion -v | grep -E '^(pve-manager|pve-container|qemu-server|lxc-pve|proxmox-kernel.*:|libpve-(access-control|storage-perl|guest-common-perl)):'"))
+    print(node("qm list; pct list; pvesm status; pvesm list nightly; pvesm list vault"))
     node("pveum group add admins; pveum group add staff; pveum acl modify / --groups admins --roles Administrator; "
          "pveum acl modify /vms/200 --groups staff --roles PVEAuditor")
-    node("for i in 100 102; do qm start $i; done; for i in 200 201; do pct start $i; done")
+    ROOT = token("root@pam", "all", 0)
+    node("for i in 100 102; do qm start $i; done")
+    print(node("for i in 200 201; do pct start $i || { cat /sys/module/apparmor/parameters/enabled; aa-status | head -5; "
+               "systemctl --no-pager status lxcfs lab-bridge | head -30; ip -br a; pct start $i --debug 2>&1 | tail -50; dmesg | tail -15; }; done 2>&1"))
     same("guest 100 is up", agent_up(100), True)
     same("guest 102 is up", agent_up(102), True)
     only = sys.argv[1:]
     for case in (auditor, user_manager, user_manager_seeing, helpdesk, permission_editor, terraform,
-                 monitoring, pool_and_group, vm_user, vm_admin, container_shell, backup_user, backup_token,
-                 copier, cloner, other_cd, second_factor, command_line, root):
+                 monitoring, pool_and_group, vm_user, vm_admin, cloud_init_by_network, hidden_guest,
+                 container_shell, backup_user, store_admin, backup_token, copier, renewer, container_cloner,
+                 cloner, agent_switched_off, other_cd, second_factor, command_line, root):
         if only and case.__name__ not in only:
             continue
         print(f"\n===== {case.__name__}", flush=True)
+        began = time.time()
         try:
             case()
         except Exception:
             traceback.print_exc(file=sys.stdout)
             failed.append(case.__name__)
+        print(f"  ({int(time.time() - began)} seconds)")
     print(f"\n{len(failed)} wrong: {failed}")
     sys.exit(bool(failed))
 
