@@ -50,8 +50,8 @@ class Fake:
             if "userid" in params:
                 privs = self.answers["rights of"][params["userid"]]
                 return {params["path"]: dict.fromkeys(privs, 1)} if privs else {}
-            if not params:
-                return self.rights
+            if not params:  # paths without any right, as with NoAccess, are left out
+                return {path: privs for path, privs in self.rights.items() if privs}
             where = params["path"]
             if where in self.rights:
                 return {where: self.rights[where]}
@@ -339,7 +339,8 @@ class Guests(unittest.TestCase):
         run = ["run commands or set a password as root or SYSTEM with the guest agent"]
         self.assertEqual(how(self.ways(["VM.GuestAgent.Unrestricted"], on)), run)
         self.assertEqual(how(self.ways(["VM.Monitor"], on, version="8.4.1")), run)
-        self.assertEqual(how(self.ways([ADMIN], on)), ["give itself every right on it"])
+        own = [{"how": "give itself every right on it", "needs": [ADMIN]}]
+        self.assertEqual(self.ways([ADMIN], on), own)
         self.assertEqual(self.ways(["VM.GuestAgent.Unrestricted"], {}), [])
         files = self.ways(["VM.GuestAgent.FileWrite", "VM.GuestAgent.FileRead"], on)
         self.assertEqual([step.get("reads", False) for step in files], [False, True])
@@ -576,6 +577,7 @@ class Guests(unittest.TestCase):
         new = ["VM.Allocate", "VM.PowerMgmt", "VM.Config.Cloudinit"]
         found = self.copy(["VM.Clone"], disk, "qemu", new=new)
         self.assertEqual(how(found), ["clone it as a new guest and open that"])
+        self.assertEqual(found[0]["needs"][0], "VM.Clone")
         self.assertEqual(self.copy(["VM.Clone"], disk, "qemu", new=new[:2]), [])
         disk_of_node = {**disk, "sata0": "/dev/sdb"}
         self.assertEqual(self.copy(["VM.Clone"], disk_of_node, "qemu", new=new), [])
@@ -757,6 +759,7 @@ class Guests(unittest.TestCase):
         paths = {"/vms/100": mine, "/storage/bk": ["Datastore.Allocate"], "/storage/disks": SPACE}
         given = {"stores": [BACKUPS, DISKS], listed: backups}
         found = self.examine(paths, {}, **given)["guests"][1]["ways"]
+        self.assertEqual(found[0]["needs"][0], "Datastore.Allocate on /storage/bk")
         want = "restore its backup over guest 100, which is then lost, and open that"
         self.assertEqual(how(found), [want])
         self.assertEqual(
@@ -779,10 +782,9 @@ class Guests(unittest.TestCase):
 
     def test_a_clone_does_not_go_over_another_guest(self):
         mine = ["VM.Audit", "VM.Allocate", "VM.PowerMgmt", "VM.Console"]
-        config = {"ostype": "win11", "agent": 0}
         answers = {
             "/cluster/resources": [guest(100), guest(101)],
-            "/nodes/one/qemu/100/config": config,
+            "/nodes/one/qemu/100/config": {},
             "/nodes/one/qemu/101/config": {},
             "/nodes/one/storage": [DISKS],
         }
@@ -857,8 +859,8 @@ def backup(number, when, **more):
 
 
 class Backups(unittest.TestCase):
-    def reach(self, rights, backups, seen=(), kind="dir"):
-        fake = Fake(rights)
+    def reach(self, rights, backups, seen=(), kind="dir", vms=()):
+        fake = Fake(rights, {"/vms": vms})
         found = quenvelt.Rights(fake)
         store = {"content": {"backup"}, "type": kind, "backups": backups}
         store["rights"] = found.on("/storage", "bk")
@@ -909,8 +911,9 @@ class Backups(unittest.TestCase):
 
     def test_a_guest_without_rights(self):
         """NoAccess on one guest is not in the first answer of the server."""
-        entry = self.reach({"/storage/bk": SPACE, "/vms": ["VM.Backup"]}, [backup(100, 1)])
-        self.assertEqual(entry["deletable"], 0)
+        rights = {"/storage/bk": SPACE, "/vms": ["VM.Backup"], "/vms/100": []}
+        entry = self.reach(rights, [backup(100, 1), backup(101, 1)], vms=["VM.Backup"])
+        self.assertEqual(entry["guests"], [101])
 
     def test_storages(self):
         entry = {"storage": "nas", "type": "nfs", "content": "backup,iso", "shared": 1}
