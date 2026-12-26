@@ -1,6 +1,6 @@
 # quenvelt
 
-**Show how far one Proxmox VE account or API token can reach.**
+**Show how far one Proxmox VE account or API token can reach.** For Proxmox VE 8 and 9.
 
 A backup job, a monitoring script or a helpdesk account on Proxmox VE often has more rights than
 its owner thinks. `quenvelt` logs in with one account, reads the permissions and says what
@@ -67,8 +67,11 @@ in the log of the node.
 | give itself any role | `Permissions.Modify` on `/` |
 | join a group that can do everything | `User.Modify` on this group and on a group that it is in, or on `/access/groups` |
 | create a user in such a group | `User.Modify` on the group and `Realm.AllocateUser` on a realm of the type `pve` |
-| set a new password for a user who can do everything | `User.Modify` on a group of the user or on `/access/groups`, and `Realm.AllocateUser` on the realm. Not with a token |
-| make an API token for `root@pam` | `User.Modify` on `/access/groups`, only on Proxmox VE 8 |
+| set a new password for a user who can do everything | `User.Modify` on a group of the user or on `/access/groups`, and `Realm.AllocateUser` on a realm of the type `pve`. Not with a token |
+| make an API token for `root@pam` or another user who can do everything | `User.Modify` on a group of the user or on `/access/groups`, on Proxmox VE 8 and on 9 before libpve-access-control 9.2.1 |
+
+An account that has `Permissions.Modify` on one of these paths can give itself the privileges
+that it needs there, so this counts as well.
 
 An account needs `Sys.Audit` on `/access` to see what groups and other users may do. Without it
 the answer can be `MAYBE`, with the names of the groups and users that it can take over.
@@ -78,12 +81,16 @@ the answer can be `MAYBE`, with the names of the groups and users that it can ta
 | Way | Privileges |
 |---|---|
 | run commands, set a password, write or read files with the guest agent | `VM.GuestAgent.*`, on Proxmox VE 8 `VM.Monitor`. If the agent is off, also `VM.Config.Options` and `VM.PowerMgmt` |
-| set a new password or SSH key with cloud-init | `VM.Config.Cloudinit` and `VM.PowerMgmt`. On Proxmox VE 8, `VM.Config.Network` instead of the first is enough |
-| start a virtual machine from another CD | `VM.Config.CDROM`, `VM.PowerMgmt`, `VM.Console` and a CD image in a storage |
+| set a new password or SSH key with cloud-init | `VM.Config.Cloudinit` and `VM.PowerMgmt`. Before qemu-server 9.2.11, `VM.Config.Network` instead of the first is enough |
+| start a virtual machine from another CD | `VM.Config.CDROM`, `VM.PowerMgmt`, `VM.Console`, and `Datastore.Audit` or `Datastore.AllocateSpace` on a storage with a CD image. With `Datastore.AllocateTemplate` as well, it can bring its own |
+| restart a virtual machine and start a root shell from its boot menu | `VM.Console` and `VM.PowerMgmt`. Works on many Linux guests, because few boot menus have a password |
 | turn the console of a container into a root shell | `VM.Console`, `VM.Config.Options` and `VM.PowerMgmt` |
 | restore a container over itself with a new root password | `VM.Backup`, `VM.PowerMgmt`, `VM.Console` and `Datastore.AllocateSpace`, only on Proxmox VE 9 |
-| copy the guest and open the copy | `VM.Backup` or `VM.Clone`, and `VM.Allocate` and more on a new guest, on `/vms` or in a pool |
-| open an existing backup as a new guest | `Datastore.Allocate` on the storage, and the same rights on a new guest |
+| copy the guest and open the copy | `VM.Clone`, or `VM.Backup` and `Datastore.AllocateSpace` on a storage for backups, and `VM.Allocate` and more on a new guest, on `/vms` or in a pool |
+| open an existing backup as a new guest, also of a guest that is deleted | `VM.Backup` on the old guest and `Datastore.AllocateSpace` on the storage, or `Datastore.Allocate` on the storage alone, and the same rights on a new guest |
+| restore a backup over another guest that the account controls | the same, but `VM.Allocate` or `VM.Backup` on that guest, whose data is then lost |
+
+A guest that it can only read files from, with `VM.GuestAgent.FileRead`, is in a list of its own.
 
 **Backups**
 
@@ -101,14 +108,17 @@ of the backups in a Proxmox Backup Server storage.
 
 - Whether a way works in the end. It reads permissions and settings and does not try them.
   The guest agent may not run, the disk may be encrypted, a user may have a second factor.
+  Words in brackets after a way say what else has to be true.
   The agent of Red Hat Enterprise Linux and its relatives allows setting a password, but no
   commands and files, unless somebody changed that.
-- Known holes in old versions of Proxmox VE. Keep it up to date.
+- Holes in old versions of Proxmox VE. It knows the rules of version 8.4 and 9.3, and three
+  rules that changed shortly before 9.3. Then it names the package that has to be older or newer.
 - What the backup server allows. It has permissions of its own.
 - What an account can do with rights on nodes and storages, such as `Sys.Modify` or
   `Datastore.Allocate` on all of `/storage`.
 - Ways over a realm, such as an LDAP server that the account can change, over the disk of one
-  guest in another guest, and over devices of the node that a guest uses.
+  guest in another guest, over the network that a guest starts from, and over devices of the
+  node that a guest uses.
 - What an account could do after it joined a group that is strong, but cannot do everything.
 
 ## License

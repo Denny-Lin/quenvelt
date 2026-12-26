@@ -49,7 +49,7 @@ class Fake:
         if url == "/access/permissions":
             if "userid" in params:
                 privs = self.answers["rights of"][params["userid"]]
-                return {params["path"]: dict.fromkeys(privs, 1)}
+                return {params["path"]: dict.fromkeys(privs, 1)} if privs else {}
             if not params:
                 return self.rights
             where = params["path"]
@@ -79,6 +79,7 @@ class FullControl(unittest.TestCase):
 
     def check(self, fake, user="bob@pve", version=(9, 3, 1)):
         found, maybe = self.find(fake, user, version)
+        self.assertEqual(maybe["tokens"], [])
         return how(found), maybe["groups"], maybe["users"]
 
     def test_root(self):
@@ -154,8 +155,10 @@ class FullControl(unittest.TestCase):
                     {"userid": "eve@pve", "enable": 1},
                     {"userid": "amy@pam"},
                     {"userid": "low@pve"},
+                    {"userid": "new@pve"},
                 ],
-                "rights of": {"eve@pve": [ADMIN], "low@pve": ["VM.Audit"], "amy@pam": [ADMIN]},
+                "rights of": {"eve@pve": [ADMIN], "low@pve": ["VM.Audit"], "amy@pam": [ADMIN],
+                              "new@pve": []},
                 **more,
             },
         )
@@ -223,6 +226,9 @@ class FullControl(unittest.TestCase):
         fake = self.seeing(**{"/access/users": [{"userid": "eve@pve", "expire": 1 << 40}]})
         found = self.find(fake)[0]
         self.assertNotIn("only", found[1])
+        for state in (0, 1):
+            fake = self.seeing(**{"/access/users": [{"userid": "root@pam", "enable": state}]})
+            self.assertEqual("only" in self.find(fake, version=OLD)[0][0], not state)
 
     def test_tokens(self):
         path = "/access/users/bob%40pve/token/t"
@@ -238,6 +244,12 @@ class FullControl(unittest.TestCase):
         rights = {"/access/groups/staff": ["User.Modify"]}
         fake = Fake(rights, answers={"/access/groups": groups, "/access/users": users})
         self.assertEqual(self.check(fake), ([], [], []))  # bob is in this group already
+        realm = {"/access/realm/pve": ["Realm.AllocateUser"]}
+        fake = Fake({**rights, **realm}, answers=fake.answers)
+        self.assertEqual(self.check(fake), ([], [], ["amy@pve"]))
+        # A new user has the rights of the group, but not the limits of the token.
+        self.assertEqual(self.check(fake, "bob@pve!t"), ([], ["staff"], []))
+        fake = Fake(rights, answers=fake.answers)
         self.assertEqual(self.check(fake, version=OLD), ([], [], ["amy@pve"]))
         rights["/access/groups/admins"] = ["User.Modify"]
         fake = Fake(rights, answers=fake.answers)
@@ -269,6 +281,9 @@ class FullControl(unittest.TestCase):
         fake.rights["/access/groups"] = {ADMIN: 1}
         self.assertEqual(self.check(fake), ([], ["*"], ["*"]))
         self.assertEqual(self.check(fake, "bob@pve!t"), ([], ["*"], []))
+        fake.inherited["/access/realm"] = []
+        self.assertEqual(self.check(fake), ([], ["*"], []))
+        self.assertEqual(self.check(fake, "bob@pve!t"), ([], [], []))
         want = "Permissions.Modify on /access/groups"
         self.assertEqual(self.find(fake, version=OLD)[0][0]["needs"], [want])
         groups = [{"groupid": "x", "users": "bob@pve"}, {"groupid": "admins"}]
@@ -284,9 +299,12 @@ class FullControl(unittest.TestCase):
         privs = ["User.Modify"]
         fake = Fake({"/access/groups": privs}, answers={"/access/users": []})  # not propagated
         self.assertEqual(self.check(fake), ([], ["*"], []))
-        fake = Fake({"/access/groups": privs}, {"/access/groups": privs},
-                    answers={"/access/users": []})
-        self.assertEqual(self.check(fake), ([], [], []))
+        for more in ("User.Modify", "Group.Allocate", "Sys.Audit"):  # then the list has all
+            fake.inherited["/access/groups"] = [more]
+            self.assertEqual(self.check(fake), ([], [], []))
+        fake = self.seeing(**{"/access/users": []})  # the permissions name every strong group
+        fake.inherited["/access/groups"] = []
+        self.assertEqual(self.check(fake), (want, [], []))
 
 
 DISKS = {"storage": "disks", "type": "dir", "content": "images,rootdir"}
@@ -335,6 +353,8 @@ class Guests(unittest.TestCase):
         self.assertNotIn("starts it", found[0]["only"])
         found = self.ways(["VM.Console"], {"cmode": "shell"}, "lxc", **stopped)
         self.assertEqual(found[0]["only"], "once somebody starts it")
+        found = self.ways(["VM.Console"], {"cmode": "shell"}, "lxc")
+        self.assertEqual(found, [{"how": found[0]["how"], "needs": ["VM.Console"]}])
 
     def test_agent_that_is_off(self):
         privs = ["VM.GuestAgent.Unrestricted", "VM.Config.Options", "VM.PowerMgmt"]
@@ -378,6 +398,10 @@ class Guests(unittest.TestCase):
         self.assertEqual(self.ways(["VM.Config.Cloudinit", power], {"name": "cloudinit"}), [])
         old = self.ways(["VM.Config.Network", power], config, version="8.4.1")
         self.assertNotIn("only", old[0])
+        self.assertEqual(old[0]["needs"], ["VM.Config.Network", power])
+        self.assertEqual(self.ways([power], config, version="8.4.1"), [])
+        cd = {"ide2": "local:iso/x.iso,media=cdrom"}
+        self.assertEqual(self.ways(["VM.Config.Cloudinit", power], cd), [])
         new = self.ways(["VM.Config.Network", power], config)
         self.assertEqual(new, [])
         new = self.ways(["VM.Config.Network", power], config, version="9.2.37")
@@ -414,6 +438,13 @@ class Guests(unittest.TestCase):
         store["cds"] = {None}  # shared, but only between some of the nodes
         self.assertEqual(quenvelt.cd_for({"cds": store}, "one"), ([audit], False))
         self.assertIsNone(quenvelt.cd_for({"cds": store}, "two"))
+        store["cds"] = set()
+        self.assertIsNone(quenvelt.cd_for({"cds": store}, None))
+        store.update(cds={"one"}, rights=set())
+        self.assertIsNone(quenvelt.cd_for({"cds": store}, "one"))
+        store["rights"] = {"Datastore.Allocate"}
+        want = ["Datastore.Allocate on /storage/a"]
+        self.assertEqual(quenvelt.cd_for({"b": store, "a": store}, "one"), (want, False))
         store.update(cds=set(), rights={ADMIN})
         self.assertIsNone(quenvelt.cd_for({"cds": store}, "two"))
         want = [f"{ADMIN} on /storage/cds"] * 2
@@ -493,6 +524,13 @@ class Guests(unittest.TestCase):
         other = {"/sdn/zones/localnetwork/vmbr7": ["SDN.Use"]}
         found = self.copy(["VM.Backup"], self.BOX, paths=other, **old)
         self.assertIn("SDN.Use on /sdn/zones/localnetwork/vmbr7", found[0]["needs"])
+        zone = {"/sdn/zones/campus": ["SDN.Use"]}
+        self.assertEqual(self.copy(["VM.Backup"], self.BOX, paths=zone, **old), [])
+        old["/cluster/sdn/vnets"] = [{"vnet": "office", "zone": "campus"}]
+        self.assertEqual(self.copy(["VM.Backup"], self.BOX, paths=zone, **old), [])
+        zone["/sdn/zones/campus/office"] = ["SDN.Use"]
+        found = self.copy(["VM.Backup"], self.BOX, paths=zone, **old)
+        self.assertIn("SDN.Use on /sdn/zones/campus/office", found[0]["needs"])
         use = {"/sdn/zones/localnetwork/vmbr0/5": ["SDN.Use"]}
         given = {"new": new, "paths": use}
         found = self.copy(["VM.Backup"], self.BOX, **given)
@@ -556,9 +594,11 @@ class Guests(unittest.TestCase):
             self.assertNotIn("only", self.copy(["VM.Clone"], {}, new=new, guest=more)[0])
         found = self.copy(["VM.Clone", "VM.PowerMgmt"], {}, new=new)
         self.assertEqual(how(found), ["stop it, clone it as a new guest and open that"])
+        self.assertEqual(found[0]["needs"][:2], ["VM.Clone", "VM.PowerMgmt"])
         self.assertNotIn("only", found[0])
         found = self.copy(["VM.Clone", "VM.Snapshot"], {}, new=new)
         self.assertEqual(found[0]["only"], "if its storage can make snapshots")
+        self.assertEqual(found[0]["needs"][:2], ["VM.Clone", "VM.Snapshot"])
         net = {"net0": "name=eth0,bridge=vmbr0"}  # a clone keeps its network
         found = self.copy(["VM.Clone"], net, new=[*new, "VM.Config.Network"])
         self.assertEqual(found, [])
@@ -640,6 +680,21 @@ class Guests(unittest.TestCase):
     def test_every_right_on_the_copy(self):
         found = self.copy(["VM.Backup"], self.BOX, new=[ADMIN])
         self.assertEqual(found[0]["needs"][-1], "Permissions.Modify on a new guest")
+        self.assertEqual(len(self.copy(["VM.Clone"], {}, new=[ADMIN])), 1)
+        folder = {"mp0": "/srv,mp=/srv"}
+        self.assertEqual(len(self.copy(["VM.Backup"], folder, new=[ADMIN])), 1)
+
+    def test_the_way_without_a_condition_opens_the_copy(self):
+        config = {"agent": 1, "ide2": "disks:vm-100-cloudinit,media=cdrom"}
+        new = ["VM.Allocate", "VM.PowerMgmt", AGENT_RIGHT, "VM.Config.Cloudinit"]
+        for rights in (new, [ADMIN]):
+            self.assertNotIn("only", self.copy(["VM.Clone"], config, "qemu", new=rights)[0])
+
+    def test_first_storage_with_the_right(self):
+        stores = (BACKUPS, {**DISKS, "storage": "a"}, DISKS)
+        new = ["VM.Allocate", "VM.PowerMgmt", "VM.Console", "VM.Config.Options"]
+        found = self.copy(["VM.Backup"], {}, new=new, stores=stores)
+        self.assertIn("Datastore.AllocateSpace on /storage/disks", found[0]["needs"])
 
     def test_network_of_another_zone(self):
         net = {"unprivileged": 1, "net0": "name=eth0,bridge=office"}
@@ -686,6 +741,10 @@ class Guests(unittest.TestCase):
         report = self.examine(paths, {}, stores=[BACKUPS, DISKS], **{listed: backups})
         needs = report["guests"][1]["ways"][0]["needs"]
         self.assertEqual(needs[:2], ["VM.Backup", "Datastore.AllocateSpace on /storage/bk"])
+        gone = {"stores": [BACKUPS, DISKS], listed: backups, "/cluster/nextid": "300"}
+        found = self.examine(paths, {}, **gone)["guests"][1]["ways"]
+        self.assertEqual(how(found), want)  # nobody can back it up any more
+        self.assertEqual(found[0]["needs"], needs)
         del paths["/vms/300"]
         paths["/storage/bk"] = [ADMIN]
         report = self.examine(paths, {}, stores=[BACKUPS, DISKS], **{listed: backups})
@@ -704,6 +763,9 @@ class Guests(unittest.TestCase):
             found[0]["needs"][-1],
             "VM.Allocate, VM.PowerMgmt, VM.Config.Network, VM.Console on guest 100",
         )
+        paths["/vms/300"] = ["VM.Console", "VM.PowerMgmt"]  # then nobody needs the copy
+        self.assertEqual(len(self.examine(paths, {}, **given)["guests"][1]["ways"]), 1)
+        del paths["/vms/300"]
         paths["/vms/100"] = ["VM.Backup", *mine[1:]]
         found = self.examine(paths, {}, **given)["guests"][1]["ways"]
         self.assertTrue(found[0]["needs"][-1].startswith("VM.Backup, "))
@@ -715,6 +777,41 @@ class Guests(unittest.TestCase):
         paths["/vms/100"] = mine[1:]
         self.assertEqual(self.examine(paths, {}, **given)["guests"][1]["ways"], [])
 
+    def test_a_clone_does_not_go_over_another_guest(self):
+        mine = ["VM.Audit", "VM.Allocate", "VM.PowerMgmt", "VM.Console"]
+        config = {"ostype": "win11", "agent": 0}
+        answers = {
+            "/cluster/resources": [guest(100), guest(101)],
+            "/nodes/one/qemu/100/config": config,
+            "/nodes/one/qemu/101/config": {},
+            "/nodes/one/storage": [DISKS],
+        }
+        rights = {"/vms/100": ["VM.Audit", "VM.Clone"], "/vms/101": mine, "/storage/disks": SPACE}
+        report = quenvelt.examine(Fake(rights, answers=answers), "bob@pve")
+        self.assertEqual(report["guests"][0]["ways"], [])
+
+    def test_a_shared_storage_carries_a_guest_to_another_node(self):
+        """The only storage for disks is on the other node."""
+        new = ["VM.Allocate", "VM.PowerMgmt", "VM.Console"]
+        for shared in (0, 1):
+            store = {**BACKUPS, "shared": shared}
+            answers = {
+                "/nodes": [{"node": "one"}, {"node": "two"}],
+                "/nodes/one/storage": [store],
+                "/nodes/two/storage": [store, DISKS],
+                "/nodes/one/storage/bk/content?backup": [],
+                "/nodes/two/storage/bk/content?backup": [],
+                "/cluster/resources": [guest(100)],
+                "/nodes/one/qemu/100/config": {},
+            }
+            rights = {"/storage/bk": SPACE, "/storage/disks": SPACE}
+            rights["/vms/100"] = ["VM.Audit", "VM.Backup"]
+            report = quenvelt.examine(Fake(rights, {"/vms": new}, answers=answers), "bob@pve")
+            self.assertEqual(len(report["guests"][0]["ways"]), shared)
+            rights.update({"/storage/bk": ["Datastore.Allocate"], "/vms/100": ["VM.Audit"]})
+            report = quenvelt.examine(Fake(rights, {"/vms": new}, answers=answers), "bob@pve")
+            self.assertEqual(report["guests"][0]["ways"], [])  # there is no backup of it
+
     def test_backup_on_a_storage_of_another_node(self):
         """A shared storage gives the backup to every node that has it."""
         listed = "/nodes/two/storage/bk/content?backup"
@@ -724,10 +821,12 @@ class Guests(unittest.TestCase):
         for shared in (0, 1):
             store = {**BACKUPS, "shared": shared}
             answers = {
-                "/nodes": [{"node": "one"}, {"node": "two"}],
-                "/nodes/one/storage": [DISKS, store],
+                "/nodes": [{"node": "one"}, {"node": "two"}, {"node": "zed"}],
+                "/nodes/one/storage": [store],
                 "/nodes/two/storage": [store],
+                "/nodes/zed/storage": [store, DISKS],
                 "/nodes/one/storage/bk/content?backup": [item] if shared else [],
+                "/nodes/zed/storage/bk/content?backup": [item] if shared else [],
                 listed: [item],
                 "/cluster/nextid": "300",
             }
@@ -740,6 +839,7 @@ class Guests(unittest.TestCase):
         for privs, count in ((["VM.Audit", "VM.Console"], 0), (["VM.Console"], 1)):
             report = quenvelt.examine(Fake({"/vms/100": privs}), "bob@pve")
             self.assertEqual(len(report["guests"]), count)
+        self.assertEqual(quenvelt.examine(Fake({"/vms/100": []}), "bob@pve")["guests"], [])
         fake = Fake({"/vms/100": ["VM.Console"]}, answers={"/cluster/nextid": "100"})
         self.assertEqual(quenvelt.examine(fake, "bob@pve")["guests"], [])
 
@@ -818,17 +918,27 @@ class Backups(unittest.TestCase):
         off = {"node": "off", "status": "offline"}
         answers = {"/nodes": [{"node": "one"}, {"node": "two"}, off]}
         for name in ("one", "two"):
-            answers[f"/nodes/{name}/storage"] = [entry, own, {**own, "storage": "z", "active": 0}]
+            answers[f"/nodes/{name}/storage"] = [
+                entry,
+                own,
+                {**own, "storage": "z", "active": 0},
+                {**own, "storage": "y", "enabled": 0},
+                {**entry, "storage": "cds", "content": "iso"},
+            ]
+            answers[f"/nodes/{name}/storage/cds/content?iso"] = [{"volid": "cds:iso/x.iso"}]
             answers[f"/nodes/{name}/storage/nas/content?backup"] = [{"vmid": 1}]
             answers[f"/nodes/{name}/storage/own/content?backup"] = [{"vmid": 1}]
             answers[f"/nodes/{name}/storage/own/content?iso"] = [{"volid": "own:iso/x.iso"}]
         notes, fake = [], Fake({}, answers=answers)
         found = quenvelt.read_storages(fake, quenvelt.Rights(fake), notes)
         count = {name: len(storage["backups"]) for name, storage in found.items()}
-        self.assertEqual(count, {"nas": 1, "own": 2, "z": 0})
+        self.assertEqual(count, {"nas": 1, "own": 2, "z": 0, "y": 0, "cds": 0})
+        self.assertEqual((found["y"]["nodes"], found["cds"]["cds"]), (set(), {None}))
         self.assertEqual(found["own"]["cds"], {"one", "two"})
         self.assertEqual((found["nas"]["shared"], found["own"]["shared"]), (True, False))
         text = " ".join(notes)
+        for part in ("storage y", "storage cds"):
+            self.assertNotIn(part, text)
         for part in ("node off is offline", "storage z does not work on one", "nas on one was not"):
             self.assertIn(part, text)
 
@@ -925,7 +1035,11 @@ class Report(unittest.TestCase):
     def test_note_about_guests_that_are_not_listed(self):
         for privs, notes in ((["VM.Backup"], 1), (["Datastore.Audit"], 0), (["VM.Audit"], 0)):
             fake = Fake({}, {"/vms": privs})
-            self.assertEqual(len(quenvelt.examine(fake, "bob@pve")["notes"]), notes)
+            report = quenvelt.examine(fake, "bob@pve")
+            self.assertEqual((len(report["notes"]), report["guests"]), (notes, []))
+            text = quenvelt.show(report)
+            self.assertIn("Guests it can take over: 0 of 0", text)
+            self.assertNotIn("read files", text)
 
 
 class Target(unittest.TestCase):
