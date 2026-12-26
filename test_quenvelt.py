@@ -12,6 +12,7 @@ import os
 import shutil
 import ssl
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -375,14 +376,32 @@ class FullControl(unittest.TestCase):
         nothing = {"type": "group", "ugid": "admins", "path": "/", "roleid": "NoAccess"}
         found = self.check(self.seeing(acl=[nothing]))[0]
         self.assertEqual(found, ["set a new password for eve@pve, who can do everything"])
-        nothing["ugid"] = "ops"  # joining another group does not help a member of this one
-        for users, want in (("bob@pve", "create a new user in"), ("eve@pve", "add bob@pve to")):
-            groups = [{"groupid": "admins"}, {"groupid": "ops", "users": users}]
+        nothing["ugid"] = "ops"  # a member has to leave this one
+        for users, want in (
+            ("bob@pve", "move bob@pve from its groups to"),
+            ("eve@pve", "add bob@pve to"),
+        ):
+            groups = [{"groupid": "admins", "users": users}, {"groupid": "ops", "users": users}]
+            groups[0]["users"] = users if users == "bob@pve" else ""
             fake = self.seeing(acl=[nothing], **{"/access/groups": groups})
             self.assertEqual(self.check(fake)[0][0].partition(" the group")[0], want)
         for more in ({"path": "/vms"}, {"type": "user", "ugid": "admins"}):
             found = self.check(self.seeing(acl=[{**nothing, **more}]))[0]
             self.assertIn("add bob@pve", found[0])
+
+    def test_a_limited_token_with_every_right_of_its_own(self):
+        """It is held back only by its user, so it helps to put the user into a strong group."""
+        limits = {"/access/users/bob%40pve/token/t": {"privsep": 1}, "/access/domains": []}
+        groups = [{"groupid": "admins"}, {"groupid": "ops", "users": "bob@pve"}]
+        own = {"type": "token", "ugid": "bob@pve!t", "path": "/", "roleid": "Administrator"}
+        for entry, found in (
+            (own, ['add bob@pve to the group "admins", which can do everything']),
+            ({**own, "roleid": "PVEAuditor"}, []),
+            ({**own, "path": "/vms"}, []),
+            ({**own, "ugid": "bob@pve!x"}, []),
+        ):
+            fake = self.seeing(acl=[entry], **limits, **{"/access/groups": groups})
+            self.assertEqual(self.check(fake, "bob@pve!t")[0], found)
 
     def test_a_group_that_the_list_leaves_out(self):
         """With NoAccess on a group, only the permissions show that it exists."""
@@ -398,6 +417,13 @@ class FullControl(unittest.TestCase):
         fake = self.seeing(**{"/access/users": []})  # the permissions name every strong group
         fake.inherited["/access/groups"] = []
         self.assertEqual(self.check(fake), (want, [], []))
+
+    def test_members_of_a_group_that_is_not_listed(self):
+        rights = {"/access/groups": ["Sys.Audit"], "/access/groups/ops": [ADMIN]}
+        for paths, users in ((rights, ["*"]), ({"/access/groups": ["Sys.Audit"]}, [])):
+            answers = {"/access/groups": [{"groupid": "x"}], "/access/users": []}
+            found = self.check(Fake(paths, answers=answers), version=OLD)
+            self.assertEqual(found, ([], [], users))
 
 
 DISKS = {"storage": "disks", "type": "dir", "content": "images,rootdir"}
@@ -487,26 +513,65 @@ class Guests(unittest.TestCase):
             ("offline", None),
             ("online", quenvelt.NoAnswer("no answer")),
             ("online", quenvelt.Refused(595, "No route to host")),
+            ("online", quenvelt.Refused(596, "Connection timed out")),
         ):
             answers = {
                 "/nodes": [{"node": "one"}, {"node": "two", "status": state}],
                 "/cluster/resources": guests,
                 "/nodes/two/storage": error,
+                "/nodes/two/network": error,
                 **on,
             }
             fake = Fake({}, {"/vms": ["VM.Audit", AGENT_RIGHT]}, answers=answers)
             report = quenvelt.examine(fake, "bob@pve")
             asked = [url for url, _ in fake.asked if url.startswith("/nodes/two")]
-            self.assertEqual(len(asked), 1 if error else 0)
+            # A storage may be slow on a node that works, so then it is asked once more.
+            broken = getattr(error, "status", 0) == 595
+            self.assertEqual(len(asked), 0 if not error else 1 if broken else 2)
             self.assertEqual(len(report["guests"]), 51)
             self.assertEqual(len(report["guests"][50]["ways"]), 1)
             self.assertEqual(len(report["notes"]), 2)
             self.assertIn("100, 101", report["notes"][1])
             self.assertIn(str(error or "node two is offline"), report["notes"][0])
         refused = quenvelt.Refused(500, "broken")  # the node works, only this did not
-        fake = Fake({}, {"/vms": ["VM.Audit"]}, answers={**answers, "/nodes/two/storage": refused})
+        answers.update({"/nodes/two/storage": refused, "/nodes/two/network": refused})
+        fake = Fake({}, {"/vms": ["VM.Audit"]}, answers=answers)
         quenvelt.examine(fake, "bob@pve")
         self.assertGreater(len([url for url, _ in fake.asked if "/nodes/two" in url]), 50)
+
+    def test_a_slow_storage(self):
+        """It does not hide the guests of the nodes, and no more than two nodes wait for it."""
+        nodes = ("one", "two", "three")
+        cloud = {"ide2": "disks:vm-100-cloudinit,media=cdrom"}
+        pbs = {"storage": "pbs", "type": "pbs", "content": "backup", "shared": 1}
+        for error in (quenvelt.NoAnswer("timed out"), quenvelt.Refused(596, "timed out")):
+            answers = {
+                "/nodes": [{"node": node} for node in nodes],
+                "/cluster/resources": [
+                    guest(100 + number, node=node) for number, node in enumerate(nodes)
+                ],
+            }
+            for number, node in enumerate(nodes):
+                answers[f"/nodes/{node}/storage"] = [pbs, {**BACKUPS, "storage": "own"}]
+                answers[f"/nodes/{node}/storage/pbs/content?backup"] = error
+                answers[f"/nodes/{node}/storage/own/content?backup"] = error
+                answers[f"/nodes/{node}/network"] = []
+                answers[f"/nodes/{node}/qemu/{100 + number}/config"] = cloud
+            mine = ["VM.Audit", "VM.Config.Cloudinit", "VM.PowerMgmt"]
+            fake = Fake({}, {"/vms": mine, "/storage": WHOLE_STORAGE}, answers=answers)
+            report = quenvelt.examine(fake, "bob@pve")
+            for found in report["guests"]:
+                self.assertIn("cloud-init", found["ways"][0]["how"])
+            asked = [url for url, _ in fake.asked if "/pbs/content" in url]
+            self.assertEqual(len(asked), 2)
+            self.assertEqual(sum("storage pbs are missing" in n for n in report["notes"]), 1)
+            self.assertEqual(len(report["notes"]), 4)
+            answers["/nodes/three/storage/pbs/content?backup"] = [backup(100, 1)]
+            answers["/nodes/one/storage/pbs/content?backup"] = quenvelt.Refused(500, "broken")
+            fake = Fake({}, {"/vms": mine, "/storage": WHOLE_STORAGE}, answers=answers)
+            report = quenvelt.examine(fake, "bob@pve")
+            self.assertEqual([entry["seen"] for entry in report["backups"]], [0, 1])
+            self.assertEqual(len(report["notes"]), 3)
 
     def test_storages_that_the_account_may_not_list(self):
         listed = "/nodes/one/storage/bk/content?backup"
@@ -624,6 +689,7 @@ class Guests(unittest.TestCase):
             "netmask": "bridge=no",
         }
         want = [("vmbr0", None, None), ("office", "7", None), ("vmbr2", "3", "5;6")]
+        want.append((None, None, None))
         self.assertEqual(list(quenvelt.networks(config)), want)
         self.assertEqual(list(quenvelt.vlans("1;5;20-22;9-3")), [1, 5, 20, 21, 22, 9])
 
@@ -696,6 +762,19 @@ class Guests(unittest.TestCase):
         config = {"net0": "name=eth0,bridge=office", "net1": "name=eth1,bridge=lab"}
         want = "if lab and office are bridges of the node and not a network of a zone"
         self.assertEqual(self.copy(privs, config, **given)[0]["only"], want)
+
+    def test_a_card_without_a_network(self):
+        """Version 9 asks for no right, version 8 for the one on all zones."""
+        config = {"agent": 1, "net0": "virtio=AA:BB"}
+        new = ["VM.Allocate", "VM.PowerMgmt", "VM.Monitor", AGENT_RIGHT]
+        for version, path, count in (
+            ("9.3.1", None, 1),
+            ("8.4.1", None, 0),
+            ("8.4.1", "/sdn/zones/localnetwork", 0),
+            ("8.4.1", "/sdn/zones", 1),
+        ):
+            given = {"new": new, "version": version, "paths": {path: ["SDN.Use"]} if path else {}}
+            self.assertEqual(len(self.copy(["VM.Clone"], config, "qemu", **given)), count)
 
     def test_vlans(self):
         bridge, use = "/sdn/zones/localnetwork/vmbr0", ["SDN.Use"]
@@ -803,6 +882,70 @@ class Guests(unittest.TestCase):
         found = self.copy(["VM.Backup"], folder, new=[*new, "VM.Config.Disk"])
         self.assertIn("VM.Config.Disk", found[0]["needs"][-1])
 
+    def test_what_a_backup_leaves_out(self):
+        for config, want in (
+            ({"mp0": "disks:x,mp=/a", "mp1": "disks:y,backup=1", "rootfs": "disks:z"}, ["mp0"]),
+            ({"mp0": "/srv,mp=/srv", "mp2": "disks:x,backup=0,mp=/b"}, ["mp0", "mp2"]),
+            ({"scsi0": "disks:x,size=1G", "scsi1": "disks:y,backup=0"}, ["scsi1"]),
+            ({"ide2": "cds:iso/x.iso,media=cdrom,backup=0", "unused0": "disks:x"}, []),
+            ({"virtio10": "backup=no,file=disks:x", "sata0": "disks:x,backup=1"}, ["virtio10"]),
+        ):
+            self.assertEqual(list(quenvelt.left_out(config)), want)
+        new = ["VM.Allocate", "VM.PowerMgmt", "VM.Console", "VM.Config.Options"]
+        config = {"mp0": "disks:x,mp=/a"}
+        want = "back it up, restore it without mp0 as a new guest and open that"
+        self.assertEqual(how(self.copy(["VM.Backup"], config, new=new)), [want])
+        both = ["VM.Backup", "VM.Clone"]  # a clone has everything, but only of a stopped one
+        self.assertEqual(how(self.copy(both, config, new=new)), [want])
+        found = self.copy(both, config, new=new, guest={"status": "stopped"})
+        self.assertEqual(how(found), ["clone it as a new guest and open that"])
+        found = self.copy(both, {}, new=new, guest={"status": "stopped"})
+        self.assertEqual(how(found), ["back it up, restore it as a new guest and open that"])
+
+    def test_what_a_restore_over_itself_deletes(self):
+        privs = ["VM.Backup", "VM.PowerMgmt", "VM.Console"]
+        start = "back it up and restore it over itself with a new root password"
+        for config, end in (
+            ({"mp0": "disks:x,mp=/a,backup=1"}, ""),
+            ({"mp0": "disks:x,mp=/a"}, ", which deletes mp0"),
+            ({"parent": "before"}, ", which deletes its snapshots"),
+            ({"parent": "x", "mp3": "disks:x"}, ", which deletes mp3 and its snapshots"),
+        ):
+            self.assertEqual(how(self.copy(privs, config)), [start + end])
+
+    def test_a_restore_over_itself_without_its_network(self):
+        privs = ["VM.Backup", "VM.PowerMgmt", "VM.Console", "VM.Config.Network"]
+        found = self.copy(privs, self.BOX)
+        self.assertTrue(found[0]["how"].endswith(", which deletes its network"))
+        self.assertIn("VM.Config.Network", found[0]["needs"])
+        self.assertEqual(self.copy(privs[:3], self.BOX), [])
+        use = {"/sdn/zones/localnetwork": ["SDN.Use"]}  # then it stays as it is
+        found = self.copy(privs, {"net0": "name=eth0,bridge=vmbr0"}, paths=use, inherited=use)
+        self.assertNotIn("deletes", found[0]["how"])
+        self.assertNotIn("VM.Config.Network", found[0]["needs"])
+
+    def test_containers_that_ignore_a_new_password(self):
+        privs = ["VM.Backup", "VM.PowerMgmt", "VM.Console"]
+        new = ["VM.Allocate", "VM.PowerMgmt", "VM.Console"]
+        for config, count in (
+            ({"ostype": "debian"}, 1),
+            ({"entrypoint": "/sbin/init"}, 1),
+            ({"ostype": "unmanaged"}, 0),
+            ({"entrypoint": "nginx -g off", "cmode": "console"}, 0),
+        ):
+            self.assertEqual(len(self.copy(privs, config)), count)
+            self.assertEqual(len(self.copy(privs[:1], config, new=new)), count)
+            found = self.copy(privs[:1], config, new=[*new, "VM.Config.Options"])
+            self.assertEqual(len(found), 1)
+
+    def test_version_8_starts_what_it_restores(self):
+        new = ["VM.Allocate", "VM.Console", "VM.Config.Options"]
+        found = self.copy(["VM.Backup"], {}, new=new, version="8.4.1")
+        self.assertNotIn("VM.PowerMgmt", str(found[0]["needs"]))
+        self.assertEqual(self.copy(["VM.Backup"], {}, new=new), [])
+        given = {"new": new, "guest": {"status": "stopped"}}
+        self.assertEqual(self.copy(["VM.Clone"], {}, version="8.4.1", **given), [])
+
     def test_restore_a_container_over_itself(self):
         privs = ["VM.Backup", "VM.PowerMgmt", "VM.Console"]
         box = {"unprivileged": 1}
@@ -898,6 +1041,19 @@ class Guests(unittest.TestCase):
         config = {"agent": 1, "cpu": "host,hidden=1"}
         self.assertEqual(len(self.copy(["VM.Clone"], config, "qemu", new=new)), 1)
 
+    def test_a_clone_needs_more(self):
+        """The storage for its memory, and the CD drive of the node."""
+        new = ["VM.Allocate", "VM.PowerMgmt", AGENT_RIGHT]
+        for setting, path, right in (
+            ({"vmstatestorage": "ram"}, "/storage/ram", "Datastore.AllocateSpace"),
+            ({"ide2": "cdrom,media=cdrom"}, "/", "Sys.Console"),
+        ):
+            config = {"agent": 1, **setting}
+            self.assertEqual(self.copy(["VM.Clone"], config, "qemu", new=new), [])
+            found = self.copy(["VM.Clone"], config, "qemu", new=new, paths={path: [right]})
+            self.assertIn(f"{right} on {path}", found[0]["needs"])
+            self.assertEqual(len(self.copy(["VM.Backup"], config, "qemu", new=new)), 1)
+
     def test_clone_a_container(self):
         new = ["VM.Allocate", "VM.PowerMgmt", "VM.Console"]
         self.assertEqual(self.copy(["VM.Clone"], {}, new=new), [])  # nobody knows its password
@@ -989,6 +1145,60 @@ class Guests(unittest.TestCase):
         self.assertEqual(
             how(found), ["back it up, restore it as a new guest in the pool lab and open that"]
         )
+
+    def test_a_pool_that_is_not_listed(self):
+        mine = ["VM.Allocate", "VM.PowerMgmt", "VM.Console", "VM.Config.Options"]
+        found = self.copy(["VM.Backup"], {}, inherited={"/pool": mine})
+        want = "back it up, restore it as a new guest in a pool and open that"
+        self.assertEqual(how(found), [want])
+        self.assertEqual(found[0]["only"], "if it knows the name of a pool")
+        # Now it would see the pools, and there is none.
+        mine.append("Pool.Audit")
+        self.assertEqual(self.copy(["VM.Backup"], {}, inherited={"/pool": mine}), [])
+
+    def move(self, privs, pool, config=None, kind="qemu", **more):
+        paths = {"/pool/lab": pool, **more.pop("paths", {})}
+        return self.ways(privs, config or {"agent": 1}, kind, paths, **more)
+
+    def test_move_a_guest_into_a_pool(self):
+        pool = ["Pool.Allocate", "Pool.Audit", AGENT_RIGHT]
+        found = self.move(["VM.Allocate"], pool)
+        run = "run commands or set a password as root or SYSTEM with the guest agent"
+        self.assertEqual(how(found), [f"move it into the pool lab and {run}"])
+        own = f"{AGENT_RIGHT} on /pool/lab"
+        self.assertEqual(found[0]["needs"], ["VM.Allocate", "Pool.Allocate on /pool/lab", own])
+        self.assertEqual(
+            found[0]["only"],
+            "if it is in no other pool and if the agent runs in the guest and allows it",
+        )
+        sees = {"inherited": {"/pool": ["Pool.Audit"]}}
+        self.assertNotIn("pool", self.move(["VM.Allocate"], pool, **sees)[0]["only"])
+        self.assertEqual(self.move([], pool), [])
+        self.assertEqual(self.move(["VM.Allocate"], pool[1:]), [])
+        self.assertEqual(self.move(["VM.Allocate"], [*pool[:2], "VM.GuestAgent.FileRead"]), [])
+        found = self.move(["VM.Allocate"], ["Pool.Allocate", ADMIN])
+        self.assertIn("give itself every right on it", found[0]["how"])
+        self.assertIn(f"{ADMIN} on /pool/lab", found[0]["needs"])
+        # What it has on the guest anyway does not come from the pool.
+        privs = ["VM.Console", "VM.Config.Options"]
+        found = self.move(["VM.Allocate", "VM.Console"], [*pool[:2], *privs], {"a": 1}, "lxc")
+        self.assertIn("VM.Console", found[0]["needs"])
+        self.assertIn("VM.Config.Options on /pool/lab", found[0]["needs"])
+        # There is no need to move a guest that it can take over where it is.
+        self.assertNotIn("move", str(self.move(["VM.Allocate", AGENT_RIGHT], pool)))
+
+    def test_move_a_guest_out_of_a_pool(self):
+        pool = ["Pool.Allocate", "Pool.Audit", AGENT_RIGHT]
+        for home, count in ((["Pool.Audit"], 0), (["Pool.Audit", "Pool.Allocate"], 1)):
+            given = {"paths": {"/pool/home": home}, "guest": {"pool": "home"}}
+            found = self.move(["VM.Allocate"], pool, **given)
+            self.assertEqual(len(found), count)
+        self.assertIn("Pool.Allocate on /pool/home", found[0]["needs"])
+        self.assertEqual(self.move(["VM.Allocate"], pool, guest={"pool": "lab"}), [])
+        # The rights that come from the old pool are lost.
+        given["paths"]["/pool/home"].append("VM.Console")
+        mine = ["VM.Allocate", "VM.Console"]
+        self.assertEqual(self.move(mine, [*pool[:2], "VM.Config.Options"], {}, "lxc", **given), [])
 
     def test_every_right_on_the_copy(self):
         found = self.copy(["VM.Backup"], self.BOX, new=[ADMIN])
@@ -1260,7 +1470,7 @@ class Backups(unittest.TestCase):
         text = " ".join(notes)
         for part in ("storage y", "storage cds"):
             self.assertNotIn(part, text)
-        for part in ("node off is offline", "storage z does not work on one", "nas on one was not"):
+        for part in ("node off is offline", "z does not work on one", "storage nas are missing"):
             self.assertIn(part, text)
 
 
@@ -1511,11 +1721,40 @@ class Login(unittest.TestCase):
     def test_secret_that_no_token_has(self):
         for secret in ("caf\u00e9-abcxyz", "two\r\nabcxyz"):
             text = self.run_main("-u", "bob@pve!t", "-p", secret)
-            self.assertIn("a letter that no token has", text)
+            self.assertIn("a letter that no secret of a token has", text)
             self.assertNotIn("abcxyz", text)
         self.assertEqual(Server.seen, [])
         self.api.login("bob@pve!t", " secret\n", None)
         self.assertEqual(self.api.headers["Authorization"], "PVEAPIToken=bob@pve!t=secret")
+
+    def test_names_of_tokens(self):
+        for user, token in (
+            ("bob@pve!t", "t"), ("bob@pve", ""), ("a!b@pve", ""), ("a!b@pve!t-1", "t-1"),
+        ):
+            self.assertEqual(quenvelt.token_of(user), token)
+        self.assertEqual(self.api.login("j\u00f6rg=x@pve!t", "s", None), "j\u00f6rg=x@pve!t")
+        header = self.api.headers["Authorization"]
+        self.assertEqual(header, "PVEAPIToken=j%C3%B6rg%3Dx@pve!t=s")
+
+    @unittest.skipIf(sys.platform == "win32", "Windows has another error for this")
+    def test_a_reader_that_stops(self):
+        """As with "quenvelt ... | head -1"."""
+        code = (
+            "import sys, quenvelt\n"
+            "quenvelt.Api.login = quenvelt.examine = lambda *_: 'bob@pve'\n"
+            "quenvelt.show = lambda report: 'x' * 9999999\n"
+            "sys.argv = ['x', 'pve', '-u', 'bob@pve', '-p', 'x']\n"
+            "quenvelt._run()"
+        )
+        folder = os.path.dirname(os.path.abspath(quenvelt.__file__))
+        with subprocess.Popen(
+            [sys.executable, "-B", "-c", code], cwd=folder,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as program:
+            program.stdout.read(1)
+            program.stdout.close()
+            error = program.stderr.read()
+        self.assertEqual((error, program.returncode), (b"", 0))
 
     def test_password_in_any_language(self):
         self.api.login("bob@pve", "p\u00e4ss", None)

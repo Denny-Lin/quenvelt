@@ -86,7 +86,8 @@ the answer can be `MAYBE`, with the names of the groups and users that it can ta
 | start a virtual machine from another CD | `VM.Config.CDROM`, `VM.PowerMgmt`, `VM.Console`, and `Datastore.Audit` or `Datastore.AllocateSpace` on a storage with a CD image. With `Datastore.AllocateTemplate` as well, it can bring its own |
 | restart a virtual machine and start a root shell from its boot menu | `VM.Console` and `VM.PowerMgmt`. Works on many Linux guests, because few boot menus have a password. `VM.Console` alone is enough if the guest restarts on Ctrl+Alt+Del |
 | turn the console of a container into a root shell | `VM.Console`, `VM.Config.Options` and `VM.PowerMgmt` |
-| restore a container over itself with a new root password | `VM.Backup`, `VM.PowerMgmt` and `VM.Console`, only on Proxmox VE 9 |
+| move the guest into a pool where the account may do more | `VM.Allocate` on the guest, and `Pool.Allocate` on this pool and on the one that the guest is in |
+| restore a container over itself with a new root password | `VM.Backup`, `VM.PowerMgmt` and `VM.Console`, only on Proxmox VE 9. This deletes its snapshots and everything that is not in the backup |
 | copy the guest and open the copy | `VM.Clone`, or `VM.Backup`, on the guest |
 | open an existing backup as a new guest, also of a guest that is deleted | `VM.Backup` on the old guest, or `Datastore.Allocate` on the storage with the backup |
 | restore a backup over another guest that the account controls, whose data is then lost | the same, and `VM.Allocate` or `VM.Backup` on that guest |
@@ -97,7 +98,17 @@ The last four also need:
   account has `Datastore.Allocate` there
 - `SDN.Use` on every network of the guest. With `VM.Config.Network` on the copy, a restore can
   also leave the network out, or on Proxmox VE 8 use another one
-- for a new guest, `VM.Allocate` and whatever opens it, on `/vms` or in a pool
+- for a new guest, `VM.Allocate` and whatever opens it, on `/vms` or in a pool. `VM.PowerMgmt` to
+  start it, but not for a restore on Proxmox VE 8
+- `Mapping.Use` on every mapped device of the guest, and for a clone also on its CPU model if the
+  cluster has its own
+- `VM.Config.Disk` on the copy of a container that uses folders of the node, to leave them out
+
+`without mp0` after a way means that the backup does not have this disk. Mount points of
+containers are left out unless somebody ticked "Backup" for them.
+
+If you try a restore: a container that is not an unprivileged one needs `unprivileged=1`, and over
+another guest you need `force=1`, on current versions also `allow-identity-mismatch=1`.
 
 A guest that it can only read files from, with `VM.GuestAgent.FileRead`, is in a list of its own.
 
@@ -129,7 +140,9 @@ A way has `how`, `needs` (the privileges) and, if something else has to be true,
 
 ## What it does not tell you
 
-`no` means that none of the ways above was found, not that the account is harmless.
+`no` means that none of the ways above was found, not that the account is harmless. If there are
+several ways to a copy of a guest, it names only one. So after you took away a privilege, run it
+again.
 
 - Whether a way works in the end. It reads permissions and settings and does not try them.
   The guest agent may not run, the disk may be encrypted, a user may have a second factor.
@@ -138,7 +151,10 @@ A way has `how`, `needs` (the privileges) and, if something else has to be true,
   commands and files, unless somebody changed that.
 - Holes in old versions of Proxmox VE. It knows the rules of version 8.4 and 9.3, and three
   rules that changed shortly before 9.3. Then it names the package that has to be older or newer.
+  It takes the version of the node that you name for all nodes of the cluster.
 - What the backup server allows. It has permissions of its own.
+- Rights that a `NoAccess` on `/vms` or on a single VLAN takes away again. Proxmox VE does not say
+  so in the permissions, and the rights of a pool then do not count.
 - What an account can do with rights on nodes and storages, such as `Sys.Modify` or
   `Datastore.Allocate` on all of `/storage`.
 - Ways over a realm, such as an LDAP server that the account can change, over the disk of one
