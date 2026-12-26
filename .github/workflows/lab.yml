@@ -1,0 +1,58 @@
+# Installs a real Proxmox VE from scratch and tries on it what the tool reports.
+name: Lab
+
+on:
+  push:
+    branches: [lab]
+
+permissions:
+  contents: read
+
+jobs:
+  lab:
+    strategy:
+      fail-fast: false
+      matrix:
+        pve: ["9", "8"]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      PVE: ${{ matrix.pve }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install QEMU
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy qemu-system-x86 qemu-utils cloud-image-utils
+          sudo chmod 666 /dev/kvm
+          nproc; free -g; df -h .
+      - uses: actions/cache/restore@v5
+        id: cache
+        with:
+          path: |
+            work/pve.qcow2
+            work/key
+          key: pve-${{ matrix.pve }}-${{ hashFiles('lab/image.sh', 'lab/install.sh', 'lab/guests.sh', 'lab/vm.sh') }}
+      - name: Build the node
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: bash lab/image.sh
+      - uses: actions/cache/save@v5
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            work/pve.qcow2
+            work/key
+          key: pve-${{ matrix.pve }}-${{ hashFiles('lab/image.sh', 'lab/install.sh', 'lab/guests.sh', 'lab/vm.sh') }}
+      - name: Try everything
+        run: |
+          bash lab/vm.sh start
+          python3 lab/check.py
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: result-${{ matrix.pve }}
+          path: |
+            work/*.log
+            work/out/
