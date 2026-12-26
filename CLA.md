@@ -1,14 +1,14 @@
-# latchwend Contributor License Agreement
+# quenvelt Contributor License Agreement
 
 Version 1.0
 
-Thank you for contributing to latchwend. This agreement says what the project may do with your
+Thank you for contributing to quenvelt. This agreement says what the project may do with your
 contribution. **You keep the copyright. You give the Owner the right to use it under any
 license, including commercial ones.** If you do not agree, please do not sign.
 
 ## 1. Words used here
 
-- **Project**: the software latchwend, now at https://github.com/Denny-Lin/latchwend, even if its
+- **Project**: the software quenvelt, now at https://github.com/Denny-Lin/quenvelt, even if its
   name, place or Owner changes later.
 - **Owner**: Hungyu Lin, and every later owner: any person or company that receives this
   agreement or rights in it from Hungyu Lin or a later Owner, by a transfer as section 3
