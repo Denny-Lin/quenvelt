@@ -57,6 +57,23 @@ def fingerprint(tls):
     return ":".join(digest[i : i + 2] for i in range(0, len(digest), 2))
 
 
+class Connection(http.client.HTTPSConnection):
+    """Looks at the certificate every time it connects, before anything is sent.
+
+    http.client connects again by itself when the server has closed the connection.
+    """
+
+    pin = None
+
+    def connect(self):
+        super().connect()
+        if self.pin:
+            found = fingerprint(self.sock)
+            if found != self.pin:
+                self.close()
+                raise Failure(f"the certificate of {self.host} has another fingerprint: {found}")
+
+
 class Api:
     """The few parts of the Proxmox VE API that are needed. Everything but the login is a GET."""
 
@@ -78,18 +95,6 @@ class Api:
             with context.wrap_socket(raw, server_hostname=self.host) as tls:
                 return fingerprint(tls)
 
-    def _connect(self):
-        connection = http.client.HTTPSConnection(
-            self.host, self.port, timeout=self.timeout, context=self.context
-        )
-        connection.connect()
-        if self.pin:
-            found = fingerprint(connection.sock)
-            if found != self.pin:
-                connection.close()
-                raise Failure(f"the certificate of {self.host} has another fingerprint: {found}")
-        return connection
-
     def _request(self, method, path, params=None):
         query = urllib.parse.urlencode(params or {})
         url, body, headers = "/api2/json" + path, None, dict(self.headers)
@@ -102,7 +107,10 @@ class Api:
             fresh = self.connection is None
             try:
                 if fresh:
-                    self.connection = self._connect()
+                    self.connection = Connection(
+                        self.host, self.port, timeout=self.timeout, context=self.context
+                    )
+                    self.connection.pin = self.pin
                 self.connection.request(method, url, body, headers)
                 answer = self.connection.getresponse()
                 text = answer.read()
@@ -117,14 +125,13 @@ class Api:
                     "With -k, any certificate is accepted, also that of somebody in between."
                 ) from None
             except (http.client.HTTPException, OSError) as error:
-                if self.connection:
-                    self.connection.close()
-                    self.connection = None
+                self.connection.close()
+                self.connection = None
                 # The server closes idle connections, so an old one gets a second try.
                 if fresh or attempt == 2 or isinstance(error, TimeoutError):
                     raise Failure(
                         f"no answer from {self.host} port {self.port}: "
-                        f"{error or type(error).__name__}"
+                        f"{str(error) or type(error).__name__}"
                     ) from None
         if answer.status != 200:
             raise Refused(answer.status, answer.reason)
@@ -424,15 +431,16 @@ def is_on(setting):
 
 def vm_ways(rights, config, cd, major=9):
     """Ways into a virtual machine. config is None if the account may not read it."""
-    ways, switch, only = [], [], "if the agent runs in the guest"
+    ways, switch, only = [], [], "if the agent runs in the guest and allows it"
     if config is not None and not is_on(config.get("agent")):
-        switch, only = ["VM.Config.Options", "VM.PowerMgmt"], "if the agent is installed in it"
+        switch = ["VM.Config.Options", "VM.PowerMgmt"]
+        only = "if the agent is installed in the guest and allows it"
     if rights.issuperset(switch):
         first = "switch on the guest agent, restart it and " if switch else ""
         # Proxmox VE 8 has one privilege, VM.Monitor, for all of this.
         full = {"VM.Monitor", AGENT + "Unrestricted"} & rights
         if full:
-            how = first + "run commands as root or SYSTEM with the guest agent"
+            how = first + "run commands or set a password as root or SYSTEM with the guest agent"
             ways.append(way(how, *full, *switch, only=only))
         else:
             if AGENT + "FileWrite" in rights:
@@ -766,9 +774,8 @@ def backup_reach(rights, storages, seen=()):
                 single.append(item)
             elif whole and not owner:
                 orphans.append(item)
-            elif whole and group_of(item):
-                if int(item.get("ctime") or 0) < newest[group_of(item)]:
-                    pruned.append(item)
+            elif whole and group_of(item) and int(item.get("ctime") or 0) < newest[group_of(item)]:
+                pruned.append(item)
         ways = []
         if single:
             ways.append(way("delete them", *sorted(kinds, reverse=True), space))

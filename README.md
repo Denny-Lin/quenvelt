@@ -77,7 +77,7 @@ the answer can be `MAYBE`, with the names of the groups and users that it can ta
 
 | Way | Privileges |
 |---|---|
-| run commands, write or read files with the guest agent | `VM.GuestAgent.*`, on Proxmox VE 8 `VM.Monitor`. If the agent is off, also `VM.Config.Options` and `VM.PowerMgmt` |
+| run commands, set a password, write or read files with the guest agent | `VM.GuestAgent.*`, on Proxmox VE 8 `VM.Monitor`. If the agent is off, also `VM.Config.Options` and `VM.PowerMgmt` |
 | set a new password or SSH key with cloud-init | `VM.Config.Cloudinit` and `VM.PowerMgmt`. On Proxmox VE 8, `VM.Config.Network` instead of the first is enough |
 | start a virtual machine from another CD | `VM.Config.CDROM`, `VM.PowerMgmt`, `VM.Console` and a CD image in a storage |
 | turn the console of a container into a root shell | `VM.Console`, `VM.Config.Options` and `VM.PowerMgmt` |
@@ -101,6 +101,8 @@ of the backups in a Proxmox Backup Server storage.
 
 - Whether a way works in the end. It reads permissions and settings and does not try them.
   The guest agent may not run, the disk may be encrypted, a user may have a second factor.
+  The agent of Red Hat Enterprise Linux and its relatives allows setting a password, but no
+  commands and files, unless somebody changed that.
 - Known holes in old versions of Proxmox VE. Keep it up to date.
 - What the backup server allows. It has permissions of its own.
 - What an account can do with rights on nodes and storages, such as `Sys.Modify` or
