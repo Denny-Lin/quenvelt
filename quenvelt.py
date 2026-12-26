@@ -731,7 +731,8 @@ class Guests:
                     zones[name] = "localnetwork"
                     continue
                 # It may use this network, but not look up its zone.
-                for zone in [parts[3] for parts in known if len(parts) == 4] + ["not-listed"]:
+                others = [parts[3] for parts in known if len(parts) == 4]
+                for zone in [zone for zone in others if zone != "localnetwork"] + ["not-listed"]:
                     if held(self.rights.ask(f"/sdn/zones/{zone}/{name}"), "SDN.Use"):
                         zones[name] = zone
                         break
