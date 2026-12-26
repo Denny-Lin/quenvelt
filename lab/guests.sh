@@ -52,7 +52,7 @@ vm 101 dc01
 vm 102 secret --agent 1 --ide2 disks:cloudinit --ciuser alpine --cipassword first-password --ipconfig0 ip=10.10.10.102/24
 
 pveam update
-template=$(pveam available --section system | awk '/alpine/{print $2}' | sort -V | tail -1)
+template=$(pveam available --section system | awk '/alpine.*amd64/{print $2}' | sort -V | tail -1)
 pveam download local "$template"
 pct create 200 "local:vztmpl/$template" --hostname web --unprivileged 1 --memory 128 --rootfs disks:1 --password web-password --net0 name=eth0,bridge=vmbr0,ip=10.10.10.200/24
 pct create 201 "local:vztmpl/$template" --hostname old --unprivileged 0 --memory 128 --rootfs disks:1 --password old-password

@@ -374,7 +374,7 @@ def vm_admin():
     status = c("POST", "/nodes/pve/qemu/100/agent/set-user-password", username="root", password="set-by-lab")[0]
     after = node("qm guest exec 100 -- grep ^root: /etc/shadow")
     same("vm admin: sets the password of root", (status, before != after), (200, True))
-    same("vm admin: no agent in 101", (has(r, 101, "agent"), has(r, 101, "cloud-init")), (False, False))
+    same("vm admin: agent of 101 is off", (has(r, 101, "switch on the guest agent"), has(r, 101, "cloud-init")), (True, False))
 
 
 def cloud_init_by_network():
@@ -430,7 +430,7 @@ def container_shell():
     r, c = look(*me), Client(*me)
     step = r["guests"][0]["ways"]
     same("container: root shell after a restart claimed", [(w["how"], w.get("only")) for w in step],
-         [("switch its console to a root shell", "once somebody restarts it")])
+         [("switch its console to a root shell", "after its next restart")])
     base = "/nodes/pve/lxc/200"
     same("container: changes the console", c("PUT", base + "/config", cmode="shell")[0], 200)
     same("container: not before the restart", "uid=0" in c.shell(base, [("id; hostname\n", 5)]), False)
@@ -563,14 +563,15 @@ def copier():
     node("pct stop 900; pct destroy 900", check=False)
 
     # A virtual machine without its network
-    same("copier: 100 not claimed, it cannot open the copy", ways(r, 100), [])
+    step = next(g["ways"] for g in r["guests"] if g["id"] == 100)
+    same("copier: 100 only with an old qemu-server", ["9.2.11" in w["only"] for w in step], [True] if NINE else [])
     done = c.task("POST", "/nodes/pve/qemu", vmid=901, archive=newest_backup(c, 100), storage="disks", unique=1, net0="virtio")
     same("copier: a machine without a network on 9 only", done == "OK", NINE)
     node("qm destroy 901", check=False)
 
     # With another network and the switch for the console, it works on both versions.
-    role("Maker", "VM.Audit VM.Allocate VM.PowerMgmt VM.Console VM.Config.Network VM.Config.Options")
-    node("pveum acl modify /sdn/zones/localnetwork/vmbr9 --users copier@pve --roles PVESDNUser")
+    role("Maker3", "VM.Audit VM.Allocate VM.PowerMgmt VM.Console VM.Config.Network VM.Config.Options")
+    node("pveum acl modify /vms --users copier@pve --roles Maker3; pveum acl modify /sdn/zones/localnetwork/vmbr9 --users copier@pve --roles PVESDNUser")
     step = next(g["ways"] for g in look(*me)["guests"] if g["id"] == 200)
     same("copier 2: claims it", [(w["how"], w.get("only")) for w in step], [(COPY, None)])
     again["net0"] = "name=eth0,bridge=vmbr9"
@@ -635,22 +636,24 @@ def other_cd():
     base = "/nodes/pve/qemu/101"
     c.task("POST", base + "/status/stop")
     same("other CD: puts it in", c("PUT", base + "/config", ide2="local:iso/alpine-virt.iso,media=cdrom")[0], 200)
-    node("rm -f /root/serial.txt; which socat || apt-get install -qy socat >/dev/null")
     same("other CD: starts", c.task("POST", base + "/status/start"), "OK")
-    subprocess.Popen(["bash", "lab/vm.sh", "run", "timeout 500 socat -u UNIX-CONNECT:/var/run/qemu-server/101.serial0 CREATE:/root/serial.txt"])
-    for _ in range(20):
-        c("PUT", base + "/sendkey", key="esc")
-        time.sleep(0.5)
-    picture = "(echo 'screendump /root/menu.ppm'; sleep 2) | qm monitor 101 >/dev/null 2>&1; base64 -w0 /root/menu.ppm"
-    with open("work/out/menu.ppm", "wb") as file:
-        file.write(base64.b64decode(node(picture, check=False) or ""))
-    c("PUT", base + "/sendkey", key="2")
-    shown, end = "", time.time() + 420
+    for _ in range(12):  # Esc opens the menu of the BIOS, 2 is the CD
+        for key in ("esc", "2"):
+            c("PUT", base + "/sendkey", key=key)
+            time.sleep(0.4)
+    time.sleep(10)
+    for _ in range(3):  # leave the prompt of the boot loader, if the keys went there
+        c("PUT", base + "/sendkey", key="ret")
+        time.sleep(1)
+    shown, end = "", time.time() + 300
     while "login:" not in shown and time.time() < end:
-        time.sleep(10)
-        shown = node("cat /root/serial.txt 2>/dev/null | tr -d '\\0' | tail -c 3000", check=False)
-    print(shown[-700:])
-    same("other CD: the CD system runs", "localhost login:" in shown, True)
+        shown = c.shell(base, [("\n", 10)])
+    look_inside = ("ls -d /media/*/apks; modprobe ext4; mkdir -p /disk; for d in /dev/sda /dev/sda[1-9]; do mount -o ro $d /disk; done; "
+                   "grep ^alpine /disk/etc/shadow; cat /disk/etc/passwd | grep ^root\n")
+    shown = c.shell(base, [("root\n", 8), (look_inside, 15)])
+    print(shown[-900:])
+    same("other CD: the CD system runs", "/apks" in shown.replace("/*/apks", ""), True)
+    same("other CD: reads the disk of the guest", "root:x:0:0" in shown, True)
     me = user("seat2", ("/vms/101", "Seat"))
     r, c = look(*me), Client(*me)
     same("other CD without a CD: no claim", ways(r, 101), [])
