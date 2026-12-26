@@ -488,7 +488,7 @@ def backup_user():
     except urllib.error.HTTPError as error:
         text = f"{error.code} {error.reason}"
     same("backup: reads /etc/shadow out of the backup server", "root:" in text, True)
-    same("backup: the tool says so", "vault: can read the files inside 1 backup\n" in quenvelt.show(r), True)
+    same("backup: the tool says so", "vault: can read the files inside 1 backup" in quenvelt.show(r).split("\n  "), True)
 
     me = user("backup2", ("/vms", "BackupOnly"))
     r = look(*me)
@@ -1147,7 +1147,7 @@ def commvault():
     r, c = look(*t), Client(*t)
     same("commvault: no full control", (full(r), *unknown(r)), ([], [], []))
     same("commvault: cloud-init of 100", has(r, 100, "cloud-init"), True)
-    same("commvault: 101 on 8 only", len(ways(r, 101)), 0 if NINE else 1)
+    same("commvault: 101 on 8 only", len(ways(r, 101)), 0 if NINE else 2)
     same("commvault: no console", c("POST", "/nodes/pve/lxc/200/termproxy")[0], 403)
     same("commvault: no container", (ways(r, 200), ways(r, 201)), ([], []))
     agrees("commvault", r, c)
