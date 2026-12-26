@@ -1152,7 +1152,8 @@ def show(report):
             if entry["type"] == "pbs":
                 lines.append("    the Proxmox Backup Server has its own rules and may refuse")
         if entry["type"] == "pbs" and entry["seen"]:
-            lines.append(f"  {entry['storage']}: can read the files inside {entry['seen']} backups")
+            count = f"{entry['seen']} backup{'s' if entry['seen'] > 1 else ''}"
+            lines.append(f"  {entry['storage']}: can read the files inside {count}")
     for note in report["notes"]:
         lines += ["", "Note: " + note]
     return "\n".join(clean(line) for line in lines)

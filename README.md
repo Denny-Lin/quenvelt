@@ -80,15 +80,24 @@ the answer can be `MAYBE`, with the names of the groups and users that it can ta
 
 | Way | Privileges |
 |---|---|
-| run commands, set a password, write or read files with the guest agent | `VM.GuestAgent.*`, on Proxmox VE 8 `VM.Monitor`. If the agent is off, also `VM.Config.Options` and `VM.PowerMgmt` |
+| run commands or set a password with the guest agent | `VM.GuestAgent.Unrestricted`, on Proxmox VE 8 `VM.Monitor`. If the agent is off, also `VM.Config.Options` and `VM.PowerMgmt` |
+| write or read files with the guest agent, on Proxmox VE 9 | `VM.GuestAgent.FileWrite` or `VM.GuestAgent.FileRead`, and the same if the agent is off |
 | set a new password or SSH key with cloud-init | `VM.Config.Cloudinit` and `VM.PowerMgmt`. Before qemu-server 9.2.11, `VM.Config.Network` instead of the first is enough |
 | start a virtual machine from another CD | `VM.Config.CDROM`, `VM.PowerMgmt`, `VM.Console`, and `Datastore.Audit` or `Datastore.AllocateSpace` on a storage with a CD image. With `Datastore.AllocateTemplate` as well, it can bring its own |
-| restart a virtual machine and start a root shell from its boot menu | `VM.Console` and `VM.PowerMgmt`. Works on many Linux guests, because few boot menus have a password |
+| restart a virtual machine and start a root shell from its boot menu | `VM.Console` and `VM.PowerMgmt`. Works on many Linux guests, because few boot menus have a password. `VM.Console` alone is enough if the guest restarts on Ctrl+Alt+Del |
 | turn the console of a container into a root shell | `VM.Console`, `VM.Config.Options` and `VM.PowerMgmt` |
-| restore a container over itself with a new root password | `VM.Backup`, `VM.PowerMgmt`, `VM.Console` and `Datastore.AllocateSpace`, only on Proxmox VE 9 |
-| copy the guest and open the copy | `VM.Clone`, or `VM.Backup` and `Datastore.AllocateSpace` on a storage for backups, and `VM.Allocate` and more on a new guest, on `/vms` or in a pool |
-| open an existing backup as a new guest, also of a guest that is deleted | `VM.Backup` on the old guest and `Datastore.AllocateSpace` on the storage, or `Datastore.Allocate` on the storage alone, and the same rights on a new guest |
-| restore a backup over another guest that the account controls | the same, but `VM.Allocate` or `VM.Backup` on that guest, whose data is then lost |
+| restore a container over itself with a new root password | `VM.Backup`, `VM.PowerMgmt` and `VM.Console`, only on Proxmox VE 9 |
+| copy the guest and open the copy | `VM.Clone`, or `VM.Backup`, on the guest |
+| open an existing backup as a new guest, also of a guest that is deleted | `VM.Backup` on the old guest, or `Datastore.Allocate` on the storage with the backup |
+| restore a backup over another guest that the account controls, whose data is then lost | the same, and `VM.Allocate` or `VM.Backup` on that guest |
+
+The last four also need:
+
+- `Datastore.AllocateSpace` on a storage for the disks, and on the one with the backup, unless the
+  account has `Datastore.Allocate` there
+- `SDN.Use` on every network of the guest. With `VM.Config.Network` on the copy, a restore can
+  also leave the network out, or on Proxmox VE 8 use another one
+- for a new guest, `VM.Allocate` and whatever opens it, on `/vms` or in a pool
 
 A guest that it can only read files from, with `VM.GuestAgent.FileRead`, is in a list of its own.
 
@@ -101,6 +110,22 @@ A guest that it can only read files from, with `VM.GuestAgent.FileRead`, is in a
 
 Both also allow it to remove the protection of a protected backup, and to read single files out
 of the backups in a Proxmox Backup Server storage.
+
+## JSON
+
+`--json` prints an object with these fields:
+
+| Field | Content |
+|---|---|
+| `host`, `user`, `version` | what was asked, as which account, and the version of Proxmox VE |
+| `full_control` | list of ways to full control. Empty if there is none |
+| `maybe` | `groups` that it can put a user into and `users` that it can log in as, if it may not see what they are allowed to do, and users that it can make `tokens` for if libpve-access-control is older than 9.2.1. `*` stands for names that it may not list |
+| `guests` | list with `id`, `name`, `type`, `status`, `template` and `ways`. `visible` is false if the server does not list the guest for this account. `status` is `deleted` if only backups are left |
+| `backups` | list with one entry for each storage: `storage`, its `type`, how many backups are `seen`, `deletable` and of these `protected`, the numbers of their `guests`, and `ways` |
+| `notes` | what could not be read, so that something may be missing |
+
+A way has `how`, `needs` (the privileges) and, if something else has to be true, `only`. With
+`"reads": true` it only reads files, and the guest does not count as taken over.
 
 ## What it does not tell you
 
