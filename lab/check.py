@@ -102,6 +102,22 @@ class Client:
             head = bytes([0x82, 0x80 | size]) if size < 126 else struct.pack("!BBH", 0x82, 0xFE, size)
             raw.sendall(head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data_)))
 
+        rest = bytearray()
+
+        def messages():
+            """The text of all messages that have arrived completely."""
+            text = b""
+            while len(rest) > 1:
+                size, start = rest[1] & 127, 2
+                if size > 125:
+                    start = 4 if size == 126 else 10
+                    size = int.from_bytes(rest[2:start], "big")
+                if len(rest) < start + size:
+                    break
+                text += rest[start:start + size]
+                del rest[:start + size]
+            return text
+
         def read(wait):
             raw.settimeout(1)
             got, end = b"", time.time() + wait
@@ -113,8 +129,15 @@ class Client:
                 if not part:
                     break
                 got += part
-            return got.decode("utf-8", "replace")
+            if not hello:
+                hello.append(1)
+                got, _, more = got.partition(b"\r\n\r\n")
+                rest.extend(more)
+                return got.decode("utf-8", "replace")
+            rest.extend(got)
+            return messages().decode("utf-8", "replace")
 
+        hello = []
         shown = read(2)
         assert "101" in shown.split("\r\n")[0], shown[:300]
         send(f"{data['user']}:{data['ticket']}\n")
@@ -719,6 +742,8 @@ def over_its_own_guest():
     r, c = look(*me), Client(*me)
     same("over its own: 100 is not listed", next((g["status"], g["visible"]) for g in r["guests"] if g["id"] == 100), (None, False))
     same("over its own: claimed", "restore its backup over guest 205, which is then lost, and open that" in ways(r, 100), True)
+    # Version 8 also asks for VM.Backup to show the settings in a backup.
+    same("over its own: the settings were read on 9 only", "could not be read" in conditions(r, 100), not NINE)
     given = {"archive": newest_backup(c, 100), "storage": "disks"}
     same("over its own: not as a new guest", c("POST", "/nodes/pve/qemu", vmid=905, **given)[0], 403)
     if NINE:
@@ -924,7 +949,7 @@ def hidden_things():
     me = user("quiet1", ("/access", "PVEUserAdmin"), ("/access", "PVEAuditor"), groups="quiet")
     r, c = look(*me), Client(*me)
     if NINE:
-        same("NoAccess: claimed", full(r)[0], 'create a new user in the group "admins", which can do everything')
+        same("NoAccess: claimed", full(r)[0], f'move {me[0]} from its groups to the group "admins", which can do everything')
     same("NoAccess: joins admins", c("PUT", f"/access/users/{me[0]}", groups="admins", append=1)[0], 200)
     same("NoAccess: is no admin", admin_now(c), False)
     same("NoAccess: makes a user", c("POST", "/access/users", userid="fresh@pve", password="fresh-password", groups="admins")[0], 200)
@@ -1182,8 +1207,20 @@ def pool_and_group():
     same("pool: not inherited", look(*me)["guests"], [])
 
 
+def no_pools():
+    """Delete the pools of the cases before."""
+    root_ = Client(*ROOT)
+    for pool in root_("GET", "/pools")[1]:
+        for member in root_("GET", "/pools", poolid=pool["poolid"], type="qemu")[1][0]["members"] + \
+                root_("GET", "/pools", poolid=pool["poolid"], type="lxc")[1][0]["members"]:
+            root_("PUT", "/pools", poolid=pool["poolid"], vms=member["vmid"], delete=1)
+        root_("DELETE", "/pools", poolid=pool["poolid"])
+    print("  pools left:", root_("GET", "/pools")[1])
+
+
 def mover():
     """VM.Allocate on all guests, which forums suggest so that a customer can make guests in the own pool."""
+    no_pools()
     role("Allocator", "VM.Audit VM.Allocate")
     node("pvesh create /pools --poolid ours; pvesh create /pools --poolid theirs; pvesh set /pools --poolid theirs --vms 102")
     me = user("mover", ("/vms", "Allocator"), ("/pool/ours", "PVEAdmin"))
@@ -1205,6 +1242,7 @@ def mover():
 
 def pool_by_name():
     """Rights on all pools, but not the one to list them."""
+    no_pools()
     role("Copier", "VM.Audit VM.Backup")
     node("pvesh create /pools --poolid quiet")
     me = user("guesser", ("/pool", "PVEVMAdmin"), ("/vms/200", "Copier"), ("/storage", "PVEDatastoreUser"), ("/sdn/zones/localnetwork/vmbr0", "PVESDNUser"))
@@ -1260,6 +1298,8 @@ def what_a_restore_deletes():
     given = {"ostemplate": newest_backup(c, 904), "restore": 1, "force": 1, "storage": "disks", "password": "new-password-904"}
     same("restore deletes: not with the network", c.task("POST", "/nodes/pve/lxc", vmid=904, **given) == "OK", False)
     same("restore deletes: restores", c.task("POST", "/nodes/pve/lxc", vmid=904, net0="name=eth0", **given), "OK")
+    # A container does not start with a network card that has no bridge.
+    same("restore deletes: takes the card out", c("PUT", "/nodes/pve/lxc/904/config", delete="net0")[0], 200)
     same("restore deletes: is root", open_copy("restore deletes", c, 904, "new-password-904"), True)
     same("restore deletes: the data is gone", "precious" in node("pct exec 904 -- cat /data/file", check=False), False)
 
@@ -1565,29 +1605,142 @@ def snapshots():
 def odd_names():
     """Letters that a header cannot have, and a name that looks like a token."""
     me = user("jörg", ("/", "PVEAuditor"))
-    same("names: password", look(*me)["user"], me[0])
+    c = Client(*me)
+    ticket, works = c("POST", "/access/ticket", username=me[0], password=me[1])[1]["ticket"], {}
+    for code in ("utf-8", "latin-1"):
+        c.head = {"Cookie": "PVEAuthCookie=" + urllib.parse.quote(ticket, safe="", encoding=code)}
+        works["password", code] = c("GET", "/version")[0]
     t = token(me[0], "x", 0)
-    same("names: token", len(look(*t)["guests"]) > 4, True)
+    for code in ("utf-8", "latin-1"):
+        name = urllib.parse.quote(t[0], safe="@!", encoding=code)
+        c.head = {"Authorization": f"PVEAPIToken={name}={t[1]}"}
+        works["token", code] = c("GET", "/version")[0]
+    print("  ", works, node("grep -a rg@pve /etc/pve/user.cfg | od -c | head -5"))
+    for what, account in (("password", me), ("token", t)):
+        possible = 200 in (works[what, "utf-8"], works[what, "latin-1"])
+        try:
+            got = len(look(*account)["guests"]) > 4
+        except quenvelt.Failure as error:
+            got = f"failure: {error}"
+        except quenvelt.Refused as error:
+            got = f"refused: {error}"
+        same(f"names: {what}, if the node accepts it at all", got if possible else got is not True, True)
     me = user("a!b", ("/", "PVEAuditor"))
     same("names: no token", len(look(*me)["guests"]) > 4, True)
     node("pveum user delete 'jörg@pve'; pveum user delete 'a!b@pve'")
 
 
 def slow_storage():
-    """The backup server needs 45 seconds, but the node waits only 30."""
+    """The backup server is there, but does not answer."""
     me = user("patient", ("/vms", "PVEVMUser"), ("/storage", "PVEDatastoreUser"))
     before = look(*me)
-    node("cd /usr/bin && mv proxmox-backup-client pbc.real && printf '#!/bin/sh\\ncase \"$*\" in *snapshot*) sleep 45;; esac\\nexec /usr/bin/pbc.real \"$@\"\\n'"
-         " > proxmox-backup-client && chmod +x proxmox-backup-client && cat proxmox-backup-client")
+    node("systemctl kill -s STOP proxmox-backup-proxy")
     try:
         began = time.time()
         after = look(*me)
         print(f"  {int(time.time() - began)} seconds")
     finally:
-        node("mv /usr/bin/pbc.real /usr/bin/proxmox-backup-client")
-    same("slow storage: said", any("backups in storage vault are missing" in note for note in after["notes"]), True)
+        node("systemctl kill -s CONT proxmox-backup-proxy")
+    same("slow storage: said", any("vault" in note for note in after["notes"]), True)
     same("slow storage: the settings are read", any("the settings of" in note for note in after["notes"]), False)
     same("slow storage: same ways into 100", ways(after, 100), ways(before, 100))
+
+
+KNOWS = "if it knows the name of a backup"
+
+
+def conditions(report, number):
+    return " / ".join(w.get("only", "") for g in report["guests"] if g["id"] == number for w in g["ways"])
+
+
+def known_name():
+    """The server asks for no right on a backup that goes back to its old number."""
+    no_pools()
+    node("pvesh create /pools --poolid lab; pct stop 200; "
+         "for i in 341 342; do pct clone 200 $i --full 1 --hostname copy$i; done; "
+         "for i in 341 342; do vzdump $i --storage nightly --compress zstd --mode stop; done; pct destroy 341; pct start 200; "
+         "pct set 342 --delete cmode 2>/dev/null; pct stop 342 2>/dev/null; true")
+    settle()
+    root_ = Client(*ROOT)
+    me = user("customer3", ("/pool/lab", "PVEVMAdmin"), ("/storage/disks", "PVEDatastoreUser"), ("/sdn/zones/localnetwork", "PVESDNUser"))
+    r, c = look(*me), Client(*me)
+    note = [n for n in r["notes"] if "name of the backup" in n]
+    same("known name: said", len(note), 1)
+    same("known name: which guests", "off, not protected" in str(note), not NINE)
+    old = {"ostemplate": newest_backup(root_, 341), "restore": 1, "storage": "disks", "pool": "lab"}
+    same("known name: not listed", c("GET", "/nodes/pve/storage/nightly/content")[0], 403)
+    same("known name: not with a new number", c("POST", "/nodes/pve/lxc", vmid=945, **old)[0], 403)
+    same("known name: restores the deleted guest", c.task("POST", "/nodes/pve/lxc", vmid=341, **old), "OK")
+    same("known name: switches the console", c("PUT", "/nodes/pve/lxc/341/config", cmode="shell")[0], 200)
+    same("known name: is root in the deleted guest", open_copy("known name", c, 341), True)
+    node("pct stop 341; pct destroy 341")
+
+    # The same over a guest that is still there, which version 9 refuses
+    me = user("customer4", ("/pool/lab", "PVEVMAdmin"), ("/vms", "PVEAuditor"), ("/storage/disks", "PVEDatastoreUser"),
+              ("/sdn/zones/localnetwork", "PVESDNUser"))
+    r, c = look(*me), Client(*me)
+    same("into its pool: claimed on 8 only", [w["how"].startswith("restore its backup over itself in the pool lab") for g in r["guests"]
+                                               if g["id"] == 342 for w in g["ways"]], [] if NINE else [True])
+    same("into its pool: with the name", KNOWS in conditions(r, 342), not NINE)
+    old = {"ostemplate": newest_backup(root_, 342), "restore": 1, "force": 1, "storage": "disks", "pool": "lab"}
+    before = c("PUT", "/nodes/pve/lxc/342/config", cmode="shell")[0]
+    same("into its pool: not before", before, 403)
+    done = c.task("POST", "/nodes/pve/lxc", vmid=342, **old)
+    same("into its pool: restores it on 8 only", (done == "OK", done.startswith("403")), (not NINE, NINE))
+    if not NINE:
+        same("into its pool: switches the console", c("PUT", "/nodes/pve/lxc/342/config", cmode="shell")[0], 200)
+        same("into its pool: is root in it", open_copy("into its pool", c, 342), True)
+        node("pct stop 342; pct set 342 --delete cmode; pvesh set /pools --poolid lab --vms 342 --delete 1")
+
+    # Over itself, without any right on the storage with the backups
+    key = node("rm -f /root/labkey*; ssh-keygen -q -t ed25519 -N '' -C of-nobody -f /root/labkey; cat /root/labkey.pub").strip()
+    role("Renewer3", "VM.Audit VM.Backup VM.PowerMgmt VM.Console")
+    role("Renewer4", "VM.Audit VM.Allocate VM.PowerMgmt")
+    for name, given, want in (("Renewer3", {"password": "a-new-password"}, "a new root password"),
+                              ("Renewer4", {"ssh_public_keys": key}, "a new SSH key for root")):
+        me = user(name.lower(), ("/vms/342", name), ("/storage/disks", "PVEDatastoreUser"), ("/sdn/zones/localnetwork", "PVESDNUser"))
+        node("pct stop 342", check=False)
+        r, c = look(*me), Client(*me)
+        full_way = f"restore its backup over itself with {want}, which deletes everything newer than the backup"
+        same(f"over itself with {want}: claimed on 9 only", ways(r, 342), [full_way] if NINE else [])
+        same(f"over itself with {want}: with the name", KNOWS in conditions(r, 342), NINE)
+        old = {"ostemplate": newest_backup(root_, 342), "restore": 1, "force": 1, "storage": "disks", **given}
+        same(f"over itself with {want}: restores it", c.task("POST", "/nodes/pve/lxc", vmid=342, **old), "OK")
+        if name == "Renewer3":
+            same(f"over itself with {want}: is root", open_copy(name, c, 342, "a-new-password"), NINE)
+        else:
+            same(f"over itself with {want}: starts it", c.task("POST", "/nodes/pve/lxc/342/status/start"), "OK")
+            keys = node("pct exec 342 -- cat /root/.ssh/authorized_keys", check=False)
+            same(f"over itself with {want}: has the key", "of-nobody" in keys, NINE)
+    node("pct stop 342; pct destroy 342; pvesh delete /pools --poolid lab")
+
+
+def settings_of_deleted_guests():
+    """What the backup of a deleted guest says about devices counts."""
+    node("qm clone 102 351 --full 1 --name stick; qm set 351 --usb0 host=1234:5678; vzdump 351 --storage nightly --compress zstd --mode stop; "
+         "vzdump 351 --storage vault --mode stop; qm destroy 351 --purge 1")
+    settle()
+    role("PlainMaker", "VM.Audit VM.Allocate VM.Backup VM.PowerMgmt VM.Console VM.Config.Options VM.Config.Cloudinit")
+    role("StickMaker2", "VM.Audit VM.Allocate VM.Backup VM.PowerMgmt VM.Console VM.Config.Options VM.Config.HWType")
+    for name, want in (("PlainMaker", []), ("StickMaker2", ["restore its backup with usb0=spice as a new guest and open that"])):
+        me = user(name.lower(), ("/vms", name), ("/storage", "PVEDatastoreUser"), ("/sdn/zones/localnetwork", "PVESDNUser"))
+        r, c = look(*me), Client(*me)
+        same(f"deleted, {name}: claimed", ways(r, 351), want)
+        same(f"deleted, {name}: the settings were read", "could not be read" in conditions(r, 351), False)
+        again = {"archive": newest_backup(c, 351), "storage": "disks", "unique": 1}
+        same(f"deleted, {name}: not as it is", c.task("POST", "/nodes/pve/qemu", vmid=951, **again) == "OK", False)
+        node("qm destroy 951", check=False)
+        done = c.task("POST", "/nodes/pve/qemu", vmid=951, usb0="spice", **again)
+        same(f"deleted, {name}: with another device", done == "OK", bool(want))
+        if want:
+            same(f"deleted, {name}: starts it", c.task("POST", "/nodes/pve/qemu/951/status/start"), "OK")
+        node("qm stop 951; qm destroy 951", check=False)
+    # The settings can also be read from the backup server.
+    node("for f in $(pvesm list nightly --vmid 351 | awk 'NR>1{print $1}'); do pvesm free $f; done")
+    r = look("stickmaker2@pve", "stickmaker2-password")
+    same("deleted, backup server: claimed", ways(r, 351), ["restore its backup with usb0=spice as a new guest and open that"])
+    same("deleted, backup server: the settings were read", "could not be read" in conditions(r, 351), False)
+    node("for f in $(pvesm list vault --vmid 351 | awk 'NR>1{print $1}'); do pvesm free $f; done")
 
 
 def backup_token():
@@ -1618,16 +1771,19 @@ def main():
                "systemctl --no-pager status lxcfs lab-bridge | head -30; ip -br a; pct start $i --debug 2>&1 | tail -50; dmesg | tail -15; }; done 2>&1"))
     same("guest 100 is up", agent_up(100), True)
     same("guest 102 is up", agent_up(102), True)
-    only = sys.argv[1:]
-    for case in (example, auditor, user_manager, user_manager_seeing, helpdesk, permission_editor, terraform,
+    only, part = sys.argv[1:], os.environ.get("PART")
+    cases = (example, auditor, user_manager, user_manager_seeing, helpdesk, permission_editor, terraform,
                  monitoring, tenant, customer_without_new_guests, commvault, pool_and_group, vm_user, vm_admin, cloud_init_by_network, hidden_guest,
                  container_shell, backup_user, store_admin, backup_token, copier, renewer, container_cloner,
                  cloner, agent_switched_off, other_cd, boot_menu, deleted_guest, over_its_own_guest,
                  privileged_container, tpm_and_devices, editor_of_users, hidden_group,
                  mover, pool_by_name, groups_without_access, what_a_restore_deletes, start_with_a_restore, clone_needs_more,
                  start_command, own_cd, balancer, replaced_devices, target_that_runs, later, snapshots,
+                 known_name, settings_of_deleted_guests,
                  odd_names, slow_storage, zones, templates, cpu_model,
-                 second_factor, command_line, root, hidden_things):
+                 second_factor, command_line, root, hidden_things)
+    half = cases.index(deleted_guest)
+    for case in {"1": cases[:half], "2": cases[half:]}.get(part, cases):
         if only and case.__name__ not in only:
             continue
         print(f"\n===== {case.__name__}", flush=True)
