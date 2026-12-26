@@ -29,22 +29,40 @@ jobs:
           sudo chmod 666 /dev/kvm
           nproc; free -g; df -h .
       - uses: actions/cache/restore@v5
-        id: cache
+        id: full
         with:
           path: |
             work/pve.qcow2
             work/key
-          key: pve-${{ matrix.pve }}-${{ hashFiles('lab/image.sh', 'lab/install.sh', 'lab/guests.sh', 'lab/vm.sh') }}
+          key: pve-${{ matrix.pve }}-${{ hashFiles('lab/*.sh') }}
+      - uses: actions/cache/restore@v5
+        id: node
+        if: steps.full.outputs.cache-hit != 'true'
+        with:
+          path: |
+            work/pve.qcow2
+            work/key
+          key: node-${{ matrix.pve }}-${{ hashFiles('lab/image.sh', 'lab/install.sh', 'lab/vm.sh') }}
       - name: Build the node
-        if: steps.cache.outputs.cache-hit != 'true'
+        if: steps.full.outputs.cache-hit != 'true' && steps.node.outputs.cache-hit != 'true'
         run: bash lab/image.sh
       - uses: actions/cache/save@v5
-        if: steps.cache.outputs.cache-hit != 'true'
+        if: steps.full.outputs.cache-hit != 'true' && steps.node.outputs.cache-hit != 'true'
         with:
           path: |
             work/pve.qcow2
             work/key
-          key: pve-${{ matrix.pve }}-${{ hashFiles('lab/image.sh', 'lab/install.sh', 'lab/guests.sh', 'lab/vm.sh') }}
+          key: node-${{ matrix.pve }}-${{ hashFiles('lab/image.sh', 'lab/install.sh', 'lab/vm.sh') }}
+      - name: Add guests and backups
+        if: steps.full.outputs.cache-hit != 'true'
+        run: bash lab/fill.sh
+      - uses: actions/cache/save@v5
+        if: steps.full.outputs.cache-hit != 'true'
+        with:
+          path: |
+            work/pve.qcow2
+            work/key
+          key: pve-${{ matrix.pve }}-${{ hashFiles('lab/*.sh') }}
       - name: Try everything
         run: |
           bash lab/vm.sh start

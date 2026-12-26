@@ -7,7 +7,7 @@ mkdir -p /srv/disks /srv/backups /srv/pbs /root/files
 pvesm add dir disks --path /srv/disks --content images,rootdir
 pvesm add dir nightly --path /srv/backups --content backup
 
-base=https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases
+base=https://dl-cdn.alpinelinux.org/alpine/v3.23/releases
 cd /root/files
 image=$(curl -sSfL $base/cloud/ | grep -oE 'nocloud_alpine-[0-9.]+-x86_64-bios-cloudinit-r[0-9]+\.qcow2' | sort -Vu | tail -1)
 curl -sSfL -o alpine.qcow2 "$base/cloud/$image"
