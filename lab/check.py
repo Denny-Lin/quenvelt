@@ -844,6 +844,15 @@ def command_line():
     same("command: closed port", run(HOST, "-u", me[0], "-p", "x", "-P", "1")[0], 1)
 
 
+def example():
+    """The account in the README: a helpdesk that may use all guests and their backups."""
+    me = user("support", ("/vms", "PVEVMUser"), ("/storage", "PVEDatastoreUser"))
+    r, c = look(*me), Client(*me)
+    # 200 needs a right on its network, and version 8 sets no new password in a container.
+    same("example: guests", [g["id"] for g in r["guests"] if g["ways"] and g["visible"]], [100, 101, 102] + [201] * NINE)
+    agrees("example", r, c)
+
+
 def root():
     node("echo 'root:lab-root-password' | chpasswd")
     r = look("root@pam", "lab-root-password")
@@ -951,7 +960,7 @@ def main():
                  container_shell, backup_user, store_admin, backup_token, copier, renewer, container_cloner,
                  cloner, agent_switched_off, other_cd, boot_menu, deleted_guest, over_its_own_guest,
                  privileged_container, tpm_and_devices, editor_of_users, hidden_group,
-                 second_factor, command_line, root):
+                 second_factor, command_line, example, root):
         if only and case.__name__ not in only:
             continue
         print(f"\n===== {case.__name__}", flush=True)
