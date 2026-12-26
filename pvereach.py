@@ -100,8 +100,8 @@ class Api:
         except (ValueError, KeyError, TypeError):
             raise Failure(f"{self.host} port {self.port} is not a Proxmox VE API") from None
 
-    def get(self, path, **params):
-        return self._request("GET", path, params)
+    def get(self, where, **params):
+        return self._request("GET", where, params)
 
     def login(self, user, secret, ask_code):
         if "!" in user:

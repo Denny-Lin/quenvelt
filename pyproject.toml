@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pvereach"
+version = "0.1.0"
+description = "Show how far one Proxmox VE account or API token can reach: full control, guests and backups"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
+authors = [{ name = "Hungyu Lin" }]
+keywords = ["proxmox", "pve", "red team", "attack path", "privilege escalation"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: System Administrators",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Topic :: Security",
+]
+
+[project.urls]
+Homepage = "https://github.com/Denny-Lin/pvereach"
+Issues = "https://github.com/Denny-Lin/pvereach/issues"
+
+[project.scripts]
+pvereach = "pvereach:_run"
+
+[tool.setuptools]
+py-modules = ["pvereach"]
