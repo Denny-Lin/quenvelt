@@ -1284,6 +1284,8 @@ class Report(unittest.TestCase):
             "notes": ["something"],
         }
         self.assertEqual(quenvelt.show(report), WHOLE)
+        report["backups"][1]["seen"] = 1
+        self.assertIn("read the files inside 1 backup\n", quenvelt.show(report))
         report["full_control"] = [quenvelt.way("this is root@pam")]
         text = quenvelt.show(report)
         self.assertIn("Full control of Proxmox: YES\n  - this is root@pam\n", text)
