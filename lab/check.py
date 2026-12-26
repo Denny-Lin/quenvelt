@@ -196,7 +196,7 @@ def full(r):
 
 
 def unknown(r):
-    return r["groups_with_unknown_rights"], r["users_with_unknown_rights"]
+    return r["maybe"]["groups"], r["maybe"]["users"]
 
 
 def makes_token(c, owner):
@@ -304,7 +304,7 @@ def helpdesk():
     role("GroupOnly", "User.Modify")
     me = user("helpdesk", ("/access/groups/staff", "GroupOnly"), groups="staff")
     r, c = look(*me), Client(*me)
-    same("helpdesk: only its group", (r["full_control"], *unknown(r)), ([], ["staff"], []))
+    same("helpdesk: it is in this group already", (r["full_control"], *unknown(r)), ([], [], []))
     same("helpdesk: really not admins", c("PUT", "/access/users/helpdesk@pve", groups="admins", append=1)[0], 403)
     same("helpdesk: really no token for root", makes_token(c, "root@pam"), 403)
 
@@ -381,8 +381,7 @@ def cloud_init_by_network():
     role("NetOps", "VM.Audit VM.Config.Network VM.PowerMgmt")
     me = user("netops", ("/vms/100", "NetOps"))
     r, c = look(*me), Client(*me)
-    step = next(w for w in r["guests"][0]["ways"] if "cloud-init" in w["how"])
-    same("network right: claimed", step.get("only"), "with qemu-server older than 9.2.11" if NINE else None)
+    same("network right: claimed on 8 only", ["cloud-init" in way for way in ways(r, 100)], [] if NINE else [True])
     status = c("PUT", "/nodes/pve/qemu/100/config", cipassword="first-password")[0]
     same("network right: sets a password on 8 only", status, 403 if NINE else 200)
 
@@ -563,8 +562,7 @@ def copier():
     node("pct stop 900; pct destroy 900", check=False)
 
     # A virtual machine without its network
-    step = next(g["ways"] for g in r["guests"] if g["id"] == 100)
-    same("copier: 100 only with an old qemu-server", ["9.2.11" in w["only"] for w in step], [True] if NINE else [])
+    same("copier: claims a copy of 100 on 9 only", ways(r, 100), [COPY] if NINE else [])
     done = c.task("POST", "/nodes/pve/qemu", vmid=901, archive=newest_backup(c, 100), storage="disks", unique=1, net0="virtio")
     same("copier: a machine without a network on 9 only", done == "OK", NINE)
     node("qm destroy 901", check=False)
@@ -606,7 +604,7 @@ def container_cloner():
     same("container cloner: not without the network", ways(r, 200), [])
     same("container cloner: refused", c("POST", "/nodes/pve/lxc/200/clone", **clone)[0], 403)
     node("pveum acl modify /sdn/zones/localnetwork/vmbr0 --users ctclone@pve --roles PVESDNUser")
-    same("container cloner: claimed", ways(look(*me), 200), ["clone it to a new guest in the pool farm and open that"])
+    same("container cloner: claimed", ways(look(*me), 200), ["clone it as a new guest in the pool farm and open that"])
     same("container cloner: clones", c.task("POST", "/nodes/pve/lxc/200/clone", **clone), "OK")
     same("container cloner: switches the console", c("PUT", "/nodes/pve/lxc/902/config", cmode="shell")[0], 200)
     same("container cloner: is root in the copy", open_copy("container cloner", c, 902), True)
@@ -622,17 +620,156 @@ def cloner():
     same("cloner without network right: refused", c("POST", "/nodes/pve/qemu/100/clone", newid=901, full=1)[0], 403)
     node("pveum acl modify /sdn/zones/localnetwork/vmbr0 --users cloner@pve --roles PVESDNUser")
     r = look(*me)
-    same("cloner: claims it", ways(r, 100), ["clone it to a new guest and open that"])
+    same("cloner: claims it", ways(r, 100), ["clone it as a new guest and open that"])
     same("cloner: clones", c.task("POST", "/nodes/pve/qemu/100/clone", newid=901, full=1), "OK")
     same("cloner: sets a password", c("PUT", "/nodes/pve/qemu/901/config", cipassword="cloned-password")[0], 200)
     node("qm destroy 901")
+
+
+MENU = "restart it and start a root shell from its boot menu"
+
+
+def boot_menu():
+    """The image is as Alpine makes it: a boot loader without a password, on the serial console."""
+    print(node("qm guest exec 100 -- cat /boot/extlinux.conf | jq -r '.\"out-data\"'"))
+    role("Helper", "VM.Audit VM.Console VM.PowerMgmt")
+    me = user("helper", ("/vms/101", "Helper"))
+    r, c = look(*me), Client(*me)
+    same("boot menu: claimed", ways(r, 101), [MENU])
+    base = "/nodes/pve/qemu/101"
+    shown = ""
+    for attempt in range(4):
+        c.task("POST", base + "/status/stop")
+        same("boot menu: starts", c.task("POST", base + "/status/start"), "OK")
+        for _ in range(30 + 20 * attempt):  # a key in time stops the boot loader
+            c("PUT", base + "/sendkey", key="esc")
+            time.sleep(0.2)
+        shown = c.shell(base, [("\x15", 1), ("virt init=/bin/sh\r", 90), ("\r", 3), ("id; grep ^root: /etc/shadow\r", 8)])
+        print(shown[-1500:])
+        if "uid=0" in shown:
+            break
+    same("boot menu: is root", "uid=0" in shown, True)
+    same("boot menu: reads /etc/shadow", "root:" in shown.replace("^root:", ""), True)
+    node("qm stop 101")
+
+
+def deleted_guest():
+    """Of 300, only a backup is left."""
+    node("qm clone 102 300 --full 1 --name gone; vzdump 300 --storage nightly --compress zstd --mode stop; qm destroy 300 --purge 1")
+    me = user("automat", ("/vms", "PVEVMAdmin"), ("/storage", "PVEDatastoreUser"), ("/sdn", "PVESDNUser"))
+    r, c = look(*me), Client(*me)
+    gone = next(g for g in r["guests"] if g["id"] == 300)
+    same("deleted guest: known as deleted", (gone["status"], gone["visible"]), ("deleted", False))
+    same("deleted guest: claimed", ways(r, 300), ["restore its backup as a new guest and open that"])
+    same("deleted guest: restores it", c.task("POST", "/nodes/pve/qemu", vmid=904, archive=newest_backup(c, 300), storage="disks", unique=1), "OK")
+    same("deleted guest: starts it", c.task("POST", "/nodes/pve/qemu/904/status/start"), "OK")
+    same("deleted guest: agent answers", agent_up(904), True)
+    same("deleted guest: is root in it", "uid=0(root)" in run_in(c, 904), True)
+    node("qm stop 904; qm destroy 904")
+    me = user("automat2", ("/vms/300", "BackupOnly"), ("/vms/301", "BackupOnly"), ("/storage", "PVEDatastoreUser"))
+    r = look(*me)
+    same("deleted guest 2: only the one with a backup", [(g["id"], g["status"]) for g in r["guests"]], [(300, "deleted")])
+
+
+def over_its_own_guest():
+    """May not make a guest, but has one, and can read all backups."""
+    node("qm create 205 --name mine --memory 512 --kvm 0 --cpu qemu64 --serial0 socket")
+    me = user("tenant", ("/vms/205", "PVEVMAdmin"), ("/storage", "PVEDatastoreAdmin"), ("/sdn/zones/localnetwork/vmbr0", "PVESDNUser"))
+    r, c = look(*me), Client(*me)
+    same("over its own: 100 is not listed", next((g["status"], g["visible"]) for g in r["guests"] if g["id"] == 100), (None, False))
+    same("over its own: claimed", "restore its backup over guest 205, which is then lost, and open that" in ways(r, 100), True)
+    given = {"archive": newest_backup(c, 100), "storage": "disks"}
+    same("over its own: not as a new guest", c("POST", "/nodes/pve/qemu", vmid=905, **given)[0], 403)
+    if NINE:
+        given["allow_identity_mismatch"] = 1
+    same("over its own: restores it", c.task("POST", "/nodes/pve/qemu", vmid=205, force=1, **given), "OK")
+    same("over its own: starts it", c.task("POST", "/nodes/pve/qemu/205/status/start"), "OK")
+    same("over its own: agent answers", agent_up(205), True)
+    same("over its own: is root in it", "uid=0(root)" in run_in(c, 205), True)
+    node("qm stop 205; qm destroy 205 --purge 1")
+
+
+def privileged_container():
+    """201 is one. Its copy can be an unprivileged one, which needs no right on the node."""
+    role("Copier", "VM.Audit VM.Backup")
+    role("PoolMaker", "VM.Audit VM.Allocate VM.PowerMgmt VM.Console VM.Config.Options")
+    node("pvesh create /pools --poolid farm 2>/dev/null", check=False)
+    me = user("oldct", ("/vms/201", "Copier"), ("/pool/farm", "PoolMaker"), ("/storage", "PVEDatastoreUser"))
+    r, c = look(*me), Client(*me)
+    same("privileged: claimed", ways(r, 201), ["back it up, restore it as a new guest in the pool farm and open that"])
+    same("privileged: backup", c.task("POST", "/nodes/pve/vzdump", vmid=201, storage="nightly", mode="stop"), "OK")
+    given = {"ostemplate": newest_backup(c, 201), "restore": 1, "storage": "disks", "pool": "farm"}
+    done = c.task("POST", "/nodes/pve/lxc", vmid=906, **given)
+    same("privileged: a copy of the same kind on 8 only", done == "OK", not NINE)
+    node("pct destroy 906", check=False)
+    same("privileged: restores it", c.task("POST", "/nodes/pve/lxc", vmid=907, unprivileged=1, **given), "OK")
+    same("privileged: switches the console", c("PUT", "/nodes/pve/lxc/907/config", cmode="shell")[0], 200)
+    same("privileged: is root in the copy", open_copy("privileged", c, 907), True)
+    node("pct stop 907; pct destroy 907")
+
+    role("Renewer", "VM.Audit VM.Backup VM.PowerMgmt VM.Console")
+    me = user("oldct2", ("/vms/201", "Renewer"), ("/storage", "PVEDatastoreUser"))
+    r, c = look(*me), Client(*me)
+    same("privileged 2: claimed on 9 only", ways(r, 201), ["back it up and restore it over itself with a new root password"] if NINE else [])
+    c.task("POST", "/nodes/pve/lxc/201/status/stop")
+    given = {"ostemplate": newest_backup(c, 201), "restore": 1, "storage": "disks", "force": 1, "password": "renewed-password"}
+    same("privileged 2: restores", c.task("POST", "/nodes/pve/lxc", vmid=201, **given), "OK")
+    same("privileged 2: the new password works on 9 only", open_copy("privileged 2", c, 201, "renewed-password"), NINE)
+
+
+def tpm_and_devices():
+    """A running machine with a TPM cannot be cloned."""
+    role("CtClone", "VM.Audit VM.Clone VM.PowerMgmt")
+    role("PoolMaker", "VM.Audit VM.Allocate VM.PowerMgmt VM.Console VM.Config.Options")
+    node("pvesh create /pools --poolid farm 2>/dev/null; qm stop 101; qm set 101 --tpmstate0 disks:1,version=v2.0; qm start 101", check=False)
+    me = user("vmclone", ("/vms/101", "CtClone"), ("/pool/farm", "PoolMaker"), ("/storage/disks", "PVEDatastoreUser"),
+              ("/sdn/zones/localnetwork/vmbr0", "PVESDNUser"))
+    r, c = look(*me), Client(*me)
+    given = {"pool": "farm", "full": 1}
+    same("TPM: claimed", ways(r, 101), ["stop it, clone it as a new guest in the pool farm and open that"])
+    done = c.task("POST", "/nodes/pve/qemu/101/clone", newid=908, **given)
+    same("TPM: not while it runs", "TPM" in done, True)
+    same("TPM: stops it", c.task("POST", "/nodes/pve/qemu/101/status/stop"), "OK")
+    same("TPM: clones it", c.task("POST", "/nodes/pve/qemu/101/clone", newid=908, **given), "OK")
+    node("qm destroy 908; qm set 101 --delete tpmstate0; qm set 101 --usb0 spice")
+    same("USB of SPICE: claimed", ways(look(*me), 101), ["clone it as a new guest in the pool farm and open that"])
+    same("USB of SPICE: clones it", c.task("POST", "/nodes/pve/qemu/101/clone", newid=908, **given), "OK")
+    node("qm destroy 908; qm set 101 --delete usb0; qm set 101 --rng0 source=/dev/hwrng")
+    same("hardware RNG: no claim", ways(look(*me), 101), [])
+    same("hardware RNG: refused", c.task("POST", "/nodes/pve/qemu/101/clone", newid=908, **given) == "OK", False)
+    node("qm destroy 908", check=False)
+    node("qm set 101 --delete rng0")
+
+
+def editor_of_users():
+    """May only hand out rights below /access."""
+    role("Editor", "Permissions.Modify")
+    me = user("editor2", ("/access", "Editor"))
+    r, c = look(*me), Client(*me)
+    same("editor of users: claimed", (full(r), *unknown(r)), ([], ["*"], ["*"]) if NINE else ([ROOT_TOKEN], [], []))
+    same("editor of users: not yet", c("PUT", "/access/users/editor2@pve", groups="admins", append=1)[0], 403)
+    same("editor of users: takes the right", c("PUT", "/access/acl", path="/access", users="editor2@pve", roles="PVEUserAdmin")[0], 200)
+    same("editor of users: joins admins", c("PUT", "/access/users/editor2@pve", groups="admins", append=1)[0], 200)
+    same("editor of users: is admin now", admin_now(c), True)
+    node("pveum user delete editor2@pve")
+
+
+def hidden_group():
+    """NoAccess on a group does not keep somebody out of it who may change all users."""
+    me = user("usermgr4", ("/access", "PVEUserAdmin"), ("/access", "PVEAuditor"), ("/access/groups/admins", "NoAccess"))
+    r, c = look(*me), Client(*me)
+    same("hidden group: not listed", "admins" in [g["groupid"] for g in c("GET", "/access/groups")[1]], False)
+    same("hidden group: claimed", JOIN.format(me[0]) in full(r), NINE)
+    same("hidden group: joins it", c("PUT", f"/access/users/{me[0]}", groups="admins", append=1)[0], 200)
+    same("hidden group: is admin now", admin_now(c), True)
+    node("pveum user delete usermgr4@pve")
 
 
 def other_cd():
     role("Seat", "VM.Audit VM.Console VM.PowerMgmt VM.Config.CDROM")
     me = user("seat", ("/vms/101", "Seat"), ("/storage/local", "PVEDatastoreUser"))
     r, c = look(*me), Client(*me)
-    same("other CD: claimed", ways(r, 101), ["start it from another CD and open its disk"])
+    same("other CD: claimed", ways(r, 101), ["start it from another CD and open its disk", MENU])
     base = "/nodes/pve/qemu/101"
     c.task("POST", base + "/status/stop")
     same("other CD: puts it in", c("PUT", base + "/config", ide2="local:iso/alpine-virt.iso,media=cdrom")[0], 200)
@@ -656,7 +793,7 @@ def other_cd():
     same("other CD: reads the disk of the guest", "root:x:0:0" in shown, True)
     me = user("seat2", ("/vms/101", "Seat"))
     r, c = look(*me), Client(*me)
-    same("other CD without a CD: no claim", ways(r, 101), [])
+    same("other CD without a CD: no claim", ways(r, 101), [MENU])
     same("other CD without a CD: refused", c("PUT", base + "/config", ide2="local:iso/alpine-virt.iso,media=cdrom")[0], 403)
     node("qm stop 101; qm set 101 --delete ide2")
 
@@ -808,7 +945,9 @@ def main():
     for case in (auditor, user_manager, user_manager_seeing, helpdesk, permission_editor, terraform,
                  monitoring, pool_and_group, vm_user, vm_admin, cloud_init_by_network, hidden_guest,
                  container_shell, backup_user, store_admin, backup_token, copier, renewer, container_cloner,
-                 cloner, agent_switched_off, other_cd, second_factor, command_line, root):
+                 cloner, agent_switched_off, other_cd, boot_menu, deleted_guest, over_its_own_guest,
+                 privileged_container, tpm_and_devices, editor_of_users, hidden_group,
+                 second_factor, command_line, root):
         if only and case.__name__ not in only:
             continue
         print(f"\n===== {case.__name__}", flush=True)
