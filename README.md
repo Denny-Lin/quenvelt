@@ -24,16 +24,19 @@ You need Python 3.9 or later, and nothing else.
 ```
 git clone https://github.com/Denny-Lin/quenvelt.git
 cd quenvelt
-python3 -m pip install .
+python3 quenvelt.py --help
 ```
 
-You can also run it without installing it: `python3 quenvelt.py` instead of `quenvelt`.
+It is a single file, so you do not have to install it. If you want the command `quenvelt`, run
+`pipx install .` in this folder, or `python3 -m pip install .` in a virtual environment.
 
 ## Use
 
 ```
 quenvelt TARGET -u USER [-p PASSWORD]
 ```
+
+Without installing it, write `python3 quenvelt.py` instead of `quenvelt`.
 
 `TARGET` is the name or address of any node of the cluster. `USER` is an account with its
 realm, such as `bob@pve` or `bob@pam`, or the full name of an API token, such as
@@ -89,16 +92,22 @@ the answer can be `MAYBE`, with the names of the groups and users that it can ta
 | turn the console of a container into a root shell | `VM.Console`, `VM.Config.Options` and `VM.PowerMgmt` |
 | give a container another start command, which runs as root | `VM.Config.Options` and `VM.PowerMgmt`, on Proxmox VE 9 since pve-container 6.0.15 |
 | move the guest into a pool where the account may do more | `VM.Allocate` on the guest, and `Pool.Allocate` on this pool and on the one that the guest is in |
-| restore a container over itself with a new root password | `VM.Backup`, `VM.PowerMgmt` and `VM.Console`, only on Proxmox VE 9. This deletes its snapshots and everything that is not in the backup |
+| restore a container over itself with a new root password | `VM.Backup` or `VM.Allocate`, `VM.PowerMgmt` and `VM.Console`, only on Proxmox VE 9. Without `VM.Console` it can set an SSH key instead. This deletes its snapshots and everything that is not in the backup |
 | migrate the guest to a Proxmox VE that you control | `VM.Migrate`. On Proxmox VE 9 also `VM.Audit` and `VM.Config.Disk`, since qemu-server 9.2.13 and pve-container 6.1.15 |
 | copy the guest and open the copy | `VM.Clone`, or `VM.Backup`, on the guest |
 | open an existing backup as a new guest, also of a guest that is deleted | `VM.Backup` on the old guest, or `Datastore.Allocate` on the storage with the backup |
 | restore a backup over another guest that the account controls, whose data is then lost | the same, and `VM.Allocate` or `VM.Backup` on that guest |
+| on Proxmox VE 8, restore a backup over the same guest, which puts it into a pool of the account | `VM.Allocate` on the pool. The guest has to be off, not protected and in no pool, and the account needs the name of the backup |
 
-The last three and a restore of a container over itself also need:
+Proxmox VE asks for no right on a backup that goes back to its old number, so the name of the
+backup is enough. It has the number of the guest and the time of the backup in it, and the log of
+the backup job shows it. This also works for guests that are deleted. A note says so if the
+account can use it.
 
-- `Datastore.AllocateSpace` on a storage for the disks, and on the one with the backup, unless the
-  account has `Datastore.Allocate` there
+The last four and a restore of a container over itself also need:
+
+- `Datastore.AllocateSpace` on a storage for the disks. Also on the one with the backup, unless the
+  account has `Datastore.Allocate` there or restores the backup to its old number
 - `SDN.Use` on every network of the guest. With `VM.Config.Network` on the copy, a restore can
   also leave the network out, or on Proxmox VE 8 use another one
 - for a new guest, `VM.Allocate` and whatever opens it, on `/vms` or in a pool. `VM.PowerMgmt` to
@@ -111,9 +120,11 @@ The last three and a restore of a container over itself also need:
 `without mp0` after a way means that the backup does not have this disk. Mount points of
 containers are left out unless somebody ticked "Backup" for them.
 
-If you try a restore: a new container needs `unprivileged=1` if the old one is not unprivileged.
-Over a guest you need `force=1`, and over another one on current versions also
-`allow-identity-mismatch=1`.
+If you try a restore: a container needs `unprivileged=1` if the backup is of one that is not
+unprivileged. Over a guest you need `force=1`, and over another one on current versions also
+`allow-identity-mismatch=1`. To leave the network out, give the guest a network card without a
+bridge, such as `net0=name=eth0` for a container and `net0=virtio` for a virtual machine. A
+container starts only after you deleted this card.
 
 A guest that it can only read files from, with `VM.GuestAgent.FileRead`, is in a list of its own.
 
@@ -138,7 +149,7 @@ of the backups in a Proxmox Backup Server storage.
 | `maybe` | `groups` that it can put a user into and `users` that it can log in as, if it may not see what they are allowed to do, and users that it can make `tokens` for if libpve-access-control is older than 9.2.1. `*` stands for names that it may not list |
 | `guests` | list with `id`, `name`, `type`, `status`, `template` and `ways`. `visible` is false if the server does not list the guest for this account. `status` is `deleted` if only backups are left |
 | `backups` | list with one entry for each storage: `storage`, its `type`, how many backups are `seen`, `deletable` and of these `protected`, the numbers of their `guests`, and `ways` |
-| `notes` | what could not be read, so that something may be missing |
+| `notes` | what else you should know, such as what could not be read, so that something may be missing |
 
 A way has `how`, `needs` (the privileges) and, if something else has to be true, `only`. With
 `"reads": true` it only reads files, and the guest does not count as taken over.
@@ -155,11 +166,14 @@ again.
   The agent of Red Hat Enterprise Linux and its relatives allows setting a password, but no
   commands and files, unless somebody changed that.
 - Holes in old versions of Proxmox VE. It knows the rules of version 8.4 and 9.3. Where a rule
-  changed during version 9, it names the package that has to be older or newer.
+  changed during version 9, it names the package that has to be older or newer, or it goes by the
+  stricter rule.
   It takes the version of the node that you name for all nodes of the cluster.
 - What the backup server allows. It has permissions of its own.
 - Rights that a `NoAccess` on `/vms` or on a single VLAN takes away again. Proxmox VE does not say
   so in the permissions, and the rights of a pool then do not count.
+- What the account may still do with a guest that has an entry of its own in the permissions, after
+  it moved the guest out of its pool. The way through another pool may then be missing.
 - What an account can do with rights on nodes, storages and mappings, such as `Sys.Modify`,
   `Datastore.Allocate` on all of `/storage`, or `Mapping.Modify`, which can open folders of a node
   to a guest.
@@ -168,6 +182,9 @@ again.
   guest in another guest, over the network that a guest starts from, and over devices of the
   node that a guest uses.
 - What an account could do after it joined a group that is strong, but cannot do everything.
+- That an account which may create users in the realm `pam`, but not in one of the type `pve`, can
+  give a password to an account of the node itself. This works on Proxmox VE 8, and on 9 before
+  libpve-access-control 9.2.4.
 
 ## License
 
