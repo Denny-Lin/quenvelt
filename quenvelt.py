@@ -1087,7 +1087,8 @@ class Guests:
         needs, only = [right], None
         if home:  # it loses the rights of the pool where it is now
             needs.append(held(self.rights.ask(f"/pool/{home}"), "Pool.Allocate", f"/pool/{home}"))
-            mine = self.rights.ask(f"/vms/{UNUSED_ID}")
+            # An entry of the guest itself may give less than the one of all guests.
+            mine = mine & self.rights.ask(f"/vms/{UNUSED_ID}")
         elif not self.sees_pools:
             only = "if it is in no other pool"
         for name, there in self.pools.items():

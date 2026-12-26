@@ -160,6 +160,8 @@ again.
 - What the backup server allows. It has permissions of its own.
 - Rights that a `NoAccess` on `/vms` or on a single VLAN takes away again. Proxmox VE does not say
   so in the permissions, and the rights of a pool then do not count.
+- What the account may still do with a guest that has an entry of its own in the permissions, after
+  it moved the guest out of its pool. The way through another pool may then be missing.
 - What an account can do with rights on nodes, storages and mappings, such as `Sys.Modify`,
   `Datastore.Allocate` on all of `/storage`, or `Mapping.Modify`, which can open folders of a node
   to a guest.

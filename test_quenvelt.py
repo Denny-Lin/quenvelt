@@ -678,6 +678,9 @@ class Guests(unittest.TestCase):
         listed = {"/nodes/one/storage/cds/content?iso": [{"volid": "cds:iso/debian.iso"}]}
         given["paths"] = {"/storage/cds": own[1:]}  # those that are there wait for a person
         self.assertEqual(self.ways([*privs, "VM.Config.Disk"], {}, **given, **listed), [])
+        given["paths"] = {"/storage/cds": own}
+        for left in privs:
+            self.assertEqual(self.ways([left, "VM.Config.Disk"], {}, **given), [])
 
     def test_cd_of_another_node(self):
         audit = "Datastore.Audit on /storage/cds"
@@ -1063,6 +1066,8 @@ class Guests(unittest.TestCase):
         self.assertEqual(self.copy(["VM.Backup"], disk, "qemu", version="8.4.1", **given), [])
         given["new"].append("VM.Config.Options")
         self.assertNotIn("only", self.copy(["VM.Backup"], disk, "qemu", **given)[0])
+        every = {**given, "new": [ADMIN]}
+        self.assertNotIn("only", self.copy(["VM.Backup"], disk, "qemu", **every)[0])
         found = self.copy(["VM.Backup"], disk, "qemu", version="8.4.1", **given)
         self.assertIn("VM.Config.Options", found[0]["needs"][-1])
         # The backup of a container always becomes a template again.
@@ -1305,6 +1310,18 @@ class Guests(unittest.TestCase):
         given["version"] = "8.4.1"
         self.assertEqual(self.move(mine, there, {}, "lxc", **given), [])
 
+    def test_a_guest_with_less_rights_than_the_others(self):
+        """The entry of the guest itself counts after it left its pool, not the one of all."""
+        pool = ["Pool.Allocate", "Pool.Audit"]
+        given = {"paths": {"/pool/home": pool}, "guest": {"pool": "home"}, "new": [AGENT_RIGHT]}
+        self.assertEqual(self.move(["VM.Allocate"], pool, **given), [])
+        given["new"] = []
+        found = self.move(["VM.Allocate"], [*pool, AGENT_RIGHT], **given)
+        self.assertEqual(len(found), 1)
+
+    def test_a_pool_that_does_not_help(self):
+        self.assertEqual(self.move(["VM.Allocate"], ["Pool.Allocate", "Pool.Audit"]), [])
+
     def test_every_right_on_the_copy(self):
         found = self.copy(["VM.Backup"], self.BOX, new=[ADMIN])
         self.assertEqual(found[0]["needs"][-1], "Permissions.Modify on a new guest")
@@ -1429,6 +1446,9 @@ class Guests(unittest.TestCase):
         rights["/vms/100"] = [*mine, "VM.PowerMgmt"]
         self.assertNotIn("somebody", find()["only"])
         self.assertIn("VM.PowerMgmt", find()["needs"][-1])
+        answers["/cluster/resources"][0]["status"] = "stopped"
+        self.assertNotIn("VM.PowerMgmt", str(find()["needs"]))
+        answers["/cluster/resources"][0]["status"] = "running"
         rights["/vms/100"] = rights["/vms/101"] = mine
         answers["/cluster/resources"].append(guest(101, status="stopped"))
         answers["/nodes/one/qemu/101/config"] = {}
@@ -1454,6 +1474,10 @@ class Guests(unittest.TestCase):
             found = self.ways(mine, {}, kind, version="9.2.30")
             self.assertEqual(found[0]["only"], f"{reach} and with {package}")
             self.assertEqual(self.ways(mine, {}, kind, version="9.2.31"), [])
+        found = self.ways([*mine, "VM.Config.Disk"], {}, version="9.2.30")
+        self.assertEqual((found[0]["only"], len(found[0]["needs"])), (reach, 3))
+        lost = quenvelt.Refused(500, "no such file")
+        self.assertEqual(self.ways(mine, lost, version="8.4.1"), [])
         off = self.ways(mine, disk, version="8.4.1", guest={"status": "stopped"})
         self.assertEqual(how(off), [f"{how_to} and open it there"])
         full = [*mine, "VM.Config.Disk"]
