@@ -2,8 +2,21 @@
 set -euxo pipefail
 uname -r; pveversion -v | head -20
 for _ in $(seq 30); do pvesh get /version >/dev/null 2>&1 && break; sleep 2; done
-ip -br address; systemctl is-active networking || true
-[ -d /sys/class/net/vmbr0 ] || ifup vmbr0
+cat /etc/network/interfaces
+cat > /etc/systemd/system/lab-bridge.service <<EOF
+[Unit]
+After=network.target networking.service
+Before=pve-guests.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c '[ -d /sys/class/net/vmbr0 ] || ip link add vmbr0 type bridge; ip address replace 10.10.10.1/24 dev vmbr0; ip link set vmbr0 up'
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload; systemctl enable --now lab-bridge; ip -br address
 pvesm set local --content iso,vztmpl,backup
 mkdir -p /srv/disks /srv/backups /srv/pbs /root/files
 pvesm add dir disks --path /srv/disks --content images,rootdir
