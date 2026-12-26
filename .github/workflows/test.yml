@@ -31,4 +31,4 @@ jobs:
       - name: Install the package and run it
         run: |
           python -m pip install .
-          latchwend --help
+          quenvelt --help

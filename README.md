@@ -1,9 +1,9 @@
-# latchwend
+# quenvelt
 
 **Show how far one Proxmox VE account or API token can reach.**
 
 A backup job, a monitoring script or a helpdesk account on Proxmox VE often has more rights than
-its owner thinks. `latchwend` logs in with one account, reads the permissions and says what
+its owner thinks. `quenvelt` logs in with one account, reads the permissions and says what
 somebody who holds that account could do:
 
 - get full control of Proxmox, and how
@@ -22,15 +22,17 @@ EXAMPLE
 You need Python 3.9 or later, and nothing else.
 
 ```
-git clone https://github.com/Denny-Lin/latchwend.git
-cd latchwend
-python3 latchwend.py --help
+git clone https://github.com/Denny-Lin/quenvelt.git
+cd quenvelt
+python3 -m pip install .
 ```
+
+You can also run it without installing it: `python3 quenvelt.py` instead of `quenvelt`.
 
 ## Use
 
 ```
-latchwend TARGET -u USER [-p PASSWORD]
+quenvelt TARGET -u USER [-p PASSWORD]
 ```
 
 `TARGET` is the name or address of any node of the cluster. `USER` is an account with its
@@ -39,12 +41,16 @@ realm, such as `bob@pve` or `bob@pam`, or the full name of an API token, such as
 
 | Option | Meaning |
 |---|---|
-| `-p` | password, or secret of the token. If you leave it out, `latchwend` asks for it, and it does not end up in your shell history |
+| `-p` | password, or secret of the token. If you leave it out, `quenvelt` asks for it. With `-p` it ends up in the history of your shell, and other users of your computer can see it while the program runs |
 | `-P` | port, if it is not 8006 |
-| `-k` | accept a certificate that is not trusted. Without it, `latchwend` stops before it sends the password, and shows the fingerprint |
+| `--fingerprint` | accept only the certificate with this SHA-256 fingerprint. Proxmox makes its own certificate, which your computer does not trust. The node shows the fingerprint under System, Certificates |
+| `-k` | accept any certificate |
 | `--json` | print the result as JSON |
 
-If the account has a second factor, `latchwend` asks for the code of the authenticator app. Other
+Nothing is sent before the certificate is accepted. If it is not trusted, `quenvelt` stops and
+shows the fingerprint that it found.
+
+If the account has a second factor, `quenvelt` asks for the code of the authenticator app. Other
 kinds of second factor do not work yet.
 
 Exit code: 0 done, 1 error, 2 wrong usage, 130 stopped with Ctrl-C.
@@ -59,37 +65,48 @@ in the log of the node.
 | Way | Privileges |
 |---|---|
 | give itself any role | `Permissions.Modify` on `/` |
-| join a group that can do everything | `User.Modify` on the group |
-| create a user in such a group | `User.Modify` on the group and `Realm.AllocateUser` |
-| set a new password for a user who can do everything | `User.Modify` and `Realm.AllocateUser`, not with a token |
+| join a group that can do everything | `User.Modify` on this group and on a group that it is in, or on `/access/groups` |
+| create a user in such a group | `User.Modify` on the group and `Realm.AllocateUser` on a realm of the type `pve` |
+| set a new password for a user who can do everything | `User.Modify` on a group of the user or on `/access/groups`, and `Realm.AllocateUser` on the realm. Not with a token |
+| make an API token for `root@pam` | `User.Modify` on `/access/groups`, only on Proxmox VE 8 |
 
 An account needs `Sys.Audit` on `/access` to see what groups and other users may do. Without it
-the answer can be `MAYBE`, with the names of the groups it can get into.
+the answer can be `MAYBE`, with the names of the groups and users that it can take over.
 
 **Guests**
 
 | Way | Privileges |
 |---|---|
-| run commands, write or read files with the guest agent | `VM.GuestAgent.*`, on Proxmox VE 8 `VM.Monitor` |
-| set a new password or SSH key with cloud-init | `VM.Config.Cloudinit` and `VM.PowerMgmt` |
+| run commands, write or read files with the guest agent | `VM.GuestAgent.*`, on Proxmox VE 8 `VM.Monitor`. If the agent is off, also `VM.Config.Options` and `VM.PowerMgmt` |
+| set a new password or SSH key with cloud-init | `VM.Config.Cloudinit` and `VM.PowerMgmt`. On Proxmox VE 8, `VM.Config.Network` instead of the first is enough |
 | start a virtual machine from another CD | `VM.Config.CDROM`, `VM.PowerMgmt`, `VM.Console` and a CD image in a storage |
-| turn the console of a container into a root shell | `VM.Console` and `VM.Config.Options` |
-| copy the guest and open the copy | `VM.Backup` or `VM.Clone`, and `VM.Allocate` and more on a new guest |
+| turn the console of a container into a root shell | `VM.Console`, `VM.Config.Options` and `VM.PowerMgmt` |
+| restore a container over itself with a new root password | `VM.Backup`, `VM.PowerMgmt`, `VM.Console` and `Datastore.AllocateSpace`, only on Proxmox VE 9 |
+| copy the guest and open the copy | `VM.Backup` or `VM.Clone`, and `VM.Allocate` and more on a new guest, on `/vms` or in a pool |
+| open an existing backup as a new guest | `Datastore.Allocate` on the storage, and the same rights on a new guest |
 
 **Backups**
 
-To delete a backup, an account needs `VM.Backup` on the guest and `Datastore.AllocateSpace` on
-the storage. The same two are enough to remove the protection of a protected backup. On a
-Proxmox Backup Server storage they are also enough to read single files out of the backup.
+| Way | Privileges |
+|---|---|
+| delete a backup | `VM.Backup` on the guest and `Datastore.AllocateSpace` on the storage |
+| delete all but the newest backup of every guest | `Datastore.Allocate` on the storage |
+
+Both also allow it to remove the protection of a protected backup, and to read single files out
+of the backups in a Proxmox Backup Server storage.
 
 ## What it does not tell you
 
-- Whether the way works in the end. It reads permissions and settings and does not try them.
+`no` means that none of the ways above was found, not that the account is harmless.
+
+- Whether a way works in the end. It reads permissions and settings and does not try them.
   The guest agent may not run, the disk may be encrypted, a user may have a second factor.
 - Known holes in old versions of Proxmox VE. Keep it up to date.
 - What the backup server allows. It has permissions of its own.
-- Ways over a realm, such as an LDAP server that the account can change, and ways over the
-  disk of one guest in another guest.
+- What an account can do with rights on nodes and storages, such as `Sys.Modify` or
+  `Datastore.Allocate` on all of `/storage`.
+- Ways over a realm, such as an LDAP server that the account can change, over the disk of one
+  guest in another guest, and over devices of the node that a guest uses.
 - What an account could do after it joined a group that is strong, but cannot do everything.
 
 ## License

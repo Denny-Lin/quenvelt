@@ -3,7 +3,7 @@ requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "latchwend"
+name = "quenvelt"
 version = "0.1.0"
 description = "Show how far one Proxmox VE account or API token can reach: full control, guests and backups"
 readme = "README.md"
@@ -21,11 +21,11 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/Denny-Lin/latchwend"
-Issues = "https://github.com/Denny-Lin/latchwend/issues"
+Homepage = "https://github.com/Denny-Lin/quenvelt"
+Issues = "https://github.com/Denny-Lin/quenvelt/issues"
 
 [project.scripts]
-latchwend = "latchwend:_run"
+quenvelt = "quenvelt:_run"
 
 [tool.setuptools]
-py-modules = ["latchwend"]
+py-modules = ["quenvelt"]
