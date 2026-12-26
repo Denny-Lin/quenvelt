@@ -730,6 +730,10 @@ class Guests(unittest.TestCase):
         given = {"inherited": {"/sdn": ["SDN.Use"]}}
         found = self.network("bridge=office", {"/sdn": ["SDN.Use"]}, **given)
         self.assertEqual(found, ["SDN.Use on /sdn/zones/not-listed/office"])
+        # A network of a zone is never one of the node, even if it may use those as well.
+        everywhere = {path: ["SDN.Use"] for path in ("/sdn", "/sdn/zones/localnetwork")}
+        found = self.network("bridge=office", everywhere, inherited=everywhere)
+        self.assertEqual(found, ["SDN.Use on /sdn/zones/not-listed/office"])
         found = self.network("bridge=vmbr0", {"/sdn": ["SDN.Use"]}, **given)
         self.assertEqual(found, [f"SDN.Use on {local}/vmbr0"])
         two = {"/sdn/zones/alpha": ["SDN.Audit"], campus: ["SDN.Use"]}
