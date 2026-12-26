@@ -150,7 +150,7 @@ class Rights:
         if path in self.known:
             return self.known[path]
         if kind not in self.inherited:
-            unused = UNUSED_ID if kind == "/vms" else "pvereach-unused"
+            unused = UNUSED_ID if kind == "/vms" else "latchwend-unused"
             self.inherited[kind] = self.ask(f"{kind}/{unused}")
         return self.inherited[kind]
 
@@ -581,7 +581,7 @@ def parse_target(text, port):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        prog="pvereach",
+        prog="latchwend",
         description="Show how far one Proxmox VE account or API token can reach. "
         "Only reads, changes nothing. Use it only on systems you are allowed to test.",
     )
@@ -624,7 +624,7 @@ def _run():
     try:
         main()
     except (Failure, Refused) as error:
-        sys.exit(f"pvereach: {error}")
+        sys.exit(f"latchwend: {error}")
     except KeyboardInterrupt:
         sys.exit(130)
 

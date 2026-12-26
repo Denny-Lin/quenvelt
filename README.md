@@ -1,9 +1,9 @@
-# pvereach
+# latchwend
 
 **Show how far one Proxmox VE account or API token can reach.**
 
 A backup job, a monitoring script or a helpdesk account on Proxmox VE often has more rights than
-its owner thinks. `pvereach` logs in with one account, reads the permissions and says what
+its owner thinks. `latchwend` logs in with one account, reads the permissions and says what
 somebody who holds that account could do:
 
 - get full control of Proxmox, and how
@@ -22,15 +22,15 @@ EXAMPLE
 You need Python 3.9 or later, and nothing else.
 
 ```
-git clone https://github.com/Denny-Lin/pvereach.git
-cd pvereach
-python3 pvereach.py --help
+git clone https://github.com/Denny-Lin/latchwend.git
+cd latchwend
+python3 latchwend.py --help
 ```
 
 ## Use
 
 ```
-pvereach TARGET -u USER [-p PASSWORD]
+latchwend TARGET -u USER [-p PASSWORD]
 ```
 
 `TARGET` is the name or address of any node of the cluster. `USER` is an account with its
@@ -39,12 +39,12 @@ realm, such as `bob@pve` or `bob@pam`, or the full name of an API token, such as
 
 | Option | Meaning |
 |---|---|
-| `-p` | password, or secret of the token. If you leave it out, `pvereach` asks for it, and it does not end up in your shell history |
+| `-p` | password, or secret of the token. If you leave it out, `latchwend` asks for it, and it does not end up in your shell history |
 | `-P` | port, if it is not 8006 |
-| `-k` | accept a certificate that is not trusted. Without it, `pvereach` stops before it sends the password, and shows the fingerprint |
+| `-k` | accept a certificate that is not trusted. Without it, `latchwend` stops before it sends the password, and shows the fingerprint |
 | `--json` | print the result as JSON |
 
-If the account has a second factor, `pvereach` asks for the code of the authenticator app. Other
+If the account has a second factor, `latchwend` asks for the code of the authenticator app. Other
 kinds of second factor do not work yet.
 
 Exit code: 0 done, 1 error, 2 wrong usage, 130 stopped with Ctrl-C.

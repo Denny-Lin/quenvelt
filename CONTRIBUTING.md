@@ -1,11 +1,11 @@
-# Contributing to pvereach
+# Contributing to latchwend
 
 Bug reports, results from other Proxmox VE versions and pull requests are welcome.
 
 ## Report a problem
 
 Open an issue with your Proxmox VE version, the roles of the account and the paths they are
-set on, and what `pvereach` said. Take out host names, user names, guest names and secrets
+set on, and what `latchwend` said. Take out host names, user names, guest names and secrets
 first. Please send code as a pull request, not in an issue, because only a pull request asks
 you to sign the agreement below.
 
