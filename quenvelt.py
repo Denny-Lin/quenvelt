@@ -544,6 +544,7 @@ class World:
         self.wrong = set()  # paths with less than this says, for a reason that it does not see
         self.open_token = False  # it does not know if the token that asks has limits
         self.built_in = built_in  # the roles that nobody can change
+        self.of, self.denied = {}, {}  # what owners and is_denied have found out before
 
     @staticmethod
     def paths_of(member):
@@ -558,7 +559,7 @@ class World:
     def changed(self, **more):
         """The same with another acl, roles, groups or pools."""
         other = copy.copy(self)
-        other.__dict__.update(more)
+        other.__dict__.update(more, of={}, denied={})
         return other
 
     def with_entry(self, who, path):
@@ -572,7 +573,9 @@ class World:
     def owners(self, who, groups=None):
         """The entries that count for an account: its own, and those of its groups."""
         if groups is None:
-            groups = [name for name, users in self.groups.items() if who in users]
+            if who not in self.of:
+                self.of[who] = [name for name, users in self.groups.items() if who in users]
+            groups = self.of[who]
         return {("token" if token_of(who) else "user", who)}, {("group", name) for name in groups}
 
     def roles_on(self, who, path, groups=None):
@@ -685,22 +688,28 @@ class World:
 
     def is_denied(self, who, name):
         """Does this pool take all rights away from an account on what is in the pool?"""
-        token, path = token_of(who), f"/pool/{UNUSED if name is None else name}"
-        if token and self.is_denied(who[: -len(token) - 1], name):
-            return True
-        if token and not self.limited.get(who, True):
-            return False
-        return "NoAccess" in self.roles_on(who, path)
+        if (who, name) not in self.denied:
+            token, path = token_of(who), f"/pool/{UNUSED if name is None else name}"
+            denied = bool(token) and self.is_denied(who[: -len(token) - 1], name)
+            if not token or self.limited.get(who, True):
+                denied = denied or "NoAccess" in self.roles_on(who, path)
+            self.denied[who, name] = denied
+        return self.denied[who, name]
 
     def denying(self, who, path):
         """The pools that would take rights on this path away, if it is in one of them."""
-        others = self.maybe_in.get(path)
-        if not others:
+        others = self.maybe_in.get(path, ())
+        mine = self.privs(who, path).keys() if others else ()
+        if not mine:
             return []
-        mine = self.privs(who, path).keys()
-        # A storage may be in several pools, but a guest is only in one of them.
-        known = set() if path.startswith("/vms/") else self.pools_of(path)
-        return [name for name in others if mine - self.privs(who, path, {*known, name}).keys()]
+        # A guest is only in one pool, so another one would be there instead of the one it knows.
+        instead = path.startswith("/vms/") and self.pools_of(path)
+        return [
+            name
+            for name in others
+            if self.is_denied(who, name)
+            or instead and mine - self.privs(who, path, {name}).keys()
+        ]
 
     def fits(self, who, rights):
         """Does this give the same answers as the server for the account itself?
@@ -1178,6 +1187,7 @@ def full_control(api, user, rights, version):
 # was since it changed the roles.
 State = collections.namedtuple("State", "world who no_password did needs only since")
 TRIES = 600  # how many changes it tries
+FEW = 4  # of so many groups, it tries every combination
 RESULTS = 200  # and for how many of the results it looks at all guests and backups
 SHOWN = 5  # how many changes it describes that give rights on something it may not list now
 
@@ -1191,9 +1201,20 @@ def named(what, names):
 def some_of(names):
     """Some of these at once: every combination of a few, or else one of them or all."""
     names = sorted(names)
-    sizes = range(1, len(names) + 1) if len(names) < 5 else (1, len(names))
+    sizes = range(1, len(names) + 1) if len(names) <= FEW else (1, len(names))
     for size in sizes:
         yield from itertools.combinations(names, size)
+
+
+# What the server asks for on such a path. Pools pass on all that they have.
+ASKED = {"vms": "VM Sys", "storage": "Datastore", "sdn": "SDN", "mapping": "Mapping",
+         "nodes": "Sys", "access": "User Group Realm Sys"}
+
+
+def asked(path, privilege):
+    """Is there anything that needs this privilege on this path?"""
+    kinds = ASKED.get(path.split("/")[1])
+    return not kinds or privilege.split(".")[0] in ("Permissions", *kinds.split())
 
 
 class Climb:
@@ -1218,6 +1239,46 @@ class Climb:
         self.strong = {name for kind, name in owners if kind == "group"}
         self.users = {name for kind, name in owners if kind == "user"}
         self.hidden = world.hidden(user)
+        self.cut = False  # did it leave out some combination of groups?
+
+    def mixes(self, world, names, account=None):
+        """Which of these groups an account can be in at once, as far as it matters.
+
+        Most groups only add something, so the more the better. But a permission also hides those
+        on the paths above it, and NoAccess takes everything away.
+        """
+        names = sorted(names)
+        if len(names) <= FEW:
+            return list(some_of(names))
+        now = {name for name, users in world.groups.items() if account in users}
+        others = {("user", account), *(("group", name) for name in now | set(names))}
+
+        def hides(path, roles, above):
+            """Is there a privilege above that these roles do not have?"""
+            here, there = (
+                {name for role in some for name in world.roles.get(role, ()) if asked(path, name)}
+                for some in (roles, above)
+            )
+            return not there <= here
+
+        def takes_away(name):
+            for path, entries in world.acl.items():
+                roles = entries.get(("group", name))
+                if roles and "NoAccess" in roles:
+                    return True
+                parts = path.split("/")
+                for end in range(1, len(parts)) if roles and path != "/" else ():
+                    above = world.acl.get("/".join(parts[:end]) or "/", {})
+                    if any(hides(path, roles, above[owner]) for owner in others & set(above)):
+                        return True
+            return False
+
+        odd = [name for name in names if takes_away(name)]
+        self.cut = self.cut or len(odd) > FEW
+        rest = [name for name in names if name not in odd]
+        chosen = [(name,) for name in names]
+        chosen += [tuple(sorted([*rest, *some])) for some in [(), *some_of(odd)] if rest or some]
+        return list(dict.fromkeys(chosen))
 
     def next(self, state, did, *needs, only=None, since=None, **new):
         """The state after one more change."""
@@ -1311,11 +1372,12 @@ class Climb:
 
         if me != "root@pam" and over(me):
             now = {name for name in world.groups if me in world.groups[name]}
-            for chosen in some_of(useful - now):
+            for chosen in self.mixes(world, useful - now, me):
                 needs = [over(me), *(editable[name] for name in chosen)]
                 did = f"add {me} to {named('group', chosen)}"
                 yield self.next(state, did, *needs, world=with_groups(me, chosen))
-            for did, needs, after in filter(None, (moved(me, c) for c in [(), *some_of(useful)])):
+            mixes = [(), *self.mixes(world, useful, me)]
+            for did, needs, after in filter(None, (moved(me, chosen) for chosen in mixes)):
                 yield self.next(state, did, *needs, world=after)
 
         passwords = {}  # the realms with passwords of their own in which it may change users
@@ -1325,7 +1387,7 @@ class Climb:
                 passwords[realm] = right
         for realm, right in itertools.islice(passwords.items(), 1):
             new = f"new-{random.randrange(10**9)}@{realm}"
-            for chosen in some_of(useful):
+            for chosen in self.mixes(world, useful):
                 needs = [*(editable[name] for name in chosen), right]
                 did = f"create a new user in {named('group', chosen)}"
                 after = with_groups(new, chosen)
@@ -1345,7 +1407,8 @@ class Climb:
             if name not in (me, "root@pam") and moved(name, ()):  # a group may hold it back
                 did, needs, after = moved(name, ())
                 befores.append(self.next(state, did, *needs, world=after))
-            for chosen in some_of(useful) if name not in (me, "root@pam") and not passwords else ():
+            joins = name not in (me, "root@pam") and not passwords
+            for chosen in self.mixes(world, useful, name) if joins else ():
                 needs = [right, *(editable[group] for group in chosen)]
                 did = f"add {name} to {named('group', chosen)}"
                 befores.append(self.next(state, did, *needs, world=with_groups(name, chosen)))
@@ -1382,7 +1445,7 @@ class Climb:
             if realm not in self.passwords.kinds:
                 did = f"add the realm {realm} with an OpenID provider of its own"
             new = f"new-{random.randrange(10**9)}@{realm}"
-            for chosen in some_of(names):
+            for chosen in self.mixes(world, names):
                 yield self.next(
                     state,
                     f"{did} and log in as a new user in {named('group', chosen)}",
@@ -1450,29 +1513,41 @@ class Climb:
         first = self.rights_of(self.start)
         seen, full, found = [(self.start, first)], [], []
 
-        def beaten(mine, others):
-            """Does one of these have the same rights or more?"""
-            return any(all(old.get(key, -1) >= mine[key] for key in mine) for old in others)
+        def keeps(acl, other):
+            """Are all entries of the other acl still in this one?"""
+            return acl is other or all(
+                roles.items() <= acl.get(path, {}).get(owner, {}).items()
+                for path, entries in other.items()
+                if entries is not acl.get(path)
+                for owner, roles in entries.items()
+            )
+
+        def beaten(mine, acl, others):
+            """Does one of these have the same rights or more, and did not take away more?"""
+            return any(
+                all(old.get(key, -1) >= mine[key] for key in mine) and keeps(rest, acl)
+                for old, rest in others
+            )
 
         def go_on(briefly):
             """Try what comes next, also after what this adds. False if there was too much."""
             look = self.relevant if briefly else dict
-            tries, known = 0, [look(mine) for _, mine in seen]
+            tries, known = 0, [(look(mine), state.world.acl) for state, mine in seen]
             for number, (state, mine) in enumerate(seen):
                 if ("/", "Permissions.Modify") in mine:
                     continue
                 others = known[:number] + known[number + 1 :] if briefly else ()
-                if beaten(known[number], others):
+                if beaten(*known[number], others):
                     continue
                 for new in self.steps(state):
                     tries += 1
                     if tries > TRIES:
                         return False
                     then = self.rights_of(new)
-                    if beaten(look(then), known):
+                    if beaten(look(then), new.world.acl, known):
                         continue
                     seen.append((new, then))
-                    known.append(look(then))
+                    known.append((look(then), new.world.acl))
                     if ("/", "Permissions.Modify") in then:
                         full.append(new)
                         if not new.only:
@@ -1487,24 +1562,16 @@ class Climb:
         # A few groups can be mixed in many ways. If these are too many, it only goes on from the
         # states that no other one beats.
         done = go_on(False) or go_on(True)
-        return full, found, not done
+        return full, found, self.cut or not done
 
-    # The privileges that the server asks for on such a path. Pools pass on all of theirs.
-    ASKED = {"vms": "VM Sys", "storage": "Datastore", "sdn": "SDN", "mapping": "Mapping",
-             "nodes": "Sys", "access": "User Group Realm Sys"}
-
-    @classmethod
-    def relevant(cls, found):
+    @staticmethod
+    def relevant(found):
         """The same rights without those that nobody asks for on this path."""
-        asked = {f"/{top}": (*names.split(), "Permissions") for top, names in cls.ASKED.items()}
-
-        def counts(key):
-            if not isinstance(key, tuple) or "." not in key[1]:
-                return True
-            names = asked.get("/" + key[0].split("/")[1])
-            return not names or key[1].split(".")[0] in names
-
-        return {key: stays for key, stays in found.items() if counts(key)}
+        return {
+            key: stays
+            for key, stays in found.items()
+            if not isinstance(key, tuple) or "." not in key[1] or asked(*key)
+        }
 
     @classmethod
     def before(cls, state):
@@ -1777,25 +1844,39 @@ def image_for(storages, node):
 # ----------------------------------------------------------------------- guests
 
 
+def parts_of(setting, first=""):
+    """The parts of a setting such as "local:iso/x.iso,media=cdrom". They can be in any order.
+
+    One of them can stand there without its name, which is the one in first.
+    """
+    parts = {}
+    for part in str(setting).split(","):
+        name, named, value = part.partition("=")
+        parts.setdefault(name if named else first, value if named else part)
+    return parts
+
+
+def file_of(value):
+    """The volume, folder or device in the setting of a disk or drive."""
+    parts = parts_of(value)
+    return next((parts[name] for name in ("file", "volume", "") if name in parts), "")
+
+
 def is_on(setting):
     """Read a Proxmox setting such as "1", "enabled=1,type=virtio" or "0"."""
-    for part in str(setting or "0").split(","):
-        name, _, value = part.rpartition("=")
-        if name in ("", "enabled"):
-            return value.lower() in ("1", "on", "yes", "true")
-    return False
+    return parts_of(setting, "enabled").get("enabled", "0").lower() in ("1", "on", "yes", "true")
 
 
 def is_cloud_init(value):
     """Is this the drive with the settings for cloud-init? Proxmox VE goes by the name too."""
-    volume = str(value).partition(",")[0]
     kinds = r"raw|qcow2?|qed|vmdk|cloop"
-    return bool(re.search(rf"[:/](vm-\d+-)?cloudinit(\.({kinds}))?$", volume))
+    return bool(re.search(rf"[:/](vm-\d+-)?cloudinit(\.({kinds}))?$", file_of(value)))
 
 
 def is_cd(value):
     """Is this drive a CD drive? The one for cloud-init does not count."""
-    return "media=cdrom" in str(value).split(",")[1:] and not is_cloud_init(value)
+    empty = file_of(value) in ("none", "cdrom")
+    return empty or parts_of(value).get("media") == "cdrom" and not is_cloud_init(value)
 
 
 def starts_from_cd(config):
@@ -1998,7 +2079,7 @@ def networks(config):
     """The name of every bridge or network that the guest uses, with its VLANs."""
     for name, value in sorted(config.items()):
         if re.fullmatch(r"net\d+", name):
-            parts = dict(part.partition("=")[::2] for part in str(value).split(","))
+            parts = parts_of(value)
             yield parts.get("bridge"), parts.get("tag"), parts.get("trunks")
 
 
@@ -2012,7 +2093,7 @@ def vlans(text):
 def has_folder(config):
     """True if a container uses a folder of the node, which only root may restore."""
     return any(
-        re.match(r"mp\d", name) and re.match(r"(volume=)?/", str(value))
+        re.match(r"mp\d", name) and file_of(value).startswith("/")
         for name, value in config.items()
     )
 
@@ -2020,7 +2101,7 @@ def has_folder(config):
 def left_out(config):
     """The disks and folders of a guest that are not in its backups."""
     for name, value in sorted(config.items()):
-        parts = dict(part.rpartition("=")[::2] for part in str(value).split(","))
+        parts = parts_of(value)
         if re.fullmatch(r"mp\d+", name) and not is_on(parts.get("backup")):
             yield name
         if re.fullmatch(DRIVE, name) and parts.get("media") != "cdrom":
@@ -2048,8 +2129,8 @@ def is_base(volume):
 
 def volume_in(value):
     """The volume in a setting like "local:100/vm-100-disk-0.raw,size=8G", or None."""
-    found = re.match(r"(?:file=|volume=)?([^:/,]+:[^,]+)", str(value))
-    return found and found[1]
+    file = file_of(value)
+    return file if re.match("[^:/]+:.", file) else None
 
 
 def disks_in(guest, config):
@@ -2060,7 +2141,7 @@ def disks_in(guest, config):
     first, found = boot[1] if boot else "rootfs", []
     for name, value in config.items():
         volume, idle = volume_in(value), bool(re.fullmatch(r"unused\d+", name))
-        is_disk = "media=cdrom" not in str(value).split(",")
+        is_disk = parts_of(value).get("media") != "cdrom"
         if volume and (idle or re.fullmatch(names, name)) and is_disk:
             found.append(Disk(name, volume, node, kind, idle))
     return sorted(found, key=lambda disk: (disk.idle, disk.name != first, disk.name))
@@ -2438,20 +2519,19 @@ class Guests:
             kind = re.fullmatch(r"(usb|hostpci|virtiofs|rng)\d+", name)
             if not kind:
                 continue
-            parts = dict(part.rpartition("=")[::2] for part in str(value).split(","))
-            first = parts.get("")  # the one value that may stand without its name
+            parts = parts_of(value, {"rng": "source", "virtiofs": "dirid"}.get(kind[1], "host"))
             path = other = device = None
             if kind[1] == "usb":
                 other = "spice"
-                if parts.get("host", first or "").lower() == other:
+                if parts.get("host", "").lower() == other:
                     continue
             if kind[1] == "rng":
                 other = "/dev/urandom"
-                if parts.get("source", first) != "/dev/hwrng":
+                if parts.get("source") != "/dev/hwrng":
                     continue
                 path = "/mapping/hwrng"
             elif kind[1] == "virtiofs":
-                device = "dir", parts.get("dirid", first)
+                device = "dir", parts.get("dirid")
             elif "mapping" in parts:
                 device = "usb" if kind[1] == "usb" else "pci", parts["mapping"]
             if device:
@@ -2562,14 +2642,14 @@ class Guests:
             return None, None
         if any(
             re.match(r"(mp|rootfs|scsi|sata|ide|virtio)\d*$", name)
-            and re.match(r"(volume=|file=)?/", str(value))
+            and file_of(value).startswith("/")
             for name, value in config.items()
         ):
             return None, None
         clone = ["VM.Clone"]
-        model = re.match(r"(?:cputype=)?custom-([^,]+)", str(config.get("cpu")))
-        if model and version.has(CPU_HAS_A_RIGHT) is not False:
-            path = f"/mapping/cpu/{model[1]}"
+        model = parts_of(config.get("cpu", ""), "cputype").get("cputype", "")
+        if model.startswith("custom-") and version.has(CPU_HAS_A_RIGHT) is not False:
+            path = "/mapping/cpu/" + model.partition("-")[2]
             right = held(self.rights.ask(path), "Mapping.Use", path)
             if right or version.has(CPU_HAS_A_RIGHT):
                 clone.append(right)
@@ -2581,7 +2661,7 @@ class Guests:
             space = set() if self.rights.unsure(path) else self.rights.ask(path)
             clone.append(held(space, "Datastore.AllocateSpace", path))
         if any(
-            re.fullmatch(DRIVE, name) and re.match(r"(file=)?cdrom(,|$)", str(value))
+            re.fullmatch(DRIVE, name) and file_of(value) == "cdrom"
             for name, value in config.items()
         ):
             clone.append(held(self.rights.ask("/"), "Sys.Console", "/"))  # the real drive
@@ -2983,7 +3063,7 @@ class Guests:
         for name, value in config.items():
             value = str(value)
             if re.fullmatch(r"(usb|hostpci|virtiofs|serial)\d+", name):
-                if not re.match("socket|(host=)?spice", value):
+                if parts_of(value, "host").get("host", "").lower() not in ("socket", "spice"):
                     return []
             # The other side only takes what a token may set there.
             if re.fullmatch(ONLY_ROOT_SETS[kind], name):
@@ -2994,9 +3074,9 @@ class Guests:
                 return []
             if re.fullmatch(r"(mp|unused|scsi|sata|ide|virtio)\d+|rootfs", name):
                 # A clone that shares its disk with a template has the name of both.
-                if re.match(r"(volume=|file=)?(/|cdrom(,|$))|.*base(vol)?-\d+-[^/,]+/", value):
+                if re.match(r"/|cdrom$|.*base(vol)?-\d+-[^/]+/", file_of(value)):
                     return []
-                if is_cd(value) and not value.startswith("none"):
+                if is_cd(value) and file_of(value) != "none":
                     needs.append("VM.Config.CDROM")  # to take out the CD first
         rule = STRICTER[kind]
         if version.has(rule) is not False:
@@ -3157,7 +3237,13 @@ class Guests:
             least = min(map(rank, ways), default=(4, 0))
             if moved or least == (0, 0):
                 break
-            ways += [step for step in more() if rank(step) < least]
+            # One that is no better can still work where the others do not.
+            known = {step.get("only") for step in ways}
+            ways += [
+                step
+                for step in more()
+                if rank(step) < least or rank(step) == least and step.get("only") not in known
+            ]
         looks = [name for name in ("Sys.Audit", "Sys.Modify") if name in mine]
         if running and kind == "qemu" and not ways and looks and version >= (9,):
             if "Sys.Modify" in self.rights.ask("/"):

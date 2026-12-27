@@ -2108,6 +2108,64 @@ class Guests(unittest.TestCase):
             report = quenvelt.examine(Fake(rights, answers=answers), "bob@pve")
             self.assertEqual(len(report["guests"][0]["ways"]), count, (kind, right, version))
 
+    def test_the_order_in_a_setting(self):
+        """The parts can be in any order, and one of them does not need its name."""
+        def orders(name, *parts):
+            for first in (f"{name}={parts[0]}", parts[0]):
+                yield from map(",".join, itertools.permutations([first, *parts[1:]]))
+
+        copy = {"new": ["VM.Allocate", "VM.PowerMgmt", "VM.Console", "VM.Config.Options"],
+                "guest": {"status": "stopped"}}
+        folder = "disks:base-9-disk-0/vm-100-disk-0"
+        for kind, name, default, parts, clones in (
+            ("qemu", "cpu", "cputype", ("custom-x", "hidden=1", "flags=+aes"), False),
+            ("qemu", "cpu", "cputype", ("host", "hidden=1", "hv-vendor-id=custom"), True),
+            ("qemu", "ide2", "file", ("cdrom", "media=cdrom"), False),
+            ("qemu", "ide2", "file", ("none", "media=cdrom"), True),
+            ("qemu", "scsi1", "file", ("/dev/sdb", "size=8G", "ssd=1"), False),
+            ("qemu", "scsi1", "file", (folder, "size=8G", "ssd=1"), True),
+            ("qemu", "usb0", "host", ("spice", "usb3=1"), True),
+            ("qemu", "usb0", "host", ("1234:5678", "usb3=1"), False),
+            ("qemu", "virtiofs0", "dirid", ("share", "cache=auto"), False),
+            ("qemu", "rng0", "source", ("/dev/hwrng", "max_bytes=1"), False),
+            ("qemu", "rng0", "source", ("/dev/random", "max_bytes=1"), True),
+            ("lxc", "mp0", "volume", ("/srv", "mp=/srv", "ro=1"), False),
+            ("lxc", "mp0", "volume", ("disks:vm-100-disk-1", "mp=/srv", "backup=1"), True),
+        ):
+            for value in orders(default, *parts):
+                config = {"ostype": "l26" if kind == "qemu" else "debian", name: value}
+                found = self.copy(["VM.Clone"], config, kind, **copy)
+                self.assertEqual(len(found), int(clones), value)
+        for value in orders("file", "disks:vm-100-disk-0", "size=8G", "ssd=1"):
+            self.assertEqual(quenvelt.volume_in(value), "disks:vm-100-disk-0")
+        for value in orders("file", "local:iso/x.iso", "media=cdrom", "size=8G"):
+            self.assertTrue(quenvelt.is_cd(value))
+            self.assertTrue(quenvelt.starts_from_cd({"boot": "order=ide2;scsi0", "ide2": value}))
+        for value in orders("file", "disks:vm-100-cloudinit", "media=cdrom"):
+            self.assertTrue(quenvelt.is_cloud_init(value) and not quenvelt.is_cd(value))
+        for value in ("none", "cdrom", "file=none"):  # these do not have to say it
+            self.assertTrue(quenvelt.is_cd(value))
+        for value in orders("enabled", "1", "fstrim_cloned_disks=0", "type=virtio"):
+            self.assertTrue(quenvelt.is_on(value))
+        for value in orders("enabled", "0", "fstrim_cloned_disks=1", "type=virtio"):
+            self.assertFalse(quenvelt.is_on(value))
+        self.assertFalse(quenvelt.is_on("type=virtio"))
+
+    def test_a_way_does_not_hide_one_that_is_as_good(self):
+        """Each of these depends on something else, so the other one may still work."""
+        paths = {"/pool/mine": [ADMIN, "Pool.Allocate", "Pool.Audit"]}
+        mine = ["VM.Audit", "VM.Console", "VM.PowerMgmt", "VM.Allocate"]
+        answers = {"/pools": [{"poolid": "mine"}],
+                   "/pools?mine": [{"poolid": "mine", "members": []}]}
+        found = self.ways(mine, {"ostype": "l26"}, paths=paths, **answers)
+        menu = "if neither its boot menu nor its disk has a password"
+        self.assertEqual([step["only"] for step in found], [menu, "if it is in no other pool"])
+        answers["inherited"] = {"/pool": ["Pool.Audit"]}  # so it knows the pool of the guest
+        found = self.ways(mine, {"ostype": "l26"}, paths=paths, **answers)
+        self.assertEqual([step.get("only") for step in found], [menu, None])
+        found = self.ways([*mine, ADMIN], {"ostype": "l26"}, paths=paths, **answers)
+        self.assertNotIn("pool", " ".join(how(found)))  # there is one that is sure
+
     def test_a_cpu_model_of_the_cluster(self):
         new = ["VM.Allocate", "VM.PowerMgmt", AGENT_RIGHT]
         use = {"/mapping/cpu/fast": ["Mapping.Use"]}
@@ -3703,7 +3761,7 @@ class Guests(unittest.TestCase):
         """An entry for a pool stays when the pool is deleted."""
         config, privs = {"ostype": "l26"}, ["VM.Allocate", "VM.Console", "VM.PowerMgmt"]
         given = {"stores": [BACKUPS, DISKS], "guest": {"status": "stopped"}}
-        for audit, count in (("Pool.Audit", 0), ("VM.Audit", 1)):
+        for audit, count in (("Pool.Audit", 0), ("VM.Audit", 2)):  # as a copy or over itself
             paths = {**self.PATHS, "/pool/gone": [*privs, audit]}
             listed = {"/pools": []}
             found = self.ways(["VM.Backup"], config, paths=paths, **given, **listed)
@@ -6556,6 +6614,60 @@ class Changes(unittest.TestCase):
         text = quenvelt.show(report)
         self.assertIn("Guests it can take over: at least 7 of 60", text)
         self.assertIn("Backups it can delete: at least 0 of 0", text)
+
+    def test_mixes_of_many_groups(self):
+        """It cannot try all, but it knows which of them take something away."""
+        def world(count, *acl):
+            groups = {f"g{number}": set() for number in range(count)}
+            fake = self.cluster(*acl, groups=groups, roles=roles)
+            return quenvelt.read_world(fake, "bob@pve", quenvelt.Rights(fake)), sorted(groups)
+
+        def mixes(count, *acl, me="bob@pve"):
+            known, names = world(count, *acl)
+            climb = quenvelt.Climb(Fake({}), "bob@pve", known, quenvelt.Release("9.3.1"))
+            return climb.mixes(known, names, me), climb.cut
+
+        roles = {"Con": ["VM.Audit", "VM.Console"], "Net": ["SDN.Use"], "Pow": ["VM.PowerMgmt"]}
+        names = tuple(f"g{number}" for number in range(6))
+        single = [(name,) for name in names]
+        found, cut = mixes(4)
+        self.assertEqual((len(found), cut), (15, False))
+        self.assertEqual(mixes(6), ([*single, names], False))
+        self.assertEqual(mixes(6, entry("g1", "Con", "/vms/100"), entry("g2", "Con", "/vms"))[0],
+                         [*single, names])
+        without = [*single, names[:1] + names[2:], names]
+        for acl in ([entry("g1", "NoAccess", "/storage")],
+                    [entry("g1", "Pow", "/vms/100"), entry("g2", "Con", "/vms")],
+                    [entry("g1", "Pow", "/vms/100"), entry("g2", "Con", "/")],
+                    [entry("g1", "Pow", "/vms/100"), entry("bob@pve", "Con", "/vms")],
+                    [entry("g1", "Net", "/vms/100"), entry("g1", "Con", "/vms")]):
+            self.assertCountEqual(mixes(6, *acl)[0], without)
+        # Nobody asks for this privilege there, and the entry of bob does not count for others.
+        acl = [entry("g1", "Pow", "/vms/100"), entry("g2", "Net", "/vms")]
+        self.assertEqual(len(mixes(6, *acl)[0]), 7)
+        acl = [entry("g1", "Pow", "/vms/100"), entry("bob@pve", "Con", "/vms")]
+        self.assertEqual(len(mixes(6, *acl, me=None)[0]), 7)
+        denied = [entry(name, "NoAccess", "/storage") for name in names[:5]]
+        self.assertFalse(mixes(6, *denied[:4])[1])
+        self.assertTrue(mixes(6, *denied)[1])  # so it says that there may be more
+        # Two of six are needed, and a third one takes the rights away.
+        acl = [entry("g0", "Con", "/vms/100"), entry("g3", "Pow", "/vms/100"),
+               entry("g5", "NoAccess", "/vms/100")]
+        report = self.cluster(*acl, groups={name: set() for name in names}, roles=roles,
+                              **{"/nodes/one/qemu/100/config": {"ostype": "l26"}}).examine()
+        self.assertEqual(report["unknown"], [])
+        self.assertIn("VM.PowerMgmt", report["guests"][0]["ways"][0]["needs"])
+
+    def test_a_guest_that_may_be_in_one_of_two_pools(self):
+        """Both explain its rights of now. A group has more in only one of them."""
+        acl = [entry("bob@pve", "See", "/pool/a"), entry("bob@pve", "See", "/pool/b"),
+               entry("ops", "Agent", "/pool/a/x"), entry("new", "Agent", "/pool/a")]
+        for pool, where in ((acl[0], "a"), (acl[1], "b")):
+            found = self.ways(*acl, groups={"ops": set(), "new": set()}, pools={
+                where: ["/vms/100"]})
+            self.assertEqual([step["only"] for step in found], [
+                "if it is not in the pool b and if the agent runs in the guest and allows it"])
+            self.assertTrue(how(found)[0].startswith('create a new user in the group "new"'), pool)
 
     def test_a_number_with_backups_of_both_kinds(self):
         """Each of them is a guest of its own that somebody deleted."""
