@@ -9,6 +9,7 @@ over, and which backups can it delete. It only reads and changes nothing.
 """
 
 import argparse
+import errno
 import getpass
 import hashlib
 import http.client
@@ -237,9 +238,10 @@ class Rights:
     def __init__(self, api):
         self.api = api
         own = api.get("/access/permissions")  # the value of a right says if it is propagated
-        self.stays = {
-            path for path, privs in own.items() if str(privs.get("Permissions.Modify", 1)) == "0"
-        }
+        self.stays = {}  # what it has on a path, but not below
+        for path, privs in own.items():
+            names = ["Permissions.Modify"] + ["Sys.Modify"] * (path == "/access")
+            self.stays[path] = {name for name in names if str(privs.get(name, 1)) == "0"}
         self.known = {path: set(privs) for path, privs in own.items()}
         self.entries = dict(self.known)  # known gets more with every question
         self.inherited = {}
@@ -249,11 +251,11 @@ class Rights:
             answer = self.api.get("/access/permissions", path=path)
             self.known[path] = set(answer.get(path) or {})
             # Whoever may change the entries above can make one that is propagated down to here.
+            # With Sys.Modify on /access, it can give itself this right first.
             above = path.rpartition("/")[0]
             while above and above not in self.entries:
                 above = above.rpartition("/")[0]
-            if above in self.stays:
-                self.known[path].add("Permissions.Modify")
+            self.known[path] |= self.stays.get(above, set())
         return self.known[path]
 
     def on(self, kind, name):
@@ -332,9 +334,43 @@ def full_control(api, user, rights, version):
 
     token = token_of(user)
     me = user[: -len(token) - 1] if token else user
-    top = "/access/groups"
     sees = "Sys.Audit" in rights.ask("/access")
     acl = api.get("/access/acl") if sees else []
+    limited = False  # a limited token does not get the new rights of its user
+    if token:
+        try:
+            info = api.get(f"/access/users/{quote(me)}/token/{quote(token)}")
+            limited = is_on(info.get("privsep", 1))
+        except Refused:  # it may not even look at itself, but only a limited one needs entries
+            entries = [entry for entry in acl if entry["type"] == "token" and entry["ugid"] == user]
+            limited = bool(entries or not sees)
+
+    # Whoever may change roles can put every right into all but the built-in ones.
+    editor = held(rights.ask("/access"), "Sys.Modify", "/access")
+    roles = {role["roleid"]: role for role in api.get("/access/roles")} if editor or sees else {}
+
+    def privs_of(name):
+        return set((roles.get(name, {}).get("privs") or "").split(",")) - {""}
+
+    def is_special(name):
+        return name not in roles or is_on(roles[name].get("special"))
+
+    def can_grow(mine, limited=False):
+        """True if some of these rights come from a role that is not a built-in one."""
+        if limited:  # it has what two roles have in common, and only this is in no built-in one
+            return "Sys.Modify" in mine
+        special = [privs_of(name) for name in roles if is_special(name)]
+        return bool(mine.difference(*(privs for privs in special if privs <= mine)))
+
+    if editor and can_grow(rights.ask("/"), limited):
+        return [way("put every right into its own role on /, which is not built in", editor)], maybe
+
+    def can(path, privilege):
+        """The privilege that lets it use this one on a path."""
+        mine = rights.ask(path)
+        return held(mine, privilege, path) or (editor if can_grow(mine, limited) else None)
+
+    top = "/access/groups"
     groups = {
         group["groupid"]: (group.get("users") or "").split(",") for group in api.get(top)
     }
@@ -347,14 +383,17 @@ def full_control(api, user, rights, version):
     if me in accounts:  # an account sees its own groups, but a token does not
         for name in filter(None, (accounts[me].get("groups") or "").split(",")):
             groups.setdefault(name, []).append(me)
-    everyone = held(rights.ask(top), "User.Modify", top)
+    everyone = can(top, "User.Modify")
     editable = {}
     for name in sorted(groups):
-        right = everyone or held(rights.ask(f"{top}/{name}"), "User.Modify", f"{top}/{name}")
+        right = everyone or can(f"{top}/{name}", "User.Modify")
         if right:
             editable[name] = right
     if not everyone and not editable:
         return [], maybe
+
+    def rights_of(account, path):
+        return set(api.get("/access/permissions", userid=account, path=path).get(path) or {})
 
     def over(account):
         """The privilege that lets it change this user."""
@@ -377,29 +416,34 @@ def full_control(api, user, rights, version):
         if version < FOREIGN_TOKENS_REFUSED:
             maybe["tokens"].append("root@pam")
 
-    limited = False  # a limited token does not get the new rights of its user
-    if token:
-        try:
-            info = api.get(f"/access/users/{quote(me)}/token/{quote(token)}")
-        except Refused:  # it may not even look at itself
-            info = {}
-        limited = bool(int(info.get("privsep", 1)))
     realms = {}  # the realms with passwords of their own in which it may change users
     for realm in api.get("/access/domains"):
         path = f"/access/realm/{realm['realm']}"
-        right = held(rights.ask(path), "Realm.AllocateUser", path)
+        right = can(path, "Realm.AllocateUser")
         if realm.get("type") == "pve" and right:
             realms[realm["realm"]] = right
 
-    strong, nothing, held_back, own, blocked = set(), set(), False, [], False
+    strong, growing, nothing, held_back, own, blocked = set(), {}, set(), False, [], False
+    # Groups whose members may change roles. An entry on /access beats the one on /.
+    replaced = {(entry["type"], entry["ugid"]) for entry in acl if entry["path"] == "/access"}
+    changing = {
+        entry["ugid"]
+        for entry in acl
+        if entry["type"] == "group" and held(privs_of(entry["roleid"]), "Sys.Modify")
+        if entry["path"] == "/access"
+        or (entry["path"] == "/" and is_on(entry.get("propagate")))
+        and ("group", entry["ugid"]) not in replaced
+    }
     if sees:
-        roles = {r["roleid"]: (r.get("privs") or "").split(",") for r in api.get("/access/roles")}
         for entry in acl:
             if entry["path"] != "/":
                 continue
-            every = "Permissions.Modify" in roles.get(entry["roleid"], [])
+            every = "Permissions.Modify" in privs_of(entry["roleid"])
             if entry["type"] == "group" and every:
                 strong.add(entry["ugid"])
+            elif entry["type"] == "group" and not is_special(entry["roleid"]):
+                if editor or entry["ugid"] in changing:
+                    growing[entry["ugid"]] = entry["roleid"]
             if entry["type"] == "token" and entry["ugid"] == user:
                 own.append(every)
                 blocked = blocked or entry["roleid"] == "NoAccess"
@@ -410,6 +454,7 @@ def full_control(api, user, rights, version):
                 held_back = True
         # NoAccess beats all other roles that the groups of a user have on the same path.
         strong -= nothing
+        growing = {name: growing[name] for name in set(growing) - nothing - strong}
 
     ways = []
     # A limited token gains from its user if it has every right itself. Its secret then does
@@ -417,15 +462,20 @@ def full_control(api, user, rights, version):
     stuck = held_back or (limited and sees and (blocked or not any(own)))
     joins = over(me) and not stuck
     leaves = any(me in groups[name] for name in nothing)
+    # With an entry on /access it does not get Sys.Modify from a group that has it on /.
+    kept_out = ("user", me) in replaced or any(
+        kind == "group" and me in groups[name] for kind, name in replaced
+    )
     # A token may belong to a member of a group whose members it does not see.
     may_join = token and hidden & set(editable) and not stuck
     for name, right in editable.items():
         member = me in groups[name] and not leaves
+        useless = kept_out and name in growing and not editor
         # An entry of its own on / can beat a group that it is in. It then has some right there.
         beaten = not sees and realms and rights.ask("/")
-        if joins and member and not limited and not beaten:
+        if joins and member and not limited and not beaten and not useless:
             continue  # it has the rights of this group already
-        if joins and not member:
+        if joins and not member and not useless:
             how = f"move {me} from its groups to" if leaves else f"add {me} to"
             step = way(f'{how} the group "{name}"', right, over(me))
         elif realms:
@@ -433,11 +483,15 @@ def full_control(api, user, rights, version):
                 f'create a new user in the group "{name}"', right, next(iter(realms.values()))
             )
         else:
-            if may_join and not member and (name in strong or not sees):
+            if may_join and (name in strong or name in growing or not sees):
                 maybe["groups"].append(name)
             continue
         if name in strong:
             step["how"] += ", which can do everything"
+            ways.append(step)
+        elif name in growing:
+            step["how"] += f" and put every right into the role {growing[name]} of this group"
+            step["needs"] = list(dict.fromkeys([*step["needs"], *([editor] if editor else [])]))
             ways.append(step)
         elif not sees:
             maybe["groups"].append(name)
@@ -460,14 +514,21 @@ def full_control(api, user, rights, version):
             step = None
         else:
             continue
-        if sees and "Permissions.Modify" not in (
-            api.get("/access/permissions", userid=name, path="/").get("/") or {}
-        ):
-            continue
+        there = rights_of(name, "/") if sees else set()
+        grows = "Permissions.Modify" not in there
+        if sees and grows:
+            if not can_grow(there):
+                continue
+            if not editor and not held(rights_of(name, "/access"), "Sys.Modify"):
+                continue
         if step is None:
             maybe["tokens"].append(name)
         elif not sees:
             maybe["users"].append(name)
+        elif grows:
+            step["how"] += " and put every right into the role of this user on /"
+            step["needs"] = list(dict.fromkeys([*step["needs"], *([editor] if editor else [])]))
+            ways.append(step)
         else:
             step["how"] += ", who can do everything"
             ways.append(step)
@@ -1300,10 +1361,12 @@ class Guests:
             else:
                 cd = cd_for(self.storages, guest.get("node"))
                 found = vm_ways(mine, config, cd, self.version)
-            if guest.get("status") == "stopped" and "VM.PowerMgmt" not in mine:
-                for step in found:
+            for step in found if guest.get("status") == "stopped" else ():
+                if "VM.PowerMgmt" not in mine:
                     only = step.get("only", "").removesuffix(LATER).removesuffix(" and ")
                     step["only"] = also(only, "once somebody starts it")
+                elif "VM.PowerMgmt" not in step["needs"]:
+                    step["needs"].append("VM.PowerMgmt")
             ways += found
         saved = guest.get("saved", config)  # what the backup says, if it cannot see the guest
         sources = list(self.sources(guest, saved, mine))
@@ -1740,7 +1803,10 @@ def _run():
         sys.exit("quenvelt: " + "\n".join(map(clean, str(error).split("\n"))))
     except KeyboardInterrupt:
         sys.exit(130)
-    except BrokenPipeError:  # a program such as head has read enough
+    except OSError as error:
+        # A program such as head has read enough. Windows calls this an invalid argument.
+        if error.errno not in (errno.EPIPE, errno.EINVAL):
+            raise
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
 
 
