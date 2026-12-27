@@ -1178,7 +1178,18 @@ def commvault():
     same("commvault: 101 on 8 only", len(ways(r, 101)), 0 if NINE else 2)
     same("commvault: no console", c("POST", "/nodes/pve/lxc/200/termproxy")[0], 403)
     command = ["give it another start command, which runs as root, and restart it"] if NINE else []
-    same("commvault: containers on 9 only", (ways(r, 200), ways(r, 201)), (command, command))
+    # Only 200 has a backup. It needs no VM.Backup, because of Datastore.Allocate.
+    copy = ["restore its backup as a new guest and open that"] if NINE else []
+    same("commvault: containers on 9 only", (ways(r, 200), ways(r, 201)), (command + copy, command))
+    if NINE:
+        old = {"ostemplate": newest_backup(c, 200), "restore": 1, "storage": "disks", "unique": 1}
+        same("commvault: restores a copy", c.task("POST", "/nodes/pve/lxc", vmid=946, **old), "OK")
+        start = "/bin/sh -c 'id > /root/started; exec sleep 600'"
+        same("commvault: gives it a start command", c("PUT", "/nodes/pve/lxc/946/config", entrypoint=start)[0], 200)
+        same("commvault: starts the copy", c.task("POST", "/nodes/pve/lxc/946/status/start"), "OK")
+        time.sleep(5)
+        same("commvault: was root in the copy", "uid=0" in node("pct exec 946 -- cat /root/started", check=False), True)
+        node("pct stop 946; pct destroy 946", check=False)
     agrees("commvault", r, c)
 
 
@@ -1478,7 +1489,7 @@ def balancer():
     box = {"target_vmid": 930, "restart": 1, "timeout": 20, **given}
     if NINE:
         same("balancer: refused", c("POST", "/nodes/pve/lxc/200/remote_migrate", **box)[0], 403)
-        role("Balancer", "Datastore.Audit Sys.Audit VM.Audit VM.Migrate VM.Config.Disk")
+        node("pveum role modify Balancer --privs 'Datastore.Audit Sys.Audit VM.Audit VM.Migrate VM.Config.Disk'")
         r = look(*me)
         same("balancer: claimed with VM.Config.Disk", (ways(r, 200), ways(r, 101)[:1]), ([how], [how]))
         same("balancer: 100 has a password for cloud-init", ways(r, 100), [])
