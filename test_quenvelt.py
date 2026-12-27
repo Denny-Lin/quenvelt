@@ -6210,13 +6210,13 @@ class Disks(unittest.TestCase):
         """In a privileged one, it is the same user, so it does not matter whose files these are."""
         want = "attach its disk to guest 101{} and open it there"
         keep, since = " with idmap=passthrough", "with pve-container 6.1.6 or later"
-        able = "if root in guest 101 may open its files"
-        fits = f"{able}, or with the idmap that fits their owner"
+        able = "if the owner of its files is a user in guest 101"
+        fits = f"{able}, or with the idmap that fits this owner"
         for its, other, version, words, only in (
             (1, 1, "8.4.1", "", None), (0, 0, "8.4.1", "", None), (1, 0, "8.4.1", "", None),
             (0, 1, "8.4.1", None, None), (0, 1, "9.1.12", keep, None), (0, 1, "9.1.2", keep, since),
             (None, 1, "9.1.12", "", fits), (None, 0, "8.4.1", "", None),
-            (None, 1, "8.4.1", "", "if guest 100 is an unprivileged container"),
+            (None, 1, "8.4.1", "", able),
             (None, 0, "9.3.1", "", None), (1, None, "9.3.1", "", fits),
             (0, None, "9.3.1", "", fits), (0, None, "8.4.1", "", able),
             (None, None, "8.4.1", "", able),
@@ -6285,7 +6285,20 @@ class Disks(unittest.TestCase):
             "/cluster/resources": [guest(101, "lxc")], self.LISTED: [left],
             "/nodes/one/lxc/101/config": low})
         self.assertEqual(report["guests"][0]["ways"][0]["only"],
-                         "if guest 100 has the same lxc.idmap")
+                         "if the owner of its files is a user in guest 101")
+        # Neither does anybody know this for one that is not in use, whatever guest 100 has now.
+        volume = "disks:vm-100-disk-5"
+        idle = {**left, "volid": volume}
+        for its, other in ((one, one), (low, one), (one, low), ({}, one), (one, {})):
+            for version in ("8.4.1", "9.3.1"):
+                for config, listed in (({**its, "unused0": volume}, []), (its, [idle])):
+                    report = self.examine(rights, kinds=("lxc", "lxc"), version=version, **{
+                        "config": {"rootfs": "disks:vm-100-disk-0", **config},
+                        self.LISTED: listed, "/nodes/one/lxc/101/config": other})
+                    found = [step.get("only", "") for step in report["guests"][0]["ways"]
+                             if "unused0" in step["how"] or "disk-5" in step["how"]]
+                    self.assertEqual(["the owner of its files" in only for only in found],
+                                     [other != {}], (its, other, version, listed))
 
     def test_the_users_after_an_older_state(self):
         """The way into the other container can bring back older settings, also its users."""

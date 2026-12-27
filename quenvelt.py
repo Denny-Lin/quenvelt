@@ -2491,7 +2491,7 @@ def disks_in(guest, config):
         volume, idle = volume_in(value), bool(re.fullmatch(r"unused\d+", name))
         is_disk = parts_of(value).get("media") != "cdrom"
         if volume and (idle or re.fullmatch(names, name)) and is_disk:
-            root = root_of(guest.get("users"), value) if kind == "lxc" else None
+            root = root_of(guest.get("users"), value) if kind == "lxc" and not idle else None
             found.append(Disk(name, volume, node, kind, idle, root))
     return sorted(found, key=lambda disk: (disk.idle, disk.name != first, disk.name))
 
@@ -4152,11 +4152,8 @@ class Guests:
                     words = re.split("[:/]", volume)[-1]
                     if not storage["shared"] and len(self.nodes.names) > 1:
                         words += f" on node {node}"
-                    root = None
-                    if kind == "lxc" and number in configs:
-                        root = root_of(users_of(configs[number]), "")
                     found.setdefault(number, []).append(
-                        Disk(words, volume, node, kind, number in configs, root)
+                        Disk(words, volume, node, kind, number in configs)
                     )
         return found
 
@@ -4395,16 +4392,13 @@ class Guests:
         """
         if machine.kind == "qemu" or machine.users == ():
             return True, "", None
-        version, users = self.release(machine.node), machine.users
+        users, version = machine.users, self.release(machine.node)
         old, since = version.has(KEEPS_OWNERS) is False, version.since(KEEPS_OWNERS)
-        if disk.root is None or users is None:  # it may not read the settings of one of them
-            if old and users is not None:
-                same = "has the same lxc.idmap"
-                if users == USERS:
-                    same = "is an unprivileged container"
-                return True, "", f"if guest {guest['vmid']} {same}"
-            able = f"if root in {machine.name} may open its files"
-            return True, "", able if old else f"{able}, or with the idmap that fits their owner"
+        # It may not read the settings of one of them, or the disk is not in use. That one can come
+        # from a time when the guest had others, or from another guest with the same number.
+        if disk.root is None or users is None:
+            able = f"if the owner of its files is a user in {machine.name}"
+            return True, "", able if old else f"{able}, or with the idmap that fits this owner"
         if all(
             any(name == kind and there <= root < there + count for name, _, there, count in users)
             for kind, root in zip("ug", disk.root)
