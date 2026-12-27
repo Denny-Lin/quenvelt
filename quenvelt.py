@@ -9,7 +9,7 @@ over, and which backups can it delete. It only reads and changes nothing.
 """
 
 # This version has known gaps, marked with "Known gap" below. They are left out on purpose for now,
-# so if it finds nothing, that is no proof that there is nothing. See Status in the README.
+# so if it finds nothing, that is no proof that there is nothing. See docs/ways.md.
 
 import argparse
 import collections
@@ -929,6 +929,13 @@ def trouble(step):
     if on_others(only):
         return 2
     return int(any(name in only for name in (KNOWS_BACKUP, KNOWS_OTHER, KNOWS_POOL)))
+
+
+def without(step, condition):
+    """The same way without this condition at its end."""
+    left = step.get("only", "").removesuffix(condition).removesuffix(" and ")
+    step = {name: step[name] for name in step if name != "only"}
+    return {**step, "only": left} if left else step
 
 
 def on_others(only):
@@ -2005,13 +2012,15 @@ class Nodes:
 
 def packages_of(nodes, node):
     """The versions of the packages on this node, if the account may see them."""
-    if nodes.rights is None or "Sys.Audit" not in nodes.rights.on("/nodes", node):
+    if nodes.rights is not None and "Sys.Audit" in nodes.rights.on("/nodes", node):
+        with contextlib.suppress(Refused, NoAnswer):
+            listed = nodes.get(node, "/apt/versions")
+            return {i["Package"]: i["OldVersion"] for i in listed if i.get("OldVersion")}
+    if node != "localhost":
         return {}
-    try:
-        listed = nodes.get(node, "/apt/versions")
-    except (Refused, NoAnswer):
-        return {}
-    return {item["Package"]: item["OldVersion"] for item in listed if item.get("OldVersion")}
+    # The node that it asks is one of these, so what is the same on all of them counts.
+    every = [packages_of(nodes, name).items() for name in nodes.names if name not in nodes.off]
+    return dict(set.intersection(*map(set, every))) if every else {}
 
 
 def too_late(error):
@@ -2452,7 +2461,7 @@ def after_restart(direct, config, read_later, runs, power, sets=None, unread=lam
         return steps
     ways, known = list(now), {step["how"] for step in now}
     for step in steps:
-        if waits(step) or "Ctrl+Alt+Del" in step["how"]:
+        if waits(step):
             ways += [step] if step["how"] not in known else []
         elif step["how"] not in known and again:
             how = f"{again}, which applies its waiting changes, and {step['how']}"
@@ -3217,9 +3226,9 @@ class Guests:
             name = entry["name"]
             key = guest["node"], guest["vmid"], name
             if key not in self.read:
-                if self.older >= OLDER_IN_ALL:
-                    break
-                self.read[key], self.older = None, self.older + 1
+                if read and self.older >= OLDER_IN_ALL:
+                    break  # the newest one always counts
+                self.read[key], self.older = None, self.older + (read > 0)
             read += 1
             try:
                 saved = self.nodes.get(guest["node"], f"{path}/{quote(name)}/config")
@@ -3513,7 +3522,8 @@ class Guests:
                 settings = [*others, "template=0"]
             elif template and restored:
                 extra, last = ["VM.Clone"], "open a clone of that"
-            asked = list(self.asked_for(config, kind, version, restored, replace))
+            as_now = replace == "itself" and guest.get("privileged")
+            asked = list(self.asked_for(config, kind, version, restored, replace, as_now))
             settings, users = [*settings, *asked], None
             if config is not None and kind == "lxc":  # these can be older than those of now
                 users = users_of(config)
@@ -3570,12 +3580,14 @@ class Guests:
         return version.either(NO_TEMPLATE_AGAIN, "VM.Config.Options", "VM.Allocate", rights)
 
     @staticmethod
-    def asked_for(config, kind, version, restored, replace):
-        """Options without which newer versions refuse a restore, unless they are not needed."""
+    def asked_for(config, kind, version, restored, replace, as_now=False):
+        """Options without which newer versions refuse a restore, unless they are not needed.
+
+        as_now is True if it replaces a container that is privileged already.
+        """
         if restored and kind == "lxc" and config and not is_on(config.get("unprivileged")):
-            # Without this, it takes Sys.Modify on /. A container may stay as it is. All versions
-            # know this option.
-            if replace != "itself" and version.has(NEW_ONES_UNPRIVILEGED) is not False:
+            # Without this, it takes Sys.Modify on /. All versions know this option.
+            if not as_now and version.has(NEW_ONES_UNPRIVILEGED) is not False:
                 yield "unprivileged=1"
         knows = version.has(KNOWS_GUESTS[kind]) if replace is True else False
         if knows is not False:  # an older version does not know this one, and then refuses it
@@ -3620,6 +3632,7 @@ class Guests:
         else:
             cd, image = self.media(node)
             found = vm_ways(rights, config, cd, version, image=image if restarts else None)
+            found = self.over_there(node, rights, found)
             found = [step for step in found if not step.get("reads")]
             if not restarts:  # a restore takes no new drive, only settings
                 found = [step for step in found if DRIVES not in step["needs"]]
@@ -3678,6 +3691,11 @@ class Guests:
             gone = [*lost, *(["its network"] if change else [])]
             gone += ["its snapshots"] if "parent" in config else []
             how += f" over itself with a new {'root password' if console else 'SSH key for root'}"
+            # An old backup can be of a time when it was privileged. Making it so again takes more.
+            stays = saved is not config and is_on(saved.get("unprivileged"))
+            if is_on(config.get("unprivileged")) and not backups and not stays:
+                new = version.has(NEW_ONES_UNPRIVILEGED) is not False
+                how += " and unprivileged=1" * new
             if gone:
                 how += f", which deletes {' and '.join(gone)}"
             only = also(unsure, known, version.since(sets), None if console else OVER_SSH)
@@ -3930,7 +3948,7 @@ class Guests:
         try:
             path = f"/qemu/{guest['vmid']}/agent/info"
             listed = self.nodes.get(guest["node"], path)["result"]["supported_commands"]
-            return {c["name"].removeprefix("guest-") for c in listed if is_on(c["enabled"])}
+            return {str(c["name"]).removeprefix("guest-") for c in listed if is_on(c["enabled"])}
         except Refused as error:
             return None if "agent is not running" in str(error) else False
         except (NoAnswer, KeyError, TypeError):
@@ -3947,7 +3965,30 @@ class Guests:
             return container_ways(mine, config, version, instead)
         cd, image = self.media(guest.get("node"))
         found = vm_ways(mine, config, cd, version, instead, image)
-        return self.ask_agent(guest, mine, found) if ask else found
+        found = self.ask_agent(guest, mine, found) if ask else found
+        # An answer of this agent takes the same privilege on Proxmox VE 8.
+        proven = version < (9,) and guest.get("agent", False) is not False
+        return found if proven else self.over_there(guest.get("node"), mine, found)
+
+    def over_there(self, node, rights, ways):
+        """The same ways into a guest on this node, which may not be the one that it asks.
+
+        Both check the privilege for the guest agent. But that has another name in Proxmox VE 8,
+        and each version only shows and counts those that it knows.
+        """
+        old = self.release(node) < (9,)
+        if "Permissions.Modify" in rights or old == (self.nodes.release() < (9,)):
+            return ways
+        name = "VM.Monitor" if old else AGENT + "Unrestricted"
+        only = f"if it also has {name} on node {node}"
+        if node in self.nodes.releases:
+            only += f", which runs Proxmox VE {8 if old else 9}"
+        return [
+            {**step, "only": also(step.get("only"), only)}
+            if any(need == "VM.Monitor" or need.startswith(AGENT) for need in step["needs"])
+            else step
+            for step in ways
+        ]
 
     def ways(self, guest, config, mine, moved=False):
         ways = []
@@ -4099,6 +4140,10 @@ class Guests:
         kind, node = guest["type"], guest["node"]
         version = self.release(node)
         rights, since = self.turns_back(kind, version, mine)
+        if rights == ["VM.Allocate"]:  # changing any setting takes one of these as well
+            able = {name for name in mine if name.startswith("VM.Config.")}
+            able = able & {"VM.Config.Disk"} or able or {"VM.Config.Options"}  # may need this one
+            rights = [*rights, min(able)]
         if not {*rights, "VM.PowerMgmt"} <= mine:
             return []
         if kind == "lxc":  # it starts even if the others are read-only
@@ -4426,14 +4471,16 @@ class Guests:
         """
         machines, configs = [], {guest.get("vmid"): config for guest, config, _ in self.guests}
         for guest, ways in found:
+            off = self.off(guest)  # this counts for all of them, see wait_for_node
             right, number = held(guest["mine"], "VM.Config.Disk"), guest["vmid"]
             ways = self.inside(ways) if right and guest["visible"] else []
+            ways = [without(step, off) for step in ways] if off else ways
             other = [step for step in ways if "then" in step]
             for step in best(step for step in ways if "then" not in step) + other:
                 if trouble(step) > 1 or guest.get("template"):
                     continue
                 only = f"if it gets into guest {number}" if "only" in step else None
-                only = also(only, self.rights.unsure(f"/vms/{number}", f"guest {number}"))
+                only = also(only, self.rights.unsure(f"/vms/{number}", f"guest {number}"), off)
                 if guest.get("lock"):
                     only = also(only, f"once guest {number} is not locked any more")
                 rights = [right, *(need for need in step["needs"] if " on " not in need)]
@@ -4518,6 +4565,7 @@ class Guests:
             first = "" if free or not stop else "stop it, "
             power = [stop] if stop and not still else []
             locked = lock_of(guest) if power and blocked(guest, stop) else None
+            locked = also(locked, self.off(guest) if power and not free else None) or None
             needs, nodes, denied = self.attach(guest, disk)
             shared = self.storages.get(disk.volume.partition(":")[0], {}).get("shared")
             at = disk.node if guest["visible"] or not shared else None  # where it is in use
@@ -4598,6 +4646,8 @@ class Guests:
                                 *[*rights, *more, inside],
                                 only=also(only, system, place.known, condition),
                                 **({"reads": True} if disk.idle else {}),
+                                # The guest itself stays as it is, see machines.
+                                **({"copy": True} if how.startswith("start a copy") else {}),
                             )
                         )
             # A system in a new guest can open one from which nothing starts, or that nobody knows.
@@ -4914,12 +4964,14 @@ class Guests:
                     only,
                     lock_of(guest) if off and power and blocked(guest, power) else None,
                     self.rights.unsure(f"/vms/{number}", f"guest {number}"),
+                    self.off(guest),
                 ),
             )
         for node in old:
             for more, inside, place in self.new_machine("VM.Monitor"):
                 how, inside = text.format(f"node {node}", "a new guest"), ", ".join(inside)
-                yield way(how, whole, *more, f"{inside} on {place.name}", only=place.known)
+                only = also(place.known, self.off({"node": node})) or None
+                yield way(how, whole, *more, f"{inside} on {place.name}", only=only)
 
     def folder(self):
         """What it takes to offer any folder of a node to a guest, and a condition, or None."""
@@ -5006,6 +5058,16 @@ class Guests:
                 if "only" not in step:  # there is no better one
                     return
 
+    def not_followed(self):
+        """What could lead to full control as well, but is not worked out, in words."""
+        # Known gap: this only says so, see by_folder for the guests that it works out.
+        steps = (step["how"] for _, ways in self.found for step in ways)
+        if any("start a copy of" in how for how in steps) and self.folder()[0]:
+            yield (
+                "it can start a copy of a disk as a new guest and offer folders of the nodes to "
+                "guests. Both together were not looked into"
+            )
+
     def settings_for_folder(self, machine, guest, configs):
         """What to change so that this one starts with a folder: privileges, words, a condition."""
         version, config = self.release(machine.node), machine.config
@@ -5083,6 +5145,7 @@ class Guests:
                 try:
                     path = f"/{guest['type']}/{number}/config"
                     config = self.nodes.get(guest["node"], path, current=1)
+                    guest["privileged"] = not is_on(config.get("unprivileged"))
                 except (Refused, NoAnswer) as error:
                     doubt(guest, f"{UNSEEN}: {error}")
             elif "status" in guest or "VM.Audit" in mine or self.is_free(number):  # it is gone
@@ -5298,7 +5361,11 @@ def backup_reach(rights, storages, seen=(), states=()):
 
 def older_nodes(nodes):
     """The nodes where an account can make tokens for others, and those that do not say it."""
-    known = {node: nodes.release(node).has(FOREIGN_TOKENS_REFUSED) for node in nodes.names}
+    known = {
+        node: nodes.release(node).has(FOREIGN_TOKENS_REFUSED)
+        for node in nodes.names
+        if node not in nodes.off  # nobody can connect to that one
+    }
     return [node for node in known if known[node] is False], [
         node for node in known if known[node] is None
     ]
@@ -5592,6 +5659,14 @@ def examine(api, user):
     for find in (finder.node_ways, lambda: best(roots)):
         least = min(map(rank, ways), default=(4, 0))
         ways += [step for step in find() if rank(step) < least] if least > (0, 0) else []
+    unknown += finder.not_followed() if not is_sure(ways) else ()
+    if not is_sure(ways) and version.known and version >= (9,) and "Sys.Modify" in rights.ask("/"):
+        old = [node for node in nodes.names if nodes.release(node) < (9,)]
+        if old:
+            unknown.append(
+                f"{one_of(old)} runs Proxmox VE 8, and only there it shows if the account has "
+                "VM.Monitor. Connect to that node as well"
+            )
     others = rights.below("/vms")
     if "VM.Audit" not in others:
         may = "can give itself every right" if "Permissions.Modify" in others else "has rights"

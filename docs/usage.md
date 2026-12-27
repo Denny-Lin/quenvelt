@@ -67,44 +67,47 @@ single quotes: most shells treat `!` as something special.
 | `-u` | the account or API token, see above |
 | `-p` | password, or secret of the token. If you leave it out, `quenvelt` asks for it. With `-p` it ends up in the history of your shell, and other users of your computer can see it while the program runs |
 | `-P` | port, if it is not 8006 |
-| `--fingerprint` | accept only the certificate with this SHA-256 fingerprint. Proxmox makes its own certificate, which your computer does not trust. The node shows the fingerprint under System, Certificates |
+| `--fingerprint` | accept only the certificate with this SHA-256 fingerprint. By default, a node has a certificate that it made itself, which your computer does not trust. The node shows the fingerprint under System, Certificates |
 | `-k` | accept any certificate, only for a test network |
 | `--json` | print the result as JSON |
 
-Nothing is sent before the certificate is accepted. If it is not trusted, `quenvelt` stops and shows
-the fingerprint that it found.
+Nothing is sent before the certificate is accepted.
 
 If the account has a second factor, `quenvelt` asks for the code of the authenticator app. Other
-kinds of second factor do not work yet. An account from an OpenID Connect realm has no password that
-works here, so use an API token of it.
+kinds of second factor do not work yet. An account from an OpenID Connect realm cannot log in with a
+password here. Use one of its API tokens.
 
-The login and the requests show up in the log of the node.
+The node logs the login and every request.
 
 Exit code: 0 done, 1 error, 2 wrong usage, 130 stopped with Ctrl-C.
 
 ## How to read the answer
 
-- **`YES`** or a way without brackets: the permissions and settings allow it, and nothing else is
-  needed that `quenvelt` knows of. It does not try it.
-- **`(if ...)`** or `(once ...)` after a way: this also has to be true, and `quenvelt` could not
-  find out. `MAYBE` means that all ways to full control have such a condition, or that there are
-  only leads, such as a group that the account can join without seeing what it may do.
+- **`YES`**, or a way without a condition: the permissions and settings allow it, and `quenvelt`
+  knows of nothing else that is needed. It does not try it.
+- **Conditions** are in brackets after a way. `if` is something that `quenvelt` could not find out,
+  and `with` names the version of a package that it takes. `once` and `after` are things that have
+  not happened yet, such as somebody starting the guest. Other text in brackets is only a hint.
+- **`MAYBE`**: all ways to full control have a condition, or there are only leads, such as a group
+  that the account can join without seeing what it may do.
 - **`Guests where ways may be missing`**: something could not be read, such as the settings of the
   guest. The line below says what.
-- **`What else it can do`**: rights on nodes, storages, networks and realms that may lead further.
-  `quenvelt` does not work out what follows from them.
+- **`What else it can do`**: rights on the cluster, nodes, storages, networks, devices and realms
+  that may lead further. `quenvelt` does not work out what follows from them, and leaves them out if
+  full control is certain.
 - **`at least`** before a number: there may be more, and the answer says why.
 - **`no`** means that none of [the ways it looks for](ways.md) was found, not that the account is harmless. If
-  something that matters could not be read, it says `no way found, but there may be one`, and why.
+  it could not find out everything that matters, it says `no way found, but there may be one`, and why.
 - **`unprivileged=1`** or **`allow-identity-mismatch=1`** in a way: newer versions refuse the
   restore without this option. Older ones do not know the second one, so it says `if the server asks
   for it` where the version of the package cannot be read.
 
 A line can have several steps, such as `take bob@pve out of the group "guests" and run commands
-...`. The account does them one after the other, and the privileges below belong to all of them.
+...`. The account does them in this order, and the privileges below are for all of them. A privilege
+without a path is one on the guest itself.
 
-If you use a way in a test, mind that some are not harmless: they restart a guest, replace a
-guest with its backup, or change the password of a real user. The text says so.
+Be careful if you use a way in a test: some restart a guest, replace a guest with its backup, or
+change the password of a real user. The text says so.
 
 ## JSON
 
@@ -114,11 +117,11 @@ guest with its backup, or change the password of a real user. The text says so.
 |---|---|
 | `host`, `user`, `version` | what was asked, as which account, and the version of Proxmox VE |
 | `full_control` | list of ways to full control. Empty if there is none |
-| `maybe` | `groups` that it can put a user into, `users` that it can log in as, and users that it can make `tokens` for, if it may not see what they are allowed to do. `*` stands for names that it may not list. `only` is the condition for the tokens, if there are any |
+| `maybe` | leads that it could not settle: `groups` that it can put a user into and `users` that it can log in as, if it may not see what they are allowed to do, and users that it can make `tokens` for under the condition in `only`. `*` stands for names that it may not list |
 | `unknown` | why there may be a way to full control, or into more guests, that was not found. An empty `full_control` only means `no` if this and the lists in `maybe` are empty too |
-| `guests` | list with `id`, `name`, `type`, `status`, `template` and `ways`. `visible` is false if the server does not list the guest for this account. `status` is `deleted` if only backups or disks are left. If it is not listed, the `type` comes from a backup or a disk, or is empty. `unknown` says why ways may be missing |
-| `backups` | list with one entry for each storage: `storage`, its `type`, how many backups are `seen`, of how many it read the settings (`opened`), how many are `deletable`, `maybe` deletable under a condition, and of these `protected`, the numbers of their `guests`, `ways`, and `unknown` |
-| `others` | rights that may lead further |
+| `guests` | list with `id`, `name`, `type`, `status`, `template` and `ways`. `visible` is false if the server does not list the guest for this account. `status` is `deleted` if only backups or disks are left. If it is not listed, `name` and `status` are `null`, and the `type` comes from a backup or a disk, or is `null`. `unknown` says why ways may be missing |
+| `backups` | list with one entry for each storage: `storage`, its `type`, how many backups are `seen`, of how many it read the settings (`opened`), how many are `deletable`, `maybe` deletable under a condition, and of these `protected`, the numbers of their `guests`, `ways`, and `unknown`. In a storage of the type `pbs`, it can also read single files out of the `seen` ones, if the server allows it, which is certain for the `opened` ones |
+| `others` | rights that may lead further, in the same form as ways. Empty if full control is certain |
 | `notes` | what else you should know, such as what could not be read |
 
 A way has `how`, `needs` (the privileges) and, if something else has to be true, `only`. With
