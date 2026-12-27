@@ -6,8 +6,10 @@ Bug reports, results from other Proxmox VE versions and pull requests are welcom
 
 Open an issue with your Proxmox VE version, the roles of the account and the paths they are
 set on, and what `quenvelt` said. There is a form for it. Take out addresses, host names, user
-names, guest names and secrets first. Please send code as a pull request, not in an issue, because only a pull request asks
-you to sign the agreement below.
+names, guest names and secrets first.
+
+Please send code as a pull request, not in an issue. Only a pull request asks you to sign the
+agreement below.
 
 ## Send a change
 

@@ -1,7 +1,8 @@
 # The ways quenvelt looks for
 
-`Permissions.Modify` on a path can replace every other privilege on that path in the tables below,
-and also on the paths below it, unless the account or one of its groups has a permission there.
+In the tables below, `Permissions.Modify` on a path can replace every other privilege on that path.
+This is also true for the paths below it, unless the account or one of its groups has a permission
+there. On `/pool`, it is also true for the guests and storages in the pools.
 
 ## Full control
 
@@ -37,11 +38,11 @@ Most ways need more than this table says, such as `VM.PowerMgmt` for a restart, 
 | turn the console of a container into a root shell | `VM.Console` and `VM.Config.Options`. If it is one already, `VM.Console` is enough |
 | give a container another start command | `VM.Config.Options`, since pve-container 6.0.15 |
 | restore a container over itself with a new root password or SSH key | `VM.Backup` or `VM.Allocate`, since pve-container 6.1.16 |
-| restore a guest over itself, for the old settings in the backup | `VM.Backup` or `VM.Allocate`. Before qemu-server 9.1.10 and pve-container 6.1.12, this also starts it without `VM.PowerMgmt`. Since qemu-server 9.2.25, not from an old backup of a virtual machine in the tar format |
-| go back to a snapshot, for the old settings in it | `VM.Snapshot.Rollback` or `VM.Snapshot`. Before qemu-server 9.1.10 and pve-container 6.1.12, this also starts it without `VM.PowerMgmt`. Since qemu-server 9.2.16 and pve-container 6.1.21, a guest that runs can again be restarted this way without `VM.PowerMgmt` |
+| restore a guest over itself, for the old settings in the backup | `VM.Backup` or `VM.Allocate`, see [Starts](#starts) |
+| go back to a snapshot, for the old settings in it | `VM.Snapshot.Rollback` or `VM.Snapshot`, see [Starts](#starts) |
 | revert a pending change of a virtual machine, such as one that switches the guest agent off | any `VM.Config.*`, but not for drives, networks and devices |
-| restart it without `VM.PowerMgmt` | `VM.Backup` and space for a backup, `VM.Snapshot` in the versions where going back to a snapshot does not take `VM.PowerMgmt` (see that row), or `VM.Migrate` for a container in a cluster |
-| copy it and open the copy: clone, also to another node, snapshot, backup, or a backup job of the cluster | To make it: `VM.Clone` or `VM.Backup` on the guest, or `Datastore.Allocate` on the storage with its backups. A job takes `Datastore.Allocate` on the storage and `Sys.Modify` on `/`. To place it: `VM.Allocate` on a pool or a free number, or `VM.Allocate` or `VM.Backup` on another guest that a restored backup replaces. Proxmox does not ask for a right on a backup that is restored to its old number. But it does not list this backup either, so the account has to know its name. Then there is only a note or a condition |
+| restart it without `VM.PowerMgmt` | `VM.Backup` and space for a backup, `VM.Snapshot` in some versions, see [Starts](#starts), or `VM.Migrate` for a container in a cluster |
+| copy it and open the copy: clone, also to another node, snapshot, backup, or a backup job of the cluster | one to make the copy and one to place it, see [Copies](#copies) |
 | attach its disk to another guest and open it there, or copy it into that one. This can also be a new guest or a clone | `VM.Config.Disk` on the guest that gets the disk, and one of these: `Datastore.Allocate` on the storage; `VM.Config.Disk` on the guest that the disk belongs to and `Datastore.Audit` on the storage; for a copy, `VM.Clone` on that guest |
 | move it into a pool where the account may do more, or restore it over itself into such a pool | To move it: `VM.Allocate` on the guest and `Pool.Allocate` on the new pool, and also on the pool where it is now. To restore it: `VM.Backup` or `VM.Allocate` on the guest or, before qemu-server 9.2.13 and pve-container 6.1.15, `VM.Allocate` on the pool. This takes `Pool.Allocate` only if the account makes the pool first |
 | remove an entry in the permissions, if the account has more rights without it | `VM.Allocate` on the guest, or `Pool.Allocate` on a pool, `Datastore.Allocate` on a storage, or `SDN.Allocate` on a network since libpve-access-control 9.2.3 |
@@ -49,19 +50,41 @@ Most ways need more than this table says, such as `VM.PowerMgmt` for a restart, 
 | turn a template back into a guest | `VM.Config.Options`. For virtual machines since qemu-server 9.2.25, `VM.Allocate` and any `VM.Config.*` instead. In most storages the disks of a template are read-only, and it also has to move them, with `VM.Config.Disk` and space in a storage |
 | read the memory of a virtual machine, or reset it and type into its boot menu | `Sys.Audit` or `Sys.Modify` on it, and `Sys.Modify` on `/`, on Proxmox VE 9 |
 
+### Starts
+
+- Before qemu-server 9.1.10 and pve-container 6.1.12, going back to a snapshot or restoring a guest
+  over itself also starts it without `VM.PowerMgmt`.
+- Since qemu-server 9.2.16 and pve-container 6.1.21, going back to a snapshot again restarts a guest
+  that runs without `VM.PowerMgmt`.
+
+### Copies
+
+- To make a copy: `VM.Clone` or `VM.Backup` on the guest, or `Datastore.Allocate` on the storage
+  with its backups. A backup job takes `Datastore.Allocate` on the storage and `Sys.Modify` on `/`.
+- To place it: `VM.Allocate` on a pool or a free number. Or `VM.Allocate` or `VM.Backup` on another
+  guest that a restored backup replaces.
+- Proxmox does not ask for a right on a backup that is restored to its old number. But it does not
+  list this backup either, so the account has to know its name. Then there is only a note or a
+  condition.
+- Since qemu-server 9.2.25, old backups of virtual machines in the tar format cannot be restored.
+
+### What it reads
+
 `quenvelt` also looks at the settings that wait for the next restart, and at the last six snapshots
 of a guest and its last six backups in every storage, as these can have other settings than the
 guest has now. It reads them only where they can matter: then always the newest one, and about 500
 older ones of all guests together. If there are more, it says so.
 
-In a cluster, it goes by the version of each node. But the node that you connect to only shows the
-privileges of its own version. If there are nodes with Proxmox VE 8 and 9, ask one of each.
+In a cluster, the nodes can have different versions, and `quenvelt` uses the rules of each. But a
+node only shows the privileges that its own version knows. If you have nodes with Proxmox VE 8 and
+with 9, run it once on each kind.
 
-In a path, `not-listed` stands for a zone that the account may not list.
+### Only reading
 
 Guests that the account can only read from are in a list of their own and do not count as taken
-over. Examples are an agent that only gives out files, or a disk that another guest is using. Mount
-such a disk read-only, because two systems that write to one disk destroy the data on it.
+over. Examples are an agent that only gives out files, a disk that another guest is using, or one
+that a deleted guest left behind. Mount a disk that is in use read-only, because two systems that
+write to one disk destroy the data on it.
 
 ## Backups
 
@@ -70,10 +93,12 @@ such a disk read-only, because two systems that write to one disk destroy the da
 | delete a backup | `VM.Backup` on the guest and `Datastore.AllocateSpace` on the storage |
 | delete all but the newest backup of every guest, and those that belong to no guest | `Datastore.Allocate` on the storage. A renamed backup stays if its name still has the number of a guest |
 
-With both, it can also remove the protection of a protected backup, and read single files out of
-the backups in a Proxmox Backup Server storage. That server has permissions of its own for the
-node. So deleting a backup there, or making one to restore it, always has a condition. Reading one
-has a condition too, unless `quenvelt` could read its settings.
+Each of the two rows is also enough to remove the protection of a backup, and to read single files
+out of the backups in a Proxmox Backup Server storage.
+
+A Proxmox Backup Server has permissions of its own for the node. So deleting a backup there, or
+making one to restore it, always has a condition. Reading one has a condition too, unless `quenvelt`
+could read its settings.
 
 ## Rights that come later
 
@@ -107,19 +132,19 @@ there.
 - What follows from most of the rights under `What else it can do`, from network boot, and from USB
   and PCI devices of the node. It only says if a guest cannot start while another one uses its PCI
   device.
-- What it cannot see. Without `Pool.Audit` an account does not see every pool, and without
-  `Sys.Audit` on `/access` not who has which permission, or every `NoAccess`, the role that takes
-  rights away. After a change of groups or roles it may see more guests and storages than now. The
-  answer has a condition or a note where this matters.
+- What it cannot see. Without `Pool.Audit`, an account does not see every pool. Without `Sys.Audit`
+  on `/access`, it does not see who has which permission. It also may not see every `NoAccess`, the
+  role that takes rights away. After a change of groups or roles, it may see more guests and
+  storages than now. The answer has a condition or a note where this matters.
 - Whether a name such as `vmbr0` is an ordinary bridge, or a network in a zone that the account may
   not list. `quenvelt` takes it for the bridge if the node lists one. If not, the way has a
   condition.
-- Whether you can get into the boot menu when a backup restarts the guest. It assumes that you
-  cannot, except for a guest that only gets a screen with this restart.
+- Whether you can get into the boot menu when a backup restarts the guest. `quenvelt` assumes that
+  you cannot. The only exception is a guest that gets its screen with this restart.
 - What several accounts can do together. It looks at one at a time, also after a step that gives it
   another account.
 - Snapshots on ZFS that another program made, such as sanoid. The server does not list them, but
   they can keep it from going back to one of its own.
 
-It does not list every way. If one is sure, it may leave out others, and of the ways to a copy of a
-guest it names the best one. So after you take away a privilege, run it again.
+It does not list every way. If one way is certain, it may leave out others. If there are several
+ways to copy a guest, it names only the best one. So run it again after you take away a privilege.

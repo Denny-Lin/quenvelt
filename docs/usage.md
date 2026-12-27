@@ -49,7 +49,8 @@ Backups it can delete: 4 of 5, and maybe 1 more
 ```
 
 This is what it printed on a test node with five guests. `100 files` is guest 100 with the name
-`files`. `nightly` and `vault` are storages, `vault` on a Proxmox Backup Server.
+`files`. The fifth guest, 200, is not in the list because no way was found. `nightly` and `vault` are
+storages, `vault` on a Proxmox Backup Server.
 
 ## Options
 
@@ -80,8 +81,8 @@ If the account has a second factor, `quenvelt` asks for the code of the authenti
 kinds of second factor do not work yet. An account from an OpenID Connect realm cannot log in with a
 password here. Use one of its API tokens.
 
-The node logs the login and every request. In a large cluster, that can be more than a thousand.
-Nothing is printed until the end.
+The node logs the login and every request. In a large cluster, that can be more than a thousand, so
+somebody who watches the logs can notice it. Nothing is printed until the end.
 
 Exit code: 0 done, whatever it found, 1 error, 2 wrong usage, 130 stopped with Ctrl-C.
 
@@ -90,28 +91,32 @@ Exit code: 0 done, whatever it found, 1 error, 2 wrong usage, 130 stopped with C
 - **`YES`**, or a way without a condition: the permissions and settings allow it, and `quenvelt`
   knows of nothing else that is needed. It does not try it.
 - **`Without it:`** comes after certain full control. The account has all guests and backups then.
-  The lists below show what it could do without that, but leave out what takes another step first,
-  such as joining a group. For those, take the full control away and run it again.
-- The line that starts with **`with`** below a way lists the privileges that this way needs. If a
-  step logs in as another account, those of your account come first, for the steps up to the login,
-  and then those of the other one.
+  The lists below show what it could do without that. They are not complete: ways that take another
+  step first, such as joining a group, are missing, or only some of them are there. To see them all,
+  take the full control away and run it again.
+- The line that starts with **`with`** below a way lists the privileges that this way needs. If the
+  way logs in as another account, the privileges of your account come first, then those of the other
+  account.
 - **Conditions** are in brackets after a way. `if` is something that `quenvelt` could not find out,
   or that you have to do, such as connecting to another node. `with` names the package version that
   is needed. `once` and `after` are things that have not happened yet, such as somebody starting the
-  guest. Only `the account is switched off, but it can switch it on` is a hint and no condition.
-- **`if it and its groups have no entry there`**: the account may change the permissions on the path
-  above, and with that also on this one, unless there is a permission for the account or one of its
-  groups on this path itself. `quenvelt` cannot see that. An administrator can look it up under
-  Datacenter, Permissions.
+  guest.
+- Two texts in brackets are hints and no conditions. `the account is switched off, but it can switch
+  it on` is one. The other is `for more than its files once somebody starts it`: the account can open
+  the files on the disk now, but it controls the running guest only after somebody starts it.
+- **`if it and its groups have no entry on /vms/100`**: the account may give itself rights on the
+  path above, here `/vms`. They also count for guest 100, unless there is a permission for the
+  account or one of its groups on `/vms/100` itself. `quenvelt` cannot see that. An administrator can
+  look it up under Datacenter, Permissions. **`no pool takes these rights away`** means that the
+  guest is in no pool where the account has the role `NoAccess`.
 - **`MAYBE`**: all ways to full control have a condition, or there are only leads, such as a group
   that the account can join without seeing what the group may do.
 - **`Guests it can take over`** counts every guest with at least one way in, even if all its ways
   have a condition. Look for a way without a condition to find the certain ones. The number after
-  `of` is how many guests this account can find, with deleted ones that still have backups, or disks
-  that it can open. The cluster can have more.
-- **`Guests where ways may be missing`**: something could not be read, such as the settings of the
-  guest, was not looked into, or depends on a permission that the account cannot see. The line below
-  the guests says what. A guest that is only in this list does not count as taken over.
+  `of` is how many guests this account can find. Deleted guests count too, if a backup is left, or a
+  disk that the account can open. The cluster can have more guests.
+- **`Guests where ways may be missing`**: `quenvelt` could not check everything for these guests. The
+  line below them says why. A guest that is only in this list does not count as taken over.
 - **`Guests it can only read from`**: the account can read files or memory of these guests, but
   `quenvelt` found no way to take them over.
 - **`What else it can do`**: rights on the cluster, nodes, storages, networks, devices and realms
@@ -124,15 +129,28 @@ Exit code: 0 done, whatever it found, 1 error, 2 wrong usage, 130 stopped with C
   be one`, and why.
 - **`Note:`** at the end says what could not be read, and what else the account may be able to do
   that is not in the lists and numbers above. Read the notes also after a `no`.
-- **`unprivileged=1`** or **`allow-identity-mismatch=1`** in a way: newer versions refuse the
-  restore without this option. Older versions do not know `allow-identity-mismatch`, so it says `if
-  the server asks for it` where the version of the package cannot be read. Other settings in this
-  form, such as `template=0`, are also ones to use in that step.
+
+These words can also be in the answer:
+
+| Text | Meaning |
+|---|---|
+| `(name not visible)` | the server does not list this guest for the account |
+| `(deleted)` | the guest is gone, but a backup or disk of it is left |
+| `prune, which leaves the newest backup of every guest` | the account can delete the older backups, but not the newest one |
+| `1 protected, but it can remove the protection` | one of the backups in the number above is protected |
+| `withdraw its waiting change of agent` | undo a change that waits for the next restart, Revert in the web interface |
+| `which applies its waiting changes` | the restart also puts these changes into effect |
+| `template=0`, `hotplug=1`, `idmap=...`, `revert=...` | settings to use in this step |
+| `unprivileged=1`, `allow-identity-mismatch=1` | options for the restore. Newer versions refuse it without them. Older versions do not know `allow-identity-mismatch`. If `quenvelt` cannot read the version, it adds `if the server asks for it` |
+| `not-listed` in a path | a zone that the account may not list |
 
 A line can have several steps, such as `take bob@pve out of the group "guests" and run commands
-...`. The account does them in this order, and the privileges below are for all of them. A privilege
-without a path is one on the guest itself. If several end with one guest, such as `VM.Allocate,
-VM.PowerMgmt on a new guest`, all of them are on that one.
+...`. The account does them in this order, and the privileges below are for all of them.
+
+A privilege without a path is one on the guest itself. If the line ends with another guest, only the
+privileges after the last path are on that one. In `VM.Clone, Datastore.AllocateSpace on
+/storage/disks, VM.Allocate, VM.PowerMgmt on a new guest`, `VM.Clone` is on the guest itself, and the
+last two are on the new guest.
 
 Be careful if you use a way in a test. Some restart a guest. Some delete data, such as everything
 that is newer than a snapshot or backup, or another guest. Some change the password of a real user,
@@ -155,7 +173,7 @@ of a start or lists `VM.PowerMgmt`.
 | `notes` | what could not be read, and what else the account may be able to do |
 
 If full control is certain, the account has all guests and backups. The lists then show what it could
-do without that, but leave out what takes another step first, such as joining a group.
+do without that, but they are not complete, see `Without it:` above.
 
 An entry in `guests`:
 
