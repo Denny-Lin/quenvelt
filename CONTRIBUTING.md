@@ -6,8 +6,10 @@ Bug reports, results from other Proxmox VE versions and pull requests are welcom
 
 Open an issue with your Proxmox VE version, the roles of the account and the paths they are
 set on, and what `quenvelt` said. There is a form for it. Take out addresses, host names, user
-names, guest names and secrets first. Please send code as a pull request, not in an issue, because only a pull request asks
-you to sign the agreement below.
+names, guest names and secrets first.
+
+Please send code as a pull request, not in an issue. Only a pull request asks you to sign the
+agreement below.
 
 ## Send a change
 
@@ -16,7 +18,8 @@ you to sign the agreement below.
 3. `quenvelt` must only read. Apart from the login, it may send nothing but GET requests.
 4. A new way in needs proof: try it on a Proxmox VE of your own, once with the rights it needs
    and once with one of them missing, and say in the pull request what happened.
-5. Add a test that fails without your change, and run `python3 -m unittest`.
+5. Add a test that fails without your change, and run `python3 -m unittest`. This takes about two
+   minutes.
 6. Send only what you wrote yourself. Do not copy code from other projects, even open source
    ones. If you think it is needed, ask in an issue first.
 
