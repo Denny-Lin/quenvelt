@@ -1934,6 +1934,39 @@ class Guests(unittest.TestCase):
         )
         self.assertEqual(found[0]["needs"][-1], f"{ADMIN} on a new guest in a new pool")
 
+    def test_a_way_that_deletes_no_other_guest(self):
+        """It comes first. If something is missing for it, the other one is shown too."""
+        user = ["VM.Backup", "VM.Console", "VM.PowerMgmt"]
+        paths = {**self.PATHS, "/pool/lab": [*user, "Pool.Audit"], "/vms/101": ["VM.Audit", *user]}
+        config = {"ostype": "l26"}
+        over = "back it up, restore it over guest 101, which is then lost, and open that"
+        itself = "back it up, restore it over itself in the pool lab and open that"
+        for status, want in (("stopped", [itself]), ("running", [itself, over])):
+            listed = {"/cluster/resources": [guest(100, status=status), guest(101)],
+                      "/nodes/one/qemu/101/config": config}
+            found = self.ways(["VM.Backup"], config, paths=paths, stores=[BACKUPS, DISKS], **listed)
+            self.assertEqual(how(found), want)
+            missing = "once somebody stops it" in found[0].get("only", "")
+            self.assertEqual(missing, status == "running")
+        # The same if it has to know the name of a pool
+        del paths["/pool/lab"]
+        listed["/cluster/resources"] = [guest(100, status="stopped"), guest(101)]
+        found = self.ways(["VM.Backup"], config, paths=paths, stores=[BACKUPS, DISKS],
+                          inherited={"/pool": user}, **listed)
+        self.assertEqual(how(found), [itself.replace("in the pool lab", "in a pool"), over])
+        self.assertIn(quenvelt.KNOWS_POOL, found[0]["only"])
+
+    def test_a_way_that_takes_no_name(self):
+        """A backup with a name that it must know is worse than its own pool."""
+        there = ["Pool.Allocate", "Pool.Audit", "VM.Config.Options"]
+        for more in ([], there):
+            found = self.copy(["VM.Allocate", "VM.Console", "VM.PowerMgmt"], {},
+                              paths={"/pool/lab": ["Pool.Audit", *more]})
+            self.assertIn("restore its backup over itself with a new root pass", how(found)[0])
+            self.assertIn(quenvelt.KNOWS_BACKUP, found[0]["only"])
+            want = "move it into the pool lab and switch its console to a root shell and restart it"
+            self.assertEqual(how(found)[1:], [want] if more else [])
+
     def test_no_backup_over_a_template_or_a_deleted_guest(self):
         """Proxmox VE refuses the first, and there is nothing left of the second."""
         privs = ["VM.Console", "VM.Config.Options", "VM.PowerMgmt", "Pool.Audit"]
