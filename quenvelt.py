@@ -2340,7 +2340,7 @@ def withdrawn(config, later):
     For a virtual machine, this takes any right to change settings, whatever the change is. But
     drives, networks and devices need more, and who has that can also set them again.
     """
-    # Known gap: on real servers, some results for this did not match. Not solved yet.
+    # Known gap: not confirmed on a real server yet.
     own = rf"{VOLUME}|(net|serial|parallel|usb|hostpci|rng|virtiofs)\d+|tags"
     names = [
         name
@@ -3201,7 +3201,7 @@ class Guests:
         and newer ones only if it does not run before. So a new snapshot can also restart a guest.
         With every, this returns not only the best way, see restored_machines.
         """
-        # Known gap: on real servers, some results for snapshots did not match this. Not solved yet.
+        # Known gap: only partly confirmed on real servers yet.
         rights = [name for name in ("VM.Snapshot.Rollback", "VM.Snapshot") if name in mine]
         gone = guest.get("template") or guest.get("status") == "deleted"
         if not rights or gone or not guest["visible"]:

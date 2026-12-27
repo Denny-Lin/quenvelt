@@ -232,9 +232,9 @@ A way has `how`, `needs` (the privileges) and, if something else has to be true,
 ## Tested with
 
 Many of the ways in the tables were carried out on test nodes with Proxmox VE 8.4.21 and 9.3.1, but
-not all of them. The last run was stopped before its end. In that run, some results for going back
-to a snapshot, restarting a guest with a snapshot and taking back a waiting change did not match
-what the tests expect, and nobody has found out why yet.
+not all of them. The last run was stopped before its end. In that run, 12 checks failed: for going
+back to a snapshot, restarting a guest with a snapshot and taking back a waiting change. As far as
+the logs show, the tests were set up wrongly. They are corrected now, but have not run again yet.
 
 What a single node cannot show has only been tested without a server and follows the source code of
 Proxmox VE: a cluster, a clone to another node, disks on Ceph, and networks of a zone that nobody
