@@ -16,7 +16,8 @@ you to sign the agreement below.
 3. `quenvelt` must only read. Apart from the login, it may send nothing but GET requests.
 4. A new way in needs proof: try it on a Proxmox VE of your own, once with the rights it needs
    and once with one of them missing, and say in the pull request what happened.
-5. Add a test that fails without your change, and run `python3 -m unittest`.
+5. Add a test that fails without your change, and run `python3 -m unittest`. This takes about two
+   minutes.
 6. Send only what you wrote yourself. Do not copy code from other projects, even open source
    ones. If you think it is needed, ask in an issue first.
 

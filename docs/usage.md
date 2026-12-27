@@ -59,7 +59,8 @@ quenvelt TARGET -u USER [-p PASSWORD]
 
 Without installing it, write `python3 quenvelt.py` instead of `quenvelt`.
 
-`TARGET` is the name or address of any node of the cluster, or the link to it from your browser.
+`TARGET` is the name or address of any node of the cluster, or the link to it from your browser. If
+the link has no port, add `-P 443`.
 `USER` is an account with its realm, such as `bob@pve` or `bob@pam`, or the full name of an API
 token, such as `'bob@pve!backup'`. Keep the single quotes, because many shells treat `!` as
 something special. Only in the Windows Command Prompt, leave them out.
@@ -88,22 +89,29 @@ Exit code: 0 done, whatever it found, 1 error, 2 wrong usage, 130 stopped with C
 
 - **`YES`**, or a way without a condition: the permissions and settings allow it, and `quenvelt`
   knows of nothing else that is needed. It does not try it.
-- **`Without it:`** comes after certain full control. The account has all guests and backups then,
-  and the lists below only show what it could do without that.
-- The line that starts with **`with`** below a way lists the privileges that this way needs. After a
-  step that logs in as another account, they are those of that account.
+- **`Without it:`** comes after certain full control. The account has all guests and backups then.
+  The lists below show what it could do without that, but leave out what takes another step first,
+  such as joining a group. For those, take the full control away and run it again.
+- The line that starts with **`with`** below a way lists the privileges that this way needs. If a
+  step logs in as another account, those of your account come first, for the steps up to the login,
+  and then those of the other one.
 - **Conditions** are in brackets after a way. `if` is something that `quenvelt` could not find out,
   or that you have to do, such as connecting to another node. `with` names the package version that
   is needed. `once` and `after` are things that have not happened yet, such as somebody starting the
-  guest. Other text in brackets is only a hint.
+  guest. Only `the account is switched off, but it can switch it on` is a hint and no condition.
+- **`if it and its groups have no entry there`**: the account may change the permissions on the path
+  above, and with that also on this one, unless there is a permission for the account or one of its
+  groups on this path itself. `quenvelt` cannot see that. An administrator can look it up under
+  Datacenter, Permissions.
 - **`MAYBE`**: all ways to full control have a condition, or there are only leads, such as a group
   that the account can join without seeing what the group may do.
 - **`Guests it can take over`** counts every guest with at least one way in, even if all its ways
   have a condition. Look for a way without a condition to find the certain ones. The number after
-  `of` is how many guests this account can find, with deleted ones that still have backups or disks.
-  The cluster can have more.
+  `of` is how many guests this account can find, with deleted ones that still have backups, or disks
+  that it can open. The cluster can have more.
 - **`Guests where ways may be missing`**: something could not be read, such as the settings of the
-  guest, or was not looked into. The line below the guests says what.
+  guest, was not looked into, or depends on a permission that the account cannot see. The line below
+  the guests says what. A guest that is only in this list does not count as taken over.
 - **`Guests it can only read from`**: the account can read files or memory of these guests, but
   `quenvelt` found no way to take them over.
 - **`What else it can do`**: rights on the cluster, nodes, storages, networks, devices and realms
@@ -114,18 +122,22 @@ Exit code: 0 done, whatever it found, 1 error, 2 wrong usage, 130 stopped with C
 - **`no`** means that none of [the ways it looks for](ways.md) was found, not that the account is
   harmless. If it could not find out everything that matters, it says `no way found, but there may
   be one`, and why.
+- **`Note:`** at the end says what could not be read, and what else the account may be able to do
+  that is not in the lists and numbers above. Read the notes also after a `no`.
 - **`unprivileged=1`** or **`allow-identity-mismatch=1`** in a way: newer versions refuse the
   restore without this option. Older versions do not know `allow-identity-mismatch`, so it says `if
-  the server asks for it` where the version of the package cannot be read.
+  the server asks for it` where the version of the package cannot be read. Other settings in this
+  form, such as `template=0`, are also ones to use in that step.
 
 A line can have several steps, such as `take bob@pve out of the group "guests" and run commands
 ...`. The account does them in this order, and the privileges below are for all of them. A privilege
 without a path is one on the guest itself. If several end with one guest, such as `VM.Allocate,
 VM.PowerMgmt on a new guest`, all of them are on that one.
 
-Be careful if you use a way in a test. Some restart a guest, replace it with its backup, or change
-the password of a real user. Read the whole line, and expect a stop or restart wherever it lists
-`VM.PowerMgmt`.
+Be careful if you use a way in a test. Some restart a guest. Some delete data, such as everything
+that is newer than a snapshot or backup, or another guest. Some change the password of a real user,
+or the login of a whole realm. Read the whole line, and expect a stop or restart wherever it speaks
+of a start or lists `VM.PowerMgmt`.
 
 ## JSON
 
@@ -140,10 +152,10 @@ the password of a real user. Read the whole line, and expect a stop or restart w
 | `guests` | list with one entry for each guest, see below |
 | `backups` | list with one entry for each storage that can hold backups, see below |
 | `others` | rights that may lead further, in the same form as ways. Empty if full control is certain |
-| `notes` | what else you should know, such as what could not be read |
+| `notes` | what could not be read, and what else the account may be able to do |
 
-If full control is certain, the account has all guests and backups, and the lists show what it could
-do without that.
+If full control is certain, the account has all guests and backups. The lists then show what it could
+do without that, but leave out what takes another step first, such as joining a group.
 
 An entry in `guests`:
 
@@ -154,7 +166,8 @@ An entry in `guests`:
 | `ways` | the ways into the guest. Empty if it found none |
 | `unknown` | why ways may be missing |
 
-A number can be there twice, if a guest of the other kind had it before and has backups left.
+The same `id` can be there twice: for the guest of now, and for an earlier one of the other kind
+(virtual machine or container) that still has backups.
 
 An entry in `backups`:
 
@@ -164,8 +177,8 @@ An entry in `backups`:
 | `seen` | how many backups the account can see there |
 | `opened` | how many of them `quenvelt` read the settings of. In a storage of the type `pbs`, the account can read single files out of these, and out of the other ones if the server allows it |
 | `deletable`, `maybe` | how many the account can delete, and how many more under a condition |
-| `protected` | how many of the last two are protected |
-| `guests` | the numbers of the guests that these backups are of |
+| `protected` | how many of those in `deletable` and `maybe` are protected |
+| `guests` | the numbers of the guests that these backups belong to |
 | `ways` | the ways to delete them |
 | `unknown` | why there may be more backups |
 

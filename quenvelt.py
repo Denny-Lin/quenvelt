@@ -630,7 +630,7 @@ class Rights:
             more = f" and {len(some) - SHOWN} more" if len(some) > SHOWN else ""
             yield (
                 f"it can give itself every right on {', '.join(some[:SHOWN])}{more} with "
-                f"{min(self.stays[above])} on {above}, if it has no entry of its own there"
+                f"{min(self.stays[above])} on {above}, if it and its groups have no entry there"
             )
 
     def on(self, kind, name):
@@ -1761,9 +1761,13 @@ class Climb:
             new = f"new-{random.randrange(10**9)}@{realm}"
             any_group = sorted(set(editable) - self.strong or editable)[:1]
             for chosen in [*self.mixes(world, useful), *([any_group] if gifts else [])]:
-                if not chosen and not everyone:
+                did, needs, only = self.passwords.create(realm), [everyone], None
+                if chosen:
+                    did, needs, only = into(did, chosen)
+                elif everyone:  # only this right lets it create a user who is in no group
+                    did = did[: -len(" in")]
+                else:
                     continue
-                did, needs, only = into(self.passwords.create(realm), chosen)
                 yield self.next(state, did, *needs, right, only=only, who=new,
                                 world=with_groups(new, chosen), no_password=False)
         for name in sorted(name for kind, name in world.gone if kind == "user"):
@@ -6101,7 +6105,7 @@ def in_control(api, user, rights, version):
     guess = Rights(api)
     guess.who, guess.unused, guess.trusts = rights.who, rights.unused, top
     found, maybe = full_control(api, user, guess, version)
-    only, known = f"if it has no entry of its own on {top}", {step["how"] for step in ways}
+    only, known = f"if it and its groups have no entry on {top}", {step["how"] for step in ways}
     found = [step for step in found if step["how"] not in known]
     return ways + [{**step, "only": also(only, step.get("only"))} for step in found], maybe
 

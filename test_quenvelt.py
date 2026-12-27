@@ -605,7 +605,8 @@ class FullControl(unittest.TestCase):
     def test_an_entry_on_the_groups(self):
         """The server always lists this path, so this does not say if somebody has an entry."""
         make, top = "make an API token for root@pam", "/access/groups"
-        only, note = f"if it has no entry of its own on {top}", f"every right on {top} with {ADMIN}"
+        only = f"if it and its groups have no entry on {top}"
+        note = f"every right on {top} with {ADMIN}"
         see = ["VM.Audit", "VM.Console"]  # a role that is built in, so it cannot change this one
         for there, access, version, want in (
             (see, see, "8.4.1", only),  # it can have one with the same rights
@@ -629,8 +630,8 @@ class FullControl(unittest.TestCase):
         """If nobody can tell, it says so for guests, storages and all others."""
         up = {path: [ADMIN] for path in ("/vms", "/storage", "/pool")}
         see = ["VM.Audit", AUDIT]
-        text = "it can give itself every right on {} with {} on {}, if it has no entry of its own "
-        text += "there"
+        text = "it can give itself every right on {} with {} on {}, if it and its groups have no "
+        text += "entry there"
         for count, more in ((quenvelt.SHOWN, ""), (quenvelt.SHOWN + 2, " and 2 more")):
             pools = [f"p{n}" for n in range(count)]
             names = {"/vms": ["100"], "/storage": ["bk"], "/pool": pools}
@@ -5043,8 +5044,8 @@ class Backups(unittest.TestCase):
         """The server also lists a guest because somebody else has an entry on it, or for a pool."""
         see, take, up = ["VM.Audit"], "give itself every right on it", {"/vms": [ADMIN, "VM.Audit"]}
         pool, lab = ["VM.Audit", "VM.Snapshot"], {"/pool/lab": ["VM.Snapshot"]}
-        note = (f"it can give itself every right on /vms/100 with {ADMIN} on /vms, if it has no "
-                "entry of its own there")
+        note = (f"it can give itself every right on /vms/100 with {ADMIN} on /vms, if it and its "
+                "groups have no entry there")
         for listed, want, told in (
             ({}, [take], []),  # nobody has an entry
             ({"/vms/100": see}, [], [note]),  # the same rights as on others
@@ -9398,6 +9399,20 @@ class Changes(unittest.TestCase):
         self.assertEqual(found[0]["needs"], ["Sys.Modify on /access", ADMIN])
         mine[1] = entry("bob@pve", "PVEAuditor", "/vms/100")  # this one is built in
         self.assertEqual(self.ways(who=mine), [])
+
+    def test_a_new_user_without_a_group(self):
+        """In a cluster without groups, only User.Modify on all of them is enough."""
+        acl = [entry("bob@pve", "All", "/vms"), entry("bob@pve", "See", "/vms/100")]
+        users = [{"userid": name} for name in ("bob@pve", "root@pam")]
+        for tfa, words in ({}, ""), ({"tfa": "oath"}, " with a second factor"):
+            found = self.ways(*acl, **{"/access/users": users, "/access/domains": [
+                {"realm": "pve", "type": "pve", **tfa}]})
+            self.assertEqual(how(found), [
+                f"create a new user{words} and give this user every right on /vms and give itself "
+                "every right on it"])
+            self.assertEqual(found[0]["needs"], [
+                "User.Modify on /access/groups", "Realm.AllocateUser on /access/realm/pve",
+                f"{ADMIN} on /vms", ADMIN])
 
     def test_backups(self):
         """What it can delete now does not count again."""

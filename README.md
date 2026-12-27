@@ -6,7 +6,7 @@ Proxmox shows which privileges an account has, but not what they add up to. `que
 one account and works out whether it can:
 
 - get full control of Proxmox
-- take over virtual machines and containers: get in as root, or open a copy
+- take over virtual machines and containers: get in as root or administrator, or open a copy
 - delete backups, including protected ones
 
 > **Work in progress.** It does not find everything yet (see the
@@ -17,7 +17,7 @@ one account and works out whether it can:
 ## Features
 
 - Covers every guest that the account can see, that its permissions name, or that has a backup it
-  can see
+  can see or a disk it can open
 - Explains each way: what to do, which privileges it needs and what else has to be true
 - Follows several steps, such as joining a group first
 - Only reads: apart from the login, it sends nothing but GET requests
@@ -44,6 +44,7 @@ Guests it can take over: 4 of 5
     - set a new password or SSH key with cloud-init and restart it
         with VM.Config.Cloudinit, VM.PowerMgmt
     ...
+  ...
   201 old
     - back it up and restore it over itself with a new root password
         with VM.Backup, VM.PowerMgmt, VM.Console, Datastore.AllocateSpace on /storage/local, Datastore.AllocateSpace on /storage/disks
