@@ -97,7 +97,7 @@ the answer can be `MAYBE`, with the names of the groups and users that it can ta
 | copy the guest and open the copy | `VM.Clone`, or `VM.Backup`, on the guest |
 | open an existing backup as a new guest, also of a guest that is deleted | `VM.Backup` on the old guest, or `Datastore.Allocate` on the storage with the backup |
 | restore a backup over another guest that the account controls, whose data is then lost | the same, and `VM.Allocate` or `VM.Backup` on that guest |
-| on Proxmox VE 8, restore a backup over the same guest, which puts it into a pool of the account | `VM.Allocate` on the pool. The guest has to be off, not protected and in no pool, and the account needs the name of the backup |
+| on Proxmox VE 8, restore a backup over the same guest, which puts it into a pool of the account | `VM.Allocate` on the pool. The guest has to be off, not protected, and in no pool or in one that comes later in the alphabet. The account needs the name of the backup |
 
 Proxmox VE asks for no right on a backup that goes back to its old number, so the name of the
 backup is enough. It has the number of the guest and the time of the backup in it, and the log of
@@ -169,6 +169,7 @@ again.
   changed during version 9, it names the package that has to be older or newer, or it goes by the
   stricter rule.
   It takes the version of the node that you name for all nodes of the cluster.
+- Changes that wait for the next restart of a guest. It goes by the settings that are in force.
 - What the backup server allows. It has permissions of its own.
 - Rights that a `NoAccess` on `/vms` or on a single VLAN takes away again. Proxmox VE does not say
   so in the permissions, and the rights of a pool then do not count.

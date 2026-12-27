@@ -50,7 +50,7 @@ GUEST_RIGHTS = {
 }
 COPIES = {"VM.Allocate", "VM.Backup", "VM.Clone", "VM.Migrate"}
 LATER = "after its next restart"
-COPIES_SNAPSHOTS = "if its storage can copy a snapshot, which ZFS cannot"
+COPIES_SNAPSHOTS = "if its storage can copy a snapshot"
 KNOWS_BACKUP = "if it knows the name of a backup"
 OVER_SSH = "if you can reach it with SSH"
 UNREAD = "if its settings, which could not be read, need no other right"
@@ -938,16 +938,18 @@ class Guests:
             if None in clone:
                 return
             blocks = guest["type"] == "lxc" or "tpmstate0" in config
+            # The node mounts the snapshot of a container, which also works on ZFS.
+            copies = COPIES_SNAPSHOTS + ("" if guest["type"] == "lxc" else ", which ZFS cannot")
             if status != "running" or template or not blocks:
                 yield "clone it", clone, None, {node}, False
             elif "VM.PowerMgmt" in mine:
                 yield "stop it, clone it", [*clone, "VM.PowerMgmt"], None, {node}, False
             elif "VM.Snapshot" in mine:
                 needs = [*clone, "VM.Snapshot"]
-                yield "clone a snapshot of it", needs, COPIES_SNAPSHOTS, {node}, False
+                yield "clone a snapshot of it", needs, copies, {node}, False
             elif config.get("parent"):
                 how = f"clone its snapshot {config['parent']}"
-                yield how, clone, COPIES_SNAPSHOTS, {node}, False
+                yield how, clone, copies, {node}, False
             else:
                 yield "clone it", clone, "once somebody stops it", {node}, False
 
@@ -1094,9 +1096,11 @@ class Guests:
     def pool_ways(self, guest, config, mine):
         """Restore a backup that it may not see over the same guest, into a pool of its own.
 
-        Version 8 asks only for the right to make a guest in this pool.
+        Version 8 asks only for the right to make a guest in this pool. If the guest is in
+        another pool, it is then in both, and the first one in the alphabet counts.
         """
-        if self.version >= (9,) or guest.get("template") or guest.get("pool"):
+        home = guest.get("pool")
+        if self.version >= (9,) or guest.get("template"):
             return []
         if guest.get("status") == "deleted" or is_on((config or {}).get("protection")):
             return []
@@ -1104,12 +1108,13 @@ class Guests:
         stop = runs and "VM.PowerMgmt" in mine
         known = also(
             KNOWS_BACKUP,
-            None if self.sees_pools else "if it is in no other pool",
+            None if home or self.sees_pools else "if it is in no other pool",
             "once somebody stops it" if runs and not stop else None,
         )
         places = [
             (f"over itself in the pool {name}", f"it in the pool {name}", mine | there)
             for name, there in self.pools.items()
+            if not home or name < home
         ]
         places = [(*place, "VM.Allocate", None, stop) for place in places]
         source = ("restore its backup", [], known, {guest.get("node")}, True)
