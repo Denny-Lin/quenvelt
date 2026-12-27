@@ -102,6 +102,7 @@ LATER = "after its next restart"
 RESTORE = "restore its backup"
 TOO_MANY = "there are more changes of roles, groups and users than it tried"
 DRIVES = "VM.Config.CDROM"  # to put in a CD or add a cloud-init drive
+DRIVE = r"(scsi|sata|ide|virtio)\d+"  # the settings of a virtual machine for its disks and CDs
 COPIES_SNAPSHOTS = "if its storage can copy a snapshot"
 KNOWS_BACKUP = "if it knows the name of a backup"
 KNOWS_POOL = "if it knows the name of a pool"
@@ -1729,9 +1730,16 @@ def is_on(setting):
     return False
 
 
+def is_cloud_init(value):
+    """Is this the drive with the settings for cloud-init? Proxmox VE goes by the name too."""
+    volume = str(value).partition(",")[0]
+    kinds = r"raw|qcow2?|qed|vmdk|cloop"
+    return bool(re.search(rf"[:/](vm-\d+-)?cloudinit(\.({kinds}))?$", volume))
+
+
 def is_cd(value):
     """Is this drive a CD drive? The one for cloud-init does not count."""
-    return "media=cdrom" in str(value) and "cloudinit" not in str(value)
+    return "media=cdrom" in str(value).split(",")[1:] and not is_cloud_init(value)
 
 
 def starts_from_cd(config):
@@ -1799,8 +1807,9 @@ def vm_ways(rights, config, cd, version, backup=None, image=None):
                 how = first + "read any file with the guest agent"
                 ways.append(way(how, AGENT + "FileRead", *switch, only=only, reads=True))
     system = str((config or {}).get("ostype", "other"))
-    drives = [str(value) for value in (config or {}).values()]
-    has_drive = any("cloudinit" in drive and "media=cdrom" in drive for drive in drives)
+    has_drive = any(
+        re.fullmatch(DRIVE, name) and is_cloud_init(value) for name, value in (config or {}).items()
+    )
     how = "set a new password or SSH key with cloud-init" + (f" and {again}" if again else "")
     adds_drive = None
     if {"VM.Config.Cloudinit", "VM.Config.CDROM"} <= rights and re.match("l|other", system):
@@ -1958,7 +1967,7 @@ def left_out(config):
         parts = dict(part.rpartition("=")[::2] for part in str(value).split(","))
         if re.fullmatch(r"mp\d+", name) and not is_on(parts.get("backup")):
             yield name
-        if re.fullmatch(r"(scsi|sata|ide|virtio)\d+", name) and parts.get("media") != "cdrom":
+        if re.fullmatch(DRIVE, name) and parts.get("media") != "cdrom":
             if not is_on(parts.get("backup", "1")):
                 yield name
 
@@ -1990,12 +1999,13 @@ def volume_in(value):
 def disks_in(guest, config):
     """The disks of a guest, the one that it starts from first and those not in use last."""
     kind, node = guest["type"], guest["node"]
-    names = r"rootfs|mp\d+" if kind == "lxc" else r"(scsi|sata|ide|virtio)\d+"
+    names = r"rootfs|mp\d+" if kind == "lxc" else DRIVE
     boot = re.search(r"order=([a-z]+\d+)", str(config.get("boot")))
     first, found = boot[1] if boot else "rootfs", []
     for name, value in config.items():
         volume, idle = volume_in(value), bool(re.fullmatch(r"unused\d+", name))
-        if volume and (idle or re.fullmatch(names, name)) and "media=cdrom" not in str(value):
+        is_disk = "media=cdrom" not in str(value).split(",")
+        if volume and (idle or re.fullmatch(names, name)) and is_disk:
             found.append(Disk(name, volume, node, kind, idle))
     return sorted(found, key=lambda disk: (disk.idle, disk.name != first, disk.name))
 
@@ -2439,7 +2449,7 @@ class Guests:
         home, kind = guest["node"], guest["type"]
         if config is None:
             return {home}
-        drives = r"(scsi|sata|ide|virtio)\d+|efidisk0|tpmstate0" if kind == "qemu" else "(?!)"
+        drives = f"{DRIVE}|efidisk0|tpmstate0" if kind == "qemu" else "(?!)"
         volumes = {volume_in(value) for name, value in config.items() if re.fullmatch(drives, name)}
         stores = {volume.partition(":")[0] for volume in volumes - {None}}
         if not all(self.storages.get(name, {}).get("shared") for name in stores):
@@ -2486,7 +2496,10 @@ class Guests:
             path = f"/storage/{state}"
             space = set() if self.rights.unsure(path) else self.rights.ask(path)
             clone.append(held(space, "Datastore.AllocateSpace", path))
-        if any(re.match(r"(file=)?cdrom(,|$)", str(value)) for value in config.values()):
+        if any(
+            re.fullmatch(DRIVE, name) and re.match(r"(file=)?cdrom(,|$)", str(value))
+            for name, value in config.items()
+        ):
             clone.append(held(self.rights.ask("/"), "Sys.Console", "/"))  # the real drive
         return (None, None) if None in clone else (clone, only)
 
@@ -3296,7 +3309,7 @@ class Guests:
                     if volume in volumes if storage["shared"] else (volume, node) in used:
                         continue
                     # The memory of a snapshot, settings for cloud-init, or those of the firmware
-                    if re.search(r"[:/]vm-\d+-(state-|cloudinit)", volume):
+                    if re.search(r"[:/]vm-\d+-state-", volume) or is_cloud_init(volume):
                         continue
                     if int(item.get("size") or SMALL + 1) <= SMALL:
                         continue

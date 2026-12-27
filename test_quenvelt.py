@@ -1158,6 +1158,25 @@ class Guests(unittest.TestCase):
         new = self.ways(["VM.Config.Network", power], config, version="9.2.29")
         self.assertEqual(new, [])
 
+    def test_what_is_a_cloud_init_drive(self):
+        """Only a drive with the name that Proxmox VE gives it, and not a text that has it."""
+        for name, value, has in (
+            ("ide2", "disks:vm-100-cloudinit,media=cdrom", True),
+            ("scsi1", "disks:100/vm-100-cloudinit.qcow2,media=cdrom,size=4M", True),
+            ("sata0", "disks:cloudinit,media=cdrom", True),
+            ("virtio1", "disks:100/vm-100-cloudinit.raw,media=cdrom", True),
+            ("ide2", "isos:iso/ubuntu-cloudinit.iso,media=cdrom", False),
+            ("ide2", "isos:iso/cloudinit.iso,media=cdrom", False),
+            ("ide2", "cloudinit:iso/debian.iso,media=cdrom", False),
+            ("scsi1", "disks:vm-100-disk-1,serial=cloudinit", False),
+            ("ide2", "none,media=cdrom", False),
+            ("description", "ide2: disks:vm-100-cloudinit,media=cdrom", False),
+            ("description", "disks:vm-100-cloudinit", False),
+            ("unused0", "disks:vm-100-cloudinit", False),
+        ):
+            found = self.ways(["VM.Config.Cloudinit", "VM.PowerMgmt"], {name: value})
+            self.assertEqual(bool(found), has, (name, value))
+
     def test_a_cloud_init_drive_that_is_missing(self):
         mine = ["VM.Config.Cloudinit", "VM.Config.CDROM"]
         want = "add a cloud-init drive, set a new password or SSH key with cloud-init"
@@ -2485,6 +2504,8 @@ class Guests(unittest.TestCase):
             found = self.copy(["VM.Clone"], config, "qemu", new=new, paths={path: [right]})
             self.assertIn(f"{right} on {path}", found[0]["needs"])
             self.assertEqual(len(self.copy(["VM.Backup"], config, "qemu", new=new)), 1)
+        for text in ({"name": "cdrom"}, {"description": "cdrom,media=cdrom"}):  # no drive at all
+            self.assertEqual(len(self.copy(["VM.Clone"], {"agent": 1, **text}, "qemu", new=new)), 1)
 
     def test_clone_a_container(self):
         new = ["VM.Allocate", "VM.PowerMgmt", "VM.Console"]
@@ -3216,7 +3237,7 @@ class Guests(unittest.TestCase):
         paths = {"/storage/bk": WHOLE_STORAGE, "/storage/disks": SPACE}
         saved = "bk:backup/vzdump-lxc-300-2026_01_01-01_00_00.tar"
         for version, item, text, more in (
-            ("9.3.1", backup(300, 1), "ide2: disks:x-cloudinit,media=cdrom", "VM.Config.Cloudinit"),
+            ("9.3.1", backup(300, 1), "ide2: x:vm-1-cloudinit,media=cdrom", "VM.Config.Cloudinit"),
             ("8.4.1", backup(300, 1, volid=saved), "cmode: shell", "VM.Console"),
         ):
             listed = {"/nodes/one/storage/bk/content?backup": [item], SAVED: text + "\n"}
@@ -4970,7 +4991,7 @@ class OlderBackups(unittest.TestCase):
 
     def test_only_what_it_reads_counts(self):
         """For many guests the newest one is enough, so there is a lot left for the others."""
-        drive = "ide2: disks:x-cloudinit,media=cdrom\n"
+        drive = "ide2: disks:vm-100-cloudinit,media=cdrom\n"
         mine = ["VM.Allocate", "VM.PowerMgmt", "VM.Config.Cloudinit"]
         numbers = range(1, 9)
         listed = [backup(n, day) for n in numbers for day in (1, 2, 3)]
