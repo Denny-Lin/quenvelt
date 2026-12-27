@@ -168,6 +168,7 @@ OVER_SSH = "if you can reach it with SSH"
 NO_SECOND_FACTOR = "if {} has no second factor"
 PAST_SECOND_FACTOR = "if it gets past the second factor of {}"
 NOT_SWITCHED_OFF = "if the account {} is still there and not switched off"
+STILL_THERE = "if the account {} is still there"
 UNSEEN = "its settings could not be read"
 BLIND = "the account may copy or move it, but not read its settings"
 LATER_UNREAD = "changes that wait for the next restart could not be read"
@@ -212,10 +213,14 @@ Machine = collections.namedtuple(
     "name kind node rights more only users mine config changed plug how after placed",
     defaults=[False, ("", (), None, False), "", None, {}],
 )
+DISKS_OF = {"lxc": ("rootdir", "ct-vol"), "qemu": ("images", "vm-vol")}  # see storages_for
+TWICE = re.compile(  # a condition that a later one says more precisely
+    r"^if (node \S+|the server) runs Proxmox VE 9 and (?=.*\bif \1 runs Proxmox VE 9\.)"
+)
 # What a way has only for the program: if it leads into a copy, this copy as a machine, the settings
 # that the guest has afterwards, None if nobody knows them, if it is only there for the disks of
-# other guests, as there is a better one, and after a move into a pool, the rights on the guest, the
-# path of the pool, and the rights that come from it.
+# other guests, as there is a better one, and after a move into a pool, the rights on the guest,
+# and those that come from the pool with their path.
 INSIDE = ("copy", "machine", "then", "spare", "after")
 DISK_ELSEWHERE = (
     "it can start the disk of another guest, or a copy of it, as a new guest, but whether it can "
@@ -791,11 +796,13 @@ class Rights:
         number = guest["vmid"] if guest else random.randrange(9 * 10**8, 10**9)
         pools = {name or f"unused-{random.randrange(10**12)}"}
         found = set(self.world.privs(self.who, f"/vms/{number}", pools))
-        above = getattr(there, "lent", {}).get("Permissions.Modify")
-        if above:  # what it gives itself above the pools also counts for what is in them
-            after = self.world.with_entry(self.who, above)
-            found |= {"Permissions.Modify"} & after.privs(self.who, f"/vms/{number}", pools).keys()
-        return found | (others & {"Permissions.Modify"})
+        # What it gives itself above counts here too, unless a deeper entry hides it.
+        for rights in (there, others):
+            above = getattr(rights, "lent", {}).get("Permissions.Modify")
+            after = above and self.world.with_entry(self.who, above)
+            if after and "Permissions.Modify" in after.privs(self.who, f"/vms/{number}", pools):
+                found.add("Permissions.Modify")
+        return found
 
 
 class World:
@@ -824,6 +831,7 @@ class World:
         self.wrong = set()  # paths with less than this says, for a reason that it does not see
         self.open_token = False  # it does not know if the token that asks has limits
         self.unseen = set()  # groups with members that it may not see
+        self.doubtful = set()  # groups that may only have permissions left
         self.built_in = built_in  # the roles that nobody can change
         self.gone = frozenset(gone)  # groups and users that only have permissions left
         self.of, self.denied = {}, {}  # what owners and is_denied have found out before
@@ -846,7 +854,7 @@ class World:
 
     def if_there(self, names):
         """The condition for groups that it only knows from permissions, which can stay."""
-        some = [name for name in names if name in self.unseen and not self.groups.get(name)]
+        some = [name for name in names if name in self.doubtful and not self.groups.get(name)]
         return f"if {named('group', some)} still exist{'s' * (len(some) == 1)}" if some else None
 
     def with_entry(self, who, path):
@@ -1078,6 +1086,7 @@ def read_world(api, user, rights):
         unseen = set()
     else:  # these can have members that it does not see
         unseen = {name for name in groups.keys() - listed if ("group", name) not in gone}
+    doubtful = {name for name in groups.keys() - listed if ("group", name) not in gone}
     pools, names = read_pools(api)
     token = token_of(user)
     limits = [True]
@@ -1094,7 +1103,7 @@ def read_world(api, user, rights):
     worlds = [world for world in worlds if world.fits(user, rights)]
     if worlds:  # the first one has limits, which is sure to be right
         worlds[0].open_token = len(worlds) > 1
-        worlds[0].unseen = unseen
+        worlds[0].unseen, worlds[0].doubtful = unseen, doubtful
     return worlds[0] if worlds else None
 
 
@@ -1321,8 +1330,8 @@ class Passwords:
         factor. asks is False if nothing asks for a password after the login.
         """
         realm, first = user.rpartition("@")[2], off
-        if not right and user not in self.listed:
-            first = NOT_SWITCHED_OFF.format(user)
+        if user not in self.listed:
+            first = (STILL_THERE if right else NOT_SWITCHED_OFF).format(user)
         has, kind = self.has_second_factor(user), self.kinds[realm]
         if kind == "openid" or has is not False or realm in self.strict:
             # Proxmox never asks for a second factor then.
@@ -1620,7 +1629,7 @@ class Climb:
     It works out the rights after every change and goes on from there, without making any.
     """
 
-    # Known gap: this does not check every change of roles and login realms.
+    # Known gap: this does not check every change of roles, permissions and login realms.
     USEFUL = re.compile("/(vms|pool|storage|sdn|mapping|nodes)(/|$)")
 
     def __init__(self, api, user, world, release, older=None):
@@ -1639,6 +1648,11 @@ class Climb:
         self.hidden = world.hidden(user)
         self.cut = False  # did it leave out some combination of groups?
         self.blind = set()  # groups with members that it could become, if it knew them
+
+    def is_there(self, name):
+        """The condition for a user that it only knows from a permission, which can stay."""
+        known = [self.accounts, {"root@pam"}, *self.start.world.groups.values()]
+        return None if any(name in some for some in known) else STILL_THERE.format(name)
 
     def mixes(self, world, names, account=None):
         """Which of these groups an account can be in at once, as far as it matters.
@@ -1791,7 +1805,7 @@ class Climb:
 
         # It can remove an entry with which it has less than without it.
         without = list(filter(None, (self.without(state, path, rights) for path in world.acl)))
-        for some in [without, *([one] for one in without if 1 < len(without) < 6)]:
+        for some in [*([one] for one in without if 1 < len(without) < 6), without]:
             if some:
                 names = " and ".join(sorted({name for *_, names in some for name in names}))
                 paths = ", ".join(path for path, *_ in some)
@@ -1851,9 +1865,9 @@ class Climb:
             # The list of its new groups must not be empty, unless it may change every user.
             if not lost or not (chosen or others or everyone):
                 return None
-            keep = chosen or sorted(others)[:1]
+            keep = chosen or (() if everyone else sorted(others)[:1])
             did, needs, only = into(f"move {account} from its groups to", keep)
-            if not set(chosen) - now:
+            if not set(keep) - now:
                 did = f"take {account} out of {named('group', lost)}"
             return did, [over(account), *needs], only, with_groups(account, keep, True)
 
@@ -1934,7 +1948,7 @@ class Climb:
             right, realm = over(name), name.rpartition("@")[2]
             if not right or (name == me and not token):
                 continue
-            off = switched_off(self.accounts.get(name, {}))
+            off = switched_off(self.accounts.get(name, {})) or self.is_there(name)
             token_too = self.refused is not True or self.older
             limited_too = gifts and self.refused is not False and name != "root@pam"
             password = realm in passwords and not state.no_password and name != "root@pam"
@@ -3171,9 +3185,12 @@ class Guests:
             add(mine, name, f"the pool {name}", known=self.old_pool(name))
         # What it may do in a pool that it makes, or that the server does not list for it
         unseen, sees = rights.below("/pool"), "Pool.Audit" in asker.below("/pool")
+        paths = [f"/pool/{name}" for name in self.pools]
         self.sees_pools = sees and all(
-            "Pool.Audit" in asker.ask(f"/pool/{name}") for name in self.pools
+            "Pool.Audit" in asker.ask(path) and "Pool.Audit" in asker.below(path) for path in paths
         )
+        if rights.world and rights.world.hidden(rights.who):  # there is one that is not listed
+            self.sees_pools = False
         self.new_pool = unseen if held(unseen, "Pool.Allocate") else None
         self.other_pool = None if sees else unseen
         if self.new_pool:
@@ -3693,8 +3710,7 @@ class Guests:
 
     def target_for(self, source, node, home, kind):
         """The right to put the disks of a copy in a storage of this node, or None."""
-        contents = ("rootdir", "ct-vol") if kind == "lxc" else ("images", "vm-vol")
-        for storage, right in storages_for(self.storages, node, *contents):
+        for storage, right in storages_for(self.storages, node, *DISKS_OF[kind]):
             if source.restored or node == home or (storage["shared"] and home in storage["nodes"]):
                 return right
         return None
@@ -4531,7 +4547,7 @@ class Guests:
 
     def moves(self, guest, mine):
         """The pools that it can move the guest into. For each different one the words, what it
-        takes, a condition, the rights on the guest by then, the path, and the rights from there.
+        takes, a condition, the rights on the guest by then, and those from there with their path.
         """
         right, home = held(mine, "VM.Allocate"), guest.get("pool")
         if not right or guest.get("status") == "deleted":
@@ -4555,23 +4571,24 @@ class Guests:
                 continue  # another pool with the same rights gives the same answer
             tried.add(same)
             words = f"into {f'the pool {name}' if name else 'a new pool'}"
-            yield words, needed, also(only, self.old_pool(name)), after, path, after & there - mine
+            brings = {name: held(there, name, path) for name in after & there - mine}
+            yield words, needed, also(only, self.old_pool(name)), after, brings
 
     def move_ways(self, guest, config, mine):
         """Move the guest into a pool where the account may do more."""
         moves, pools = [], list(self.moves(guest, mine))
         opens = any(held(there, "VM.Config.Disk") for there in (mine, *(one[3] for one in pools)))
-        for words, needed, only, after, path, needs_there in pools:
+        for words, needed, only, after, brings in pools:
             sure = [step["after"][0] for step in self.stones(moves, mine) if is_sure([step])]
             if any(self.tools(after) <= self.tools(rights) for rights in sure):
                 continue  # this one gives it nothing more
             found = self.ways(guest, config, after, mine)
             found = [step for step in found if not step.get("reads")]
             for step in self.also_inside(found, mine | after):
-                needs_all = [f"{n} on {path}" if n in needs_there else n for n in step["needs"]]
+                needs_all = [brings.get(need, need) for need in step["needs"]]
                 how = f"move it {words} and {step['how']}"
                 kept = {key: step[key] for key in ("copy", "then") if key in step}
-                kept["after"] = after, path, needs_there
+                kept["after"] = after, brings
                 known = also(only, step.get("only"))
                 moves.append(way(how, *needed, *needs_all, only=known, **kept))
             if not opens and is_sure(moves):
@@ -4673,7 +4690,7 @@ class Guests:
         # A backup in the mode "stop" restarts a guest that runs.
         # So does moving a container to another node.
         running, backup, instead = guest.get("status") == "running", None, None
-        if running and not guest.get("hastate") and "VM.Backup" in mine:
+        if running and guest.get("hastate") in (None, "ignored") and "VM.Backup" in mine:
             backup = storage_for(self.storages, guest.get("node"), "backup")
         other = unsure = None
         if running and kind == "lxc" and "VM.Migrate" in mine:
@@ -4939,13 +4956,16 @@ class Guests:
             int(guest["vmid"]): {**guest, "visible": True}
             for guest in self.api.get("/cluster/resources", type="vm")
         }
-        items = [item for storage in self.storages.values() for item in storage["backups"]]
+        items = [
+            {**item, "home": self.home_of(item, storage)}
+            for storage in self.storages.values() for item in storage["backups"]
+        ]
         former = {}
         for item in sorted(items, key=lambda item: -int(item.get("ctime") or 0)):
             if not item.get("vmid"):
                 continue
             number, kind = int(item["vmid"]), backup_kind(item)
-            about = {"vmid": number, "type": kind, "node": item["node"], "visible": False}
+            about = {"vmid": number, "type": kind, "node": item["home"], "visible": False}
             if listed.setdefault(number, about)["type"] != kind:
                 # Another guest had this number before, and only its backups are left.
                 former.setdefault(number, {**about, "status": "deleted"})
@@ -4955,6 +4975,15 @@ class Guests:
             if found:
                 listed.setdefault(int(found[1]), {"vmid": int(found[1]), "visible": False})
         return sorted([*listed.values(), *former.values()], key=lambda guest: int(guest["vmid"]))
+
+    def home_of(self, item, storage):
+        """The node to assume for the guest of a backup. Every node lists what is in a shared
+        storage, so this is one that can restore it, if there is any.
+        """
+        nodes = [item["node"], *(sorted(storage["nodes"]) if storage["shared"] else ())]
+        disks = DISKS_OF[backup_kind(item)]
+        fits = (node for node in nodes if storage_for(self.storages, node, *disks))
+        return next(fits, item["node"])
 
     def refusal(self, number):
         """Why no new guest can have this number, or None. Every account may ask that."""
@@ -5197,8 +5226,9 @@ class Guests:
         One that runs only sees it at once with hotplug, which can be off.
         """
         number, config = guest["vmid"], step["then"] if "then" in step else config
-        after, path, _ = step.get("after") or (guest["mine"], None, ())
-        asks = {need.removesuffix(f" on {path}") for need in step["needs"]}
+        after, brings = step.get("after") or (guest["mine"], {})
+        plain = {words: name for name, words in brings.items()}
+        asks = {plain.get(need, need) for need in step["needs"]}
         # To go back to a new snapshot restarts the guest without the changes that wait for that.
         snapshot = "with a snapshot" in step["how"]
         starts = "restart it" in step["how"] and not snapshot or not may_run(guest)
@@ -5293,15 +5323,18 @@ class Guests:
                 if guest.get("lock"):
                     only = also(only, f"once guest {number} is not locked any more")
                 more = [need for need in step["needs"] if " on " in need]
-                more = [re.sub(" on it$", f" on guest {number}", need) for need in more]
+                more = [re.sub(" on it(?= in |$)", f" on guest {number}", need) for need in more]
                 users, then = guest.get("users"), step.get("then")
                 if "then" in step and guest["type"] == "lxc":
                     users = None if then is None else users_of(then)
-                after, path, new = step.get("after") or (before, None, ())
+                after, brings = step.get("after") or (before, {})
                 # It can change the disks before a move into a pool, or with other rights after it.
                 # If it does that before, it can still start the guest after it.
                 for mine in (after,) if before <= after else (after, before):
-                    placed = [n for n in new if mine is after or n == "VM.PowerMgmt"]
+                    placed = {
+                        name: words for name, words in brings.items()
+                        if mine is after or name == "VM.PowerMgmt"
+                    }
                     right = held(mine, "VM.Config.Disk")
                     if not right:
                         continue
@@ -5313,7 +5346,7 @@ class Guests:
                             *(f"guest {number}", guest["type"], guest["node"], rights, more, only),
                             *(users, mine, then, "then" in step),
                             *(self.plug(guest, configs.get(number), step, mine), step["how"]),
-                            *(after, {name: f"{name} on {path}" for name in placed}),
+                            *(after, placed),
                         )
                     )
         return sorted(machines, key=lambda one: rank({"only": also(one.only, one.plug[2])}))
@@ -5550,16 +5583,16 @@ class Guests:
             whose.setdefault(owner, owners[owner])
         for number, owner in sorted(whose.items()) if guest["visible"] else ():
             itself, name = owner is guest, f"guest {number}"
-            for words, needed, only, after, path, there in self.moves(owner, owner["mine"]):
-                if not there & rights:
+            for words, needed, only, after, brings in self.moves(owner, owner["mine"]):
+                if rights.isdisjoint(brings):
                     continue
                 moved = {**owner, "mine": after}
                 given = moved if itself else guest, disks, machines, config
-                before = {need if itself else f"{need} on {name}": need for need in there}
+                told = {n if itself else f"{n} on {name}": there for n, there in brings.items()}
                 if not itself:
                     needed = [need if " on " in need else f"{need} on {name}" for need in needed]
                 for step in self.disk_ways(*given, {**owners, number: moved}):
-                    needs = [f"{before[n]} on {path}" if n in before else n for n in step["needs"]]
+                    needs = [told.get(need, need) for need in step["needs"]]
                     if needs == step["needs"]:
                         continue  # it takes nothing from the pool
                     step["how"] = f"move {'it' if itself else name} {words} and {step['how']}"
@@ -5567,7 +5600,7 @@ class Guests:
                     if only or "only" in step:
                         step["only"] = also(only, step.get("only"))
                     if itself:
-                        step["after"] = after, path, there
+                        step["after"] = after, brings
                     found.append(step)
         return found
 
@@ -5884,11 +5917,11 @@ class Guests:
         def states():
             """Each guest as it is now, and in each pool that the account can move it into."""
             for guest in guests if old else ():
-                yield guest, None, guest["mine"], None, ()
+                yield guest, None, guest["mine"], {}
                 for move in self.moves(guest, guest["mine"]) if guest["visible"] else ():
                     yield guest, move[:3], *move[3:]
 
-        for guest, move, mine, path, there in states():
+        for guest, move, mine, brings in states():
             number, status, only = guest["vmid"], guest.get("status"), None
             right = held(mine, "VM.Monitor")
             off, power = status != "running", held(mine, "VM.PowerMgmt")
@@ -5917,7 +5950,7 @@ class Guests:
                 how = f"{start} {words} and {how}"
                 needs += [n if " on " in n else f"{n} on guest {number}" for n in needed]
             for need in [right, power] if off and power else [right]:
-                needs.append(f"{need} on {path if need in there else f'guest {number}'}")
+                needs.append(brings.get(need, f"{need} on guest {number}"))
             yield way(
                 how,
                 *needs,
@@ -6286,7 +6319,10 @@ class Guests:
             above = [rights.lent.get(right) for rights in there if right in rights]
             return need if None in above or not above else f"{right} on {above[0]}"
 
-        return {**step, "needs": list(dict.fromkeys(map(where, step["needs"])))}
+        step = {**step, "needs": list(dict.fromkeys(map(where, step["needs"])))}
+        if step.get("only"):  # the version of a node is not needed twice
+            step["only"] = TWICE.sub("", step["only"])
+        return step
 
 
 # ---------------------------------------------------------------------- backups
@@ -6860,7 +6896,7 @@ def show(report):
                 lines.append(f"{indent}    with {', '.join(step['needs'])}")
 
     def names(which):
-        return ", ".join(which).replace("*", "some that it may not list")
+        return ", ".join("some that it may not list" if name == "*" else name for name in which)
 
     control, maybe = report["full_control"], report["maybe"]
     answer = "YES" if is_sure(control) else "MAYBE" if control or any(maybe.values()) else "no"
@@ -6887,7 +6923,7 @@ def show(report):
     if is_sure(control):
         lines.append("Guests and backups: all of them, because of the full control above")
         if lacks or any(storage["type"] == "pbs" for storage in report["backups"]):
-            lines[-1] += ", but a backup server may not let the node delete its backups"
+            lines[-1] += ", but a backup server may not let the node read or delete its backups"
         lines.append("Without it:")
     taken = [g for g in guests if any(not step.get("reads") for step in g["ways"])]
     readable = [g for g in guests if g["ways"] and g not in taken]
@@ -6930,6 +6966,7 @@ def show(report):
             if entry["protected"]:
                 lines.append(
                     f"    {entry['protected']} protected, but it can remove the protection"
+                    + " (if the backup server lets the node do that)" * (entry["type"] == "pbs")
                 )
         if entry["type"] == "pbs" and entry["seen"]:
             # Of the others, it only knows that they are there.
@@ -6939,7 +6976,7 @@ def show(report):
                     what = f"{count}{' more' if sure and only else ''} backup{'s' * (count > 1)}"
                     only = only.replace("it)", "them)") if count > 1 else only
                     line = f"  {entry['storage']}: can read the files inside {what}{only}"
-                    lines.append(line)
+                    lines.append(line + ", in virtual machines only from known file systems")
         if entry["unknown"]:
             what = " and ".join(entry["unknown"])
             lines.append(f"  {entry['storage']}: may have more backups, since {what}")

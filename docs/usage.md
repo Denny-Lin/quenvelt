@@ -45,7 +45,7 @@ Backups it can delete: 4 of 5, and maybe 1 more
   vault: 0 and maybe 1 more, of guests 200
     - delete them (if the backup server lets the node delete them)
         with VM.Backup, Datastore.AllocateSpace on /storage/vault
-  vault: can read the files inside 1 backup
+  vault: can read the files inside 1 backup, in virtual machines only from known file systems
 ```
 
 This is what it printed on a test node with five guests. `100 files` is guest 100 with the name
@@ -92,10 +92,11 @@ Exit code: 0 done, whatever it found, 1 error, 2 wrong usage, 130 stopped with C
 - **`YES`**, or a way without a condition: the permissions and settings allow it, and `quenvelt`
   knows of nothing else that is needed. It does not try it.
 - **`Without it:`** comes after certain full control. The account has all guests and backups then.
-  The lists below show what it could do without that, with the rights that it has now. Some of these
-  can come from the same role as the full control. The lists are not complete: ways that take another
-  step first, such as joining a group, are missing, or only some of them are there. To see what is
-  left, take the full control away and run it again.
+  Only a Proxmox Backup Server has permissions of its own, so it may not let the node read or delete
+  the backups there. The lists below show what it could do without that, with the rights that it has
+  now. Some of these can come from the same role as the full control. The lists are not complete:
+  ways that take another step first, such as joining a group, are missing, or only some of them are
+  there. To see what is left, take the full control away and run it again.
 - The line that starts with **`with`** below a way lists the privileges that this way needs. If the
   way logs in as another account, the privileges of your account come first, then those of the other
   account.
@@ -154,7 +155,7 @@ These words can also be in the answer:
 | `prune, which leaves the newest backup of every guest` | the account can delete the older backups, but not the newest one |
 | `delete those without a guest number in their name` | backups that somebody has renamed, for example. Those of a deleted guest still have its number |
 | `1 protected, but it can remove the protection` | one of the backups in the number above is protected |
-| `can read the files inside 1 backup` | the account can read single files out of this backup, without restoring it |
+| `can read the files inside 1 backup` | the account can read single files out of this backup, without restoring it. In the backup of a virtual machine, Proxmox VE only opens the file systems that it knows, and none that is encrypted |
 | `This is for what it can do if it does this first` | the gap is only about the ways after that step, not about what the account can do now |
 | `withdraw its waiting change of agent`, `with revert=hotplug` | undo a change that waits for the next restart, Revert in the web interface |
 | `which applies its waiting changes` | the restart also puts these changes into effect |
@@ -196,8 +197,9 @@ of a start or lists `VM.PowerMgmt`.
 | `others` | rights that may lead further, in the same form as ways. Empty if full control is certain |
 | `notes` | what could not be read, and what else the account may be able to do |
 
-If full control is certain, the account has all guests and backups. The lists then show what it
-could do without that, but they are not complete, see `Without it:` above.
+If full control is certain, the account has all guests and backups, except that a Proxmox Backup
+Server has permissions of its own. The lists then show what it could do without that, but they are
+not complete, see `Without it:` above.
 
 An entry in `guests`:
 
@@ -217,7 +219,7 @@ An entry in `backups`:
 |---|---|
 | `storage`, `type` | name and type of the storage |
 | `seen` | how many backups the account can see there |
-| `opened` | how many of them `quenvelt` read the settings of. In a storage of the type `pbs`, the account can read single files out of these, and out of the other ones if the server allows it |
+| `opened` | how many of them `quenvelt` read the settings of. In a storage of the type `pbs`, the account can read single files out of these, and out of the other ones if the server allows it. `quenvelt` does not try that, and in virtual machines it depends on the file system |
 | `deletable`, `maybe` | how many the account can delete, and how many more under a condition |
 | `protected` | how many of those in `deletable` and `maybe` are protected |
 | `guests` | the numbers of the guests that the backups in `deletable` and `maybe` belong to. A backup without a guest number in its name is not in it |

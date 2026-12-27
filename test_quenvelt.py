@@ -3124,7 +3124,7 @@ class Guests(unittest.TestCase):
             ("9.3.1", "9.2.32", {"two": "9.2.21"}, None), ("9.2.1", "9.2.1", {"one": "9.2.20"}, ""),
             ("9.2.1", "9.2.1", {"one": "9.2.21", "two": "9.2.21"}, None),
             ("9.2.1", "9.2.1", {"two": "9.2.21"}, f"if {old}"), ("9.2.1", "9.2.33", {}, ""),
-            ("9.3.1", lost, {}, f"if {runs} and if {late}"), ("8.4.1", lost, {}, ""),
+            ("9.3.1", lost, {}, f"if {late}"), ("8.4.1", lost, {}, ""),
             ("9.2.1", lost, {}, f"if {runs} and if {old} or {late}"),
         ):
             far = {"/nodes": [{"node": "one"}, {"node": "two"}], "/nodes/two/network": [],
@@ -3754,6 +3754,23 @@ class Guests(unittest.TestCase):
         there["inherited"]["/pool"].pop(0)
         self.assertEqual(self.ways(["VM.Allocate"], {"agent": 1}, **there), [])
 
+    def test_a_right_that_it_only_has_above_the_pool(self):
+        """Permissions.Modify on /pool may not go down, but it can change that."""
+        roles = {"All": [ADMIN], "Pools": ["Pool.Allocate", "Pool.Audit"],
+                 "Move": ["VM.Allocate", "VM.Audit"], "See": ["Sys.Audit"]}
+        for path, sees in (("/pool", 0), ("/pool", 1), ("/pool/lab", 0), ("/pool/lab", 1)):
+            acl = [entry("bob@pve", "All", path, 0), entry("bob@pve", "Pools", path),
+                   entry("bob@pve", "Move", "/vms/100")]
+            acl += [entry("bob@pve", "See", "/access")] * sees
+            fake = Cluster("bob@pve", acl, roles, pools={"lab": []}, **{
+                "/pools": [{"poolid": "lab"}], "/cluster/resources": [guest(100)],
+                "/nodes/one/qemu/100/config": {"agent": 0, "ostype": "l26"}})
+            ways = quenvelt.examine(fake, "bob@pve")["guests"][0]["ways"]
+            self.assertEqual(how(ways), [
+                "move it into the pool lab and give itself every right on it"])
+            self.assertEqual(ways[0]["needs"], [
+                "VM.Allocate", "Pool.Allocate on /pool/lab", f"{ADMIN} on {path}"])
+
     def test_move_a_guest_out_of_a_pool(self):
         pool = ["Pool.Allocate", "Pool.Audit", AGENT_RIGHT]
         for home, count in ((["Pool.Audit"], 0), (["Pool.Audit", "Pool.Allocate"], 1)):
@@ -4113,6 +4130,28 @@ class Guests(unittest.TestCase):
             still = "if it is still a container and not protected"
             self.assertEqual(found[-1]["only"],
                              still + " and if the guest is on node one" * (count > 1))
+
+    def test_a_backup_that_several_nodes_list(self):
+        """The guest can be on each of them, so it takes one that can restore the backup."""
+        rights = {"/vms/100": ["VM.Backup", "VM.PowerMgmt", "VM.Console"], "/storage/bk": SPACE,
+                  "/storage/disks": SPACE}
+        volume = "bk:backup/vzdump-lxc-100-2026_01_01-01_00_00.tar"
+        for shared, disks, where in ((1, "one", "one"), (1, "two", "two"), (0, "one", "one"),
+                                     (0, "two", None)):
+            answers = {"/version": {"version": "9.3.1"}, "/cluster/resources": [],
+                       "/nodes": [{"node": "one"}, {"node": "two"}]}
+            for node in ("one", "two"):
+                saved = [backup(100, 1, volid=volume)] if shared or node == "one" else []
+                answers.update({
+                    f"/nodes/{node}/network": [],
+                    f"/nodes/{node}/storage": [{**BACKUPS, "shared": shared},
+                                               *([DISKS] if node == disks else [])],
+                    f"/nodes/{node}/storage/bk/content?backup": saved,
+                    f"/nodes/{node}/vzdump/extractconfig": "cmode: shell\nunprivileged: 1\n"})
+            report = quenvelt.examine(Fake(rights, answers=answers), "bob@pve")
+            found = [step for step in report["guests"][0]["ways"] if "over itself" in step["how"]]
+            self.assertEqual([step["only"].rpartition(" and ")[2] for step in found],
+                             [f"if the guest is on node {where}"] if where else [])
 
     def test_a_guest_that_only_a_backup_knows(self):
         """There can be another one with this number now, and maybe of the other kind."""
@@ -5559,7 +5598,8 @@ Backups it can delete: at least 3 of 7, and maybe 1 more
     1 protected, but it can remove the protection
   a: may have more backups, since it snows
   b: 0 and maybe 1 more
-  b: can read the files inside 2 backups (if the backup server lets the node read them)
+  b: can read the files inside 2 backups (if the backup server lets the node read them), in \
+virtual machines only from known file systems
 
 Note: something"""
 
@@ -6367,8 +6407,11 @@ class Waiting(unittest.TestCase):
         self.assertEqual(how(found), [want + self.AGENT_WAYS])
         self.assertEqual(found[0]["needs"][1:], ["VM.Backup", SPACE[0] + " on /storage/bk"])
         # A backup does not restart a guest in high availability.
-        found = self.ways([AGENT_RIGHT, "VM.Backup"], off, on, stores=[BACKUPS], hastate="x")
-        self.assertTrue(found[0]["only"].endswith(" and after its next restart"))
+        for state in ("started", "stopped", "x"):
+            found = self.ways([AGENT_RIGHT, "VM.Backup"], off, on, stores=[BACKUPS], hastate=state)
+            self.assertTrue(found[0]["only"].endswith(" and after its next restart"))
+        found = self.ways([AGENT_RIGHT, "VM.Backup"], off, on, stores=[BACKUPS], hastate="ignored")
+        self.assertEqual(how(found), [want + self.AGENT_WAYS])  # it is as if it was not in it
         # The other way round, it works now, whatever comes later.
         for changes in ({"agent": 0}, {"agent": None}):
             found = self.ways([AGENT_RIGHT, "VM.PowerMgmt"], on, changes)
@@ -10626,13 +10669,11 @@ class Changes(unittest.TestCase):
             joins = [entry("bob@pve", "Joins", f"/access/groups/{name}")
                      for name in ("look", "ops")]
             groups = {"look": set(), "ops": {"bob@pve"}}
-            joined = 'add bob@pve to the group "look" and '
-            for role, more in (("PVEAuditor", {}), ("Joins", {
-                    f"{joined}remove any second factor of ann@corp, {words}{end}": None})):
+            # Even if it can change every user, this one may be gone.
+            for role in ("PVEAuditor", "Joins"):
                 found = full(kind, *joins, entry("look", role, "/access/groups"), sees=some,
                              names=("eve@pve",), groups=groups)
-                self.assertEqual(found.pop(words + end), f"{unsure} and {gone}")
-                self.assertEqual(found, more)
+                self.assertEqual(found, {words + end: f"{unsure} and {gone}"})
         self.assertEqual(self.cluster(
             sees, entry("eve@pve", "Administrator"), entry("bob@pve", "Realms", REALMS, 0),
             entry("ann@corp", "Change", "/access"), who=(), roles=roles, **{
@@ -10758,6 +10799,45 @@ class Changes(unittest.TestCase):
         self.assertEqual(how(found), [
             'create a new user in the group "old", which can do everything'])
         self.assertEqual(found[0]["only"], 'if the group "old" still exists')
+        # The same if it may change every user, and only an entry on that group hides it.
+        some = [entry("bob@pve", "PVEAuditor", "/access"),
+                entry("bob@pve", "PVEUserAdmin", "/access")]
+        hides = entry("bob@pve", "Realms", "/access/groups/old")
+        for acl, only in (([*some, hides], 'if the group "old" still exists'), (some, None)):
+            report = self.cluster(old, who=acl, roles=roles).examine()
+            first = report["full_control"][0]
+            self.assertEqual(first.get("only"), only)
+            self.assertIn(f"Full control of Proxmox: {'MAYBE' if only else 'YES'}",
+                          quenvelt.show(report))
+
+    def test_a_user_with_only_an_entry_left(self):
+        """The list does not have this one, but it may also be one that the account cannot see."""
+        roles = {"All": [ADMIN, "Group.Allocate"]}  # with this one, it sees who is in a group
+        acl = [entry("bob@pve", "PVEAuditor", "/access"), entry("eve@pve", "Administrator"),
+               entry("bob@pve", "All", "/access/groups"),
+               entry("bob@pve", "PVEUserAdmin", "/access/realm/pve")]
+        for listed, groups, only in (
+            (("bob@pve",), {}, "if the account eve@pve is still there"),
+            (("bob@pve", "eve@pve"), {}, None), (("bob@pve",), {"a": {"eve@pve"}}, None),
+        ):
+            found = self.cluster(*acl, who=(), roles=roles, groups=groups, **{
+                "/access/users": [{"userid": name} for name in listed]}).examine()
+            ways = [step for step in found["full_control"] if "set a new password" in step["how"]]
+            self.assertEqual([step.get("only") for step in ways], [only], (listed, groups))
+
+    def test_which_groups_a_user_leaves(self):
+        """A move to other groups says so, even if the user only has to leave one."""
+        roles = {"Joins": ["User.Modify"], "Runs": ["VM.Audit", AGENT_RIGHT]}
+        acl = [entry("bob@pve", "PVEAuditor", "/access"), entry("bob@pve", "Runs", "/vms"),
+               entry("off", "NoAccess", "/vms/100")]
+        some = [entry("bob@pve", "Joins", f"/access/groups/{name}") for name in ("off", "mine")]
+        whole = [entry("bob@pve", "Joins", "/access/groups")]
+        for more, where in ((some, 'move bob@pve from its groups to the group "mine"'),
+                            (whole, 'take bob@pve out of the group "off"')):
+            found = self.ways(*acl, *more, who=(), roles=roles,
+                              groups={"off": {"bob@pve"}, "mine": set()})
+            self.assertTrue(found[0]["how"].startswith(f"{where} and run commands"),
+                            found[0]["how"])
 
     def test_users_that_it_does_not_see(self):
         """One of these may be gone, but not the permissions of that user."""
@@ -11028,6 +11108,10 @@ class Changes(unittest.TestCase):
             f"remove the permissions of bob@pve on {lan}, /storage/disks{end}"])
         self.assertIn("with libpve-access-control 9.2.3 or later",
                       ways(net, store, version="9.2.1")[0]["only"])
+        # It only names those that matter, also if it could remove others.
+        spare = entry("bob@pve", "Store", "/storage/spare")
+        self.assertEqual(how(ways(store, spare)),
+                         [f"remove the permissions of bob@pve on /storage/disks{end}"])
         # The rights of a pool do not count for new guests in it while it has less there.
         acl[1] = entry("bob@pve", "New", "/pool")
         self.assertEqual(ways(entry("bob@pve", "Pool", "/pool/lab"), pools={"lab": []})[0]["how"],
@@ -12206,6 +12290,66 @@ class Together(unittest.TestCase):
                 self.assertEqual(found["guests"][1]["ways"], [])
                 self.assertNotIn("if you control", str(found["notes"]))
 
+    def test_a_move_and_an_entry_on_the_guest(self):
+        """The entry of its group hides what the account gives itself on /vms, also in a pool."""
+        roles = {"All": [ADMIN, "VM.Audit"], "Big": ["VM.Audit", "VM.Allocate"],
+                 "Pool": ["Pool.Allocate", "Pool.Audit"]}
+        moves = "move it into the pool lab and give itself every right on it"
+        for stays, hidden in ((0, True), (1, True), (1, False)):
+            acl = [entry("bob@pve", "All", "/vms", stays), entry("bob@pve", "Pool", "/pool"),
+                   entry("bob@pve", "PVEAuditor", "/access")]
+            acl += [entry("ops", "Big", "/vms/100")] if hidden else []
+            answers = {"/pools": [{"poolid": "lab"}], "/cluster/resources": [guest(100)],
+                       "/nodes/one/qemu/100/config": {"agent": 0, "ostype": "l26"}}
+            fake = Cluster("bob@pve", acl, roles, {"ops": {"bob@pve"}}, {"lab": []}, **answers)
+            ways = how(quenvelt.examine(fake, "bob@pve")["guests"][0]["ways"])
+            self.assertTrue(ways)
+            self.assertNotIn(moves, ways)
+
+    def test_a_pool_inside_another_that_it_cannot_see(self):
+        """The guest may be in there, and then a move into another pool takes more."""
+        only = "if it is in no other pool"
+        roles = {"Move": ["VM.Allocate", "VM.Audit"], "See": ["Sys.Audit"],
+                 "Runs": [AGENT_RIGHT, "VM.Audit", "Pool.Allocate", "Pool.Audit"],
+                 "Pools": ["Pool.Audit", "Pool.Allocate"], "Less": ["VM.Config.Options"]}
+        for stays, sees, unsure in ((1, True, False), (0, True, True), (0, False, True),
+                                    (1, False, False)):
+            acl = [entry("bob@pve", *more) for more in (
+                ("Move", "/vms"), ("Runs", "/pool/lab"), ("Pools", "/pool"),
+                ("Pools", "/pool/prod", stays), ("Less", "/pool/prod"))]
+            acl += [entry("bob@pve", "See", "/access")] if sees else []
+            fake = Cluster("bob@pve", acl, roles, pools={"lab": [], "prod": [], "prod/db": []}, **{
+                "/pools": [{"poolid": name} for name in ("lab", "prod", "prod/db")[: 2 + stays]],
+                "/cluster/resources": [guest(100)],
+                "/nodes/one/qemu/100/config": {"agent": 1, "ostype": "l26"}})
+            found = quenvelt.examine(fake, "bob@pve")["guests"][0]["ways"]
+            self.assertTrue(how(found)[0].startswith("move it into the pool lab and run commands"))
+            self.assertEqual(only in found[0]["only"], unsure, (stays, sees))
+        # The entry of a pool that is not listed is enough to know that there is one.
+        acl = [entry("bob@pve", "Move", "/vms"), entry("bob@pve", "Runs", "/pool/lab"),
+               entry("bob@pve", "Pools", "/pool"), entry("bob@pve", "See", "/access"),
+               entry("bob@pve", "Less", "/pool/prod")]
+        fake = Cluster("bob@pve", acl, roles, pools={"lab": [], "prod": ["/vms/100"]}, **{
+            "/pools": [{"poolid": "lab"}], "/cluster/resources": [guest(100)],
+            "/nodes/one/qemu/100/config": {"agent": 1, "ostype": "l26"}})
+        for step in quenvelt.examine(fake, "bob@pve")["guests"][0]["ways"]:
+            self.assertTrue("move" not in step["how"] or only in step["only"], step)
+
+    def test_the_right_on_another_guest_in_a_pool(self):
+        """A need of the guest that gets the disk names that guest, not only "it"."""
+        found = self.look(
+            {"/vms/103": ["VM.Allocate", "VM.Audit", "VM.Config.Disk", "VM.PowerMgmt"],
+             "/vms/100": ["VM.Audit"], "/pool/lab": ["Pool.Audit", "VM.Config.Options"],
+             "/storage/dir": ["Datastore.Allocate", "Datastore.AllocateSpace", AUDIT]},
+            {number: ("lxc", {"rootfs": f"dir:{number}/vm-{number}-disk-0.raw", "unprivileged": 1,
+                              "ostype": system}, {"status": "stopped"})
+             for number, system in ((100, "debian"), (103, "unmanaged"))},
+            [{"storage": "dir", "type": "dir", "content": "backup,rootdir"}],
+            **{"/pools": [{"poolid": "lab"}], "/nodes/one/storage/dir/content?backup": []})
+        needs = str([step["needs"] for step in found[100]])
+        self.assertIn("VM.Config.Options on guest 103 in the pool lab", needs)
+        self.assertNotIn(" on it", needs)
+
     def test_the_newest_backup_after_a_move(self):
         """Datastore.Allocate only prunes. The pool adds the right to delete the last one."""
         note = ("it can also delete the newest backup of guest 100 in storage bk once it moves the "
@@ -12476,6 +12620,11 @@ class Report(unittest.TestCase):
             "notes": ["something"],
         }
         self.assertEqual(quenvelt.show(report), WHOLE)
+        # Such a server has a protection of its own, which the node may not be able to remove.
+        report["backups"][1]["protected"] = 1
+        want = "can remove the protection (if the backup server lets the node do that)"
+        self.assertIn(f"\n    1 protected, but it {want}\n", quenvelt.show(report))
+        report["backups"][1]["protected"] = 0
         reads, server = "can read the files inside", "if the backup server lets the node read"
         for seen, opened, lines in (
             (1, 0, [f"{reads} 1 backup ({server} it)"]), (1, 1, [f"{reads} 1 backup"]),
@@ -12485,13 +12634,14 @@ class Report(unittest.TestCase):
         ):
             report["backups"][1].update(seen=seen, opened=opened)
             text = quenvelt.show(report).split("\n")
+            known = ", in virtual machines only from known file systems"
             self.assertEqual([line for line in text if reads in line],
-                             [f"  b: {line}" for line in lines])
+                             [f"  b: {line}{known}" for line in lines])
         report["full_control"] = [quenvelt.way("this is root@pam")]
         text = quenvelt.show(report)
         self.assertIn("Full control of Proxmox: YES\n  - this is root@pam\n", text)
         whole = "\nGuests and backups: all of them, because of the full control above"
-        but = ", but a backup server may not let the node delete its backups"
+        but = ", but a backup server may not let the node read or delete its backups"
         self.assertIn(f"{whole}{but}\nWithout it:\n", text)
         for notes, end in ((["something"], ""), ([f"{quenvelt.NO_STORAGES} one"], but)):
             text = quenvelt.show({**report, "backups": report["backups"][:1], "notes": notes})
@@ -12499,6 +12649,7 @@ class Report(unittest.TestCase):
         report["full_control"] = []
         for kind, name, want in (
             ("users", "eve@pve", "can log in as these users: eve@pve"),
+            ("users", "a*b@pve", "can log in as these users: a*b@pve"),
             ("groups", "*", "can put a user into these groups: some that it may not list"),
             ("tokens", "amy@ldap", "can make an API token for these users: amy@ldap"),
         ):
