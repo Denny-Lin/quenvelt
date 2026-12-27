@@ -8877,11 +8877,12 @@ class Changes(unittest.TestCase):
         sees = entry("bob@pve", "PVEAuditor", "/access")
         realm = entry("bob@pve", "Realms", "/access/realm")
 
-        def full(group, version="9.3.1", realms=(), acl=(sees, realm), role="Administrator"):
+        def full(group, version="9.3.1", realms=(), acl=(sees, realm), role="Administrator",
+                 listed=()):
             fake = self.cluster(
                 *acl, entry(group, role), who=(), roles=roles, groups={group: set()},
                 **{"/access/domains": [{"realm": "pve", "type": "pve"}, *realms],
-                   "/version": {"version": version}})
+                   "/version": {"version": version}, "/nodes/one/apt/versions": list(listed)})
             self.report = fake.examine()
             return self.report["full_control"]
 
@@ -8891,7 +8892,16 @@ class Changes(unittest.TestCase):
         self.assertEqual(found, [{"how": new.format("office") + end.format("staff-office"),
                                   "needs": ["Realm.Allocate on /access/realm"]}])
         self.assertEqual(len(full("staff-office", "8.4.1")), 1)
-        self.assertEqual(full("staff-office", "8.3.1"), [])
+        # The package counts, and a node with an older version of Proxmox VE can have a new one.
+        newer = "with libpve-access-control 8.2.1 or later"
+        audit, listed = entry("bob@pve", "PVEAuditor", "/nodes"), [
+            {"Package": "libpve-access-control", "OldVersion": "8.2.0"}]
+        for version in ("8.3.1", None):  # None is an answer without a version
+            self.assertEqual([step["only"] for step in full("staff-office", version)], [newer])
+            for package, count in (("8.2.0", 0), ("8.2.1", 1), ("8.2.2", 1)):
+                listed[0]["OldVersion"] = package
+                found = full("staff-office", version, acl=(sees, realm, audit), listed=listed)
+                self.assertEqual([step.get("only") for step in found], [None] * count, package)
         self.assertEqual(full("staff-office", acl=(sees,)), [])
         for group in ("staff", "-office", "staff-", "staff-o", "staff-1st", "staff-pam",
                       "staff-" + "x" * 33):
@@ -8917,8 +8927,11 @@ class Changes(unittest.TestCase):
                          [new.format("office") + f"{join} and {self.RUNS}"])
         # If it does not see what the groups may do, it can only say which ones it can join.
         sees = entry("bob@pve", "PVEAuditor", "/access/groups")
-        for version, want in (("9.3.1", ["staff-office"]), ("8.3.1", [])):
-            self.assertEqual(full("staff-office", version, acl=(sees, realm)), [])
+        listed[0]["OldVersion"] = "8.2.0"
+        for version, more, want in (("9.3.1", (), ["staff-office"]), ("8.3.1", (audit,), []),
+                                    ("8.3.1", (), ["staff-office"])):
+            found = full("staff-office", version, acl=(sees, realm, *more), listed=listed)
+            self.assertEqual(found, [])
             self.assertEqual(self.report["maybe"]["groups"], want)
 
     def test_permissions_of_a_group_or_user_that_is_gone(self):
@@ -9052,7 +9065,8 @@ class Changes(unittest.TestCase):
                     for name in ("bob@pve", "ann@corp")],
                 "/access/domains": [{"realm": "pve", "type": "pve"},
                                     {"realm": "corp", "type": kind}]})
-            return how(fake.examine()["full_control"])
+            self.found = fake.examine()["full_control"]
+            return how(self.found)
 
         send = "send the logins of the realm corp to an OpenID provider of its own"
         again = "delete the realm corp, add it again with an OpenID provider of its own"
@@ -9065,7 +9079,11 @@ class Changes(unittest.TestCase):
         for kind, words in (("openid", send), ("ldap", again)):
             self.assertEqual(full(edit, deny, kind=kind, deny={"ann@corp"}),
                              [f"{words} that takes ann@corp out of all groups and {fill}"])
-            self.assertEqual(full(edit, deny, kind=kind, version="8.3.1", deny={"ann@corp"}), [])
+            found = full(edit, deny, kind=kind, version="8.3.1", deny={"ann@corp"})
+            self.assertEqual(found, [f"{words} that takes ann@corp out of all groups and {fill}"])
+            self.assertEqual(self.found[0]["only"], "with libpve-access-control 8.2.1 or later")
+            self.assertEqual(full(ann, kind=kind, version="8.3.1")[0].count("groups"), 0)
+            self.assertNotIn("only", self.found[0])
         own = entry("ann@corp", "NoAccess", "/access")
         self.assertEqual(full(edit, own, deny, deny={"ann@corp"}), [])
         # It can also put the user into groups with the name of the realm.

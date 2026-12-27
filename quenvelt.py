@@ -45,6 +45,7 @@ AGENT_DOES = (
 PATIENCE = 60  # seconds that it waits in total for guest agents
 # The package that brought a rule, and the first release of Proxmox VE that needs this version.
 Rule = collections.namedtuple("Rule", "package version release")
+OPENID_GROUPS = Rule("libpve-access-control", "8.2.1", (8, 4))
 RESTORE_SETS_PASSWORD = Rule("pve-container", "6.1.16", (9, 2, 31))
 FOREIGN_TOKENS_REFUSED = Rule("libpve-access-control", "9.2.1", (9, 2, 31))
 OLD_PACKAGE = "libpve-access-control older than 9.2.1"
@@ -257,9 +258,14 @@ class Release(tuple):
         return self
 
     def has(self, rule):
-        """True or False, or None if the server does not show how old the package is."""
-        if self < (9,) or self >= rule.release:
-            return self >= (9,)
+        """True or False, or None if the server does not show how old the package is.
+
+        No version 8 has the rules of version 9.
+        """
+        if self < (min(9, *rule.release[:1]),):
+            return False
+        if self.known and self >= rule.release:
+            return True
         if self.seen is None:
             self.seen = self.read()
         found = self.seen.get(rule.package)
@@ -1204,7 +1210,7 @@ def full_control(api, user, rights, version):
         maybe["users"] += [n for n in accounts if n.rpartition("@")[2] in outside and n != me]
         if not {"User.Modify", "Sys.Audit"} & rights.ask(top):  # these list all users
             maybe["users"].append("*")
-    if not sees and version >= (8, 4):
+    if not sees and version.has(OPENID_GROUPS) is not False:
         maybe["groups"] += sorted(set().union(*passwords.joins(rights, groups)[1].values()))
     everyone = can(top, "User.Modify")
     editable = {}
@@ -1700,7 +1706,8 @@ class Climb:
             return not whole and any(changes & world.privs(name, path).keys() for path in paths)
 
         by_realm, joins = self.passwords.joins(rights, self.strong)
-        joins = joins if self.release >= (8, 4) else {}
+        newer, can_name = self.release.has(OPENID_GROUPS), self.release.since(OPENID_GROUPS)
+        joins = joins if newer is not False else {}
 
         def said(name, realm):
             """In which groups an OpenID provider can put this user, in words. It can add some,
@@ -1711,7 +1718,7 @@ class Climb:
             now = {group for group in self.strong if name in world.groups[group]}
             for chosen in self.mixes(world, can_join - now, name):
                 yield f" that puts {name} into {named('group', chosen)}", with_groups(name, chosen)
-            if now and self.release >= (8, 4):
+            if now and newer is not False:
                 yield f" that takes {name} out of all groups", with_groups(name, (), True)
                 for chosen in self.mixes(world, can_join, name):
                     if now - set(chosen):
@@ -1731,7 +1738,8 @@ class Climb:
                     did = f"{self.passwords.sends(realm, 'openid')}{words}"
                     yield self.next(
                         state, f"{did}, let it create {name} again and log in as this user",
-                        outside[realm], world=after, who=name, no_password=True,
+                        outside[realm], only=can_name if words else None, world=after, who=name,
+                        no_password=True,
                     )
             elif realm in outside and (right or not off):
                 removes = right and not state.no_password
@@ -1744,8 +1752,11 @@ class Climb:
                     there = [("", before.world)]
                     for words, after in said(name, realm) if none and before is state else there:
                         if words or not (none and just_groups):
-                            yield self.next(before, f"{did}{words} and log in as {name}", *needs,
-                                            only=only, world=after, who=name, no_password=none)
+                            yield self.next(
+                                before, f"{did}{words} and log in as {name}", *needs,
+                                only=also(only, can_name if words else None), world=after,
+                                who=name, no_password=none,
+                            )
 
         if gifts and outside and not joins:
             joins = {min(outside): set()}
@@ -1760,6 +1771,7 @@ class Climb:
                     state,
                     f"{did}{again} and log in as a new user{where}",
                     outside.get(realm) or by_realm,
+                    only=can_name if chosen else None,
                     world=with_groups(new, chosen),
                     who=new,
                     no_password=True,
@@ -1929,7 +1941,7 @@ class Nodes:
                 self.silent[node["node"]] = NoAnswer(f"node {node['node']} is offline")
         # The first one is the node that it asks. Rights on packages are those of its real name.
         first = Release(release)
-        asked = self.names[0] if len(self.names) == 1 else "localhost"
+        self.asked = asked = self.names[0] if len(self.names) == 1 else "localhost"
         if first.known:
             first = Release(".".join(map(str, first)), lambda: packages_of(self, asked))
             self.releases = {None: first, asked: first}
@@ -1965,7 +1977,9 @@ class Nodes:
         if node in self.releases:
             return self.releases[node]
         self.used.add(node)
-        return Release(self.guessed)
+        found = Release(self.guessed, lambda: packages_of(self, self.asked) if node is None else {})
+        found.known = False
+        return found
 
     def either(self, find):
         """The ways that find returns, for the versions that the nodes may have.
