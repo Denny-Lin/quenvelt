@@ -6957,13 +6957,16 @@ def parse_target(text, port):
     if port is not None and not 0 < port < 65536:
         raise ValueError(f"this is not a port: {port}")
     text = text.strip()
-    if "://" not in text:
+    link = "://" in text
+    if not link:
         if text.count(":") > 1 and not text.startswith("["):
             text = f"[{text}]"  # a bare IPv6 address
         text = "https://" + text
     try:
         parts = urllib.parse.urlsplit(text)
         host = parts.hostname
+        if link and host:  # a link has the % in front of the name of a network card as %25
+            host = re.sub("%25(?=.)", "%", host, count=1)
         (host or "").encode("idna")  # this is how a name is looked up
         port = next(number for number in (port, parts.port, 8006) if number is not None)
     except ValueError:

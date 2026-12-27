@@ -12613,6 +12613,10 @@ class Target(unittest.TestCase):
             "https://pve.example.com:8006/#v1:0": ("pve.example.com", 8006),
             "2001:db8::1": ("2001:db8::1", 8006),
             "[2001:db8::1]:9000": ("2001:db8::1", 9000),
+            "fe80::1%25": ("fe80::1%25", 8006),  # network card number 25
+            "https://[fe80::1%en0]:8006/": ("fe80::1%en0", 8006),
+            "https://[fe80::1%25en0]:8006/": ("fe80::1%en0", 8006),
+            "https://[fe80::1%2525]:8006/": ("fe80::1%25", 8006),
         }.items():
             self.assertEqual(quenvelt.parse_target(text, None), want)
         self.assertEqual(quenvelt.parse_target("pve:1", 2), ("pve", 2))
