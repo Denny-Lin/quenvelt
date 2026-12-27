@@ -5342,6 +5342,21 @@ class Waiting(unittest.TestCase):
                 found = quenvelt.examine(fake, "bob@pve")["guests"][0]
                 self.assertEqual(len(found["ways"]), on)
                 self.assertEqual(found["unknown"], [quenvelt.LATER_UNREAD])
+                self.assertNotIn("waiting change", str(found["ways"]))  # the agent is there now
+            # What it takes a restart for may be gone by then.
+            now, waits = {"ide2": "disks:vm-100-cloudinit,media=cdrom"}, "if no waiting change of "
+            for status, mine, known in (
+                ("running", ["VM.PowerMgmt"], None), ("running", [], "after its next restart"),
+                ("stopped", ["VM.PowerMgmt"], None), ("stopped", [], "once somebody starts it"),
+            ):
+                for answer in (error, []):
+                    fake = Fake({"/vms/100": ["VM.Audit", "VM.Config.Cloudinit", *mine]}, answers={
+                        "/cluster/resources": [guest(100, status=status)],
+                        "/nodes/one/qemu/100/config": now, "/nodes/one/qemu/100/pending": answer})
+                    found = quenvelt.examine(fake, "bob@pve")["guests"][0]["ways"]
+                    want = [f"{waits}it prevents it" if answer else None, known]
+                    self.assertEqual([step.get("only") for step in found],
+                                     [" and ".join(filter(None, want)) or None])
 
     def test_it_asks_only_if_it_matters(self):
         """This saves one request for almost every guest."""
@@ -5759,6 +5774,13 @@ class Roots(unittest.TestCase):
                 found = self.folder(*mine, version=version, config=now,
                                     **{"/nodes/one/qemu/100/pending": [*others, entry]})
                 self.assertEqual(how(found), [want.format(f"guest 100{words}, restart it")])
+            # It cannot say what waits.
+            broken = {"/nodes/one/qemu/100/pending": quenvelt.Refused(500, "x")}
+            now = {**config, "hotplug": "disk"}
+            found = self.folder(*mine, version=version, config=now, **broken)
+            self.assertEqual(how(found), [want.format("guest 100, restart it")])
+            self.assertIn("if no waiting change of guest 100 prevents it", found[0]["only"])
+            self.assertIn("Full control of Proxmox: MAYBE", self.text)
             # A clone keeps it.
             given = {"stores": [DISKS], "rights": {"/storage/disks": SPACE}, "version": version}
             new = ["VM.Allocate", "VM.Config.Disk", "VM.PowerMgmt", agent]
@@ -8952,9 +8974,18 @@ class Changes(unittest.TestCase):
                 report = self.cluster(*acl, groups=groups, roles=roles, **drive,
                                       **{pending: error}).examine()["guests"][0]
                 self.assertEqual(len(report["ways"]), 1)
+                self.assertIn("if no waiting change of it prevents it", report["ways"][0]["only"])
                 self.assertEqual(len(report["unknown"]), 1)
                 self.assertTrue(report["unknown"][0].startswith(quenvelt.LATER_UNREAD))
                 self.assertEqual("ops" in report["unknown"][0], member != "ops")
+        # It asked before the change already, because of a right that is not enough alone.
+        half = {**roles, "Half": ["VM.Audit", "VM.Config.Cloudinit"]}
+        groups = {"ops": set(), "viewers": {"bob@pve"}}
+        report = self.cluster(acl[0], entry("viewers", "Half", "/vms/100"), groups=groups,
+                              roles=half, **drive, **{pending: errors[0]}).examine()["guests"][0]
+        self.assertEqual(len(report["ways"]), 2)
+        for step in report["ways"]:
+            self.assertIn("if no waiting change of it prevents it", step["only"])
         # Another group has a way that needs none of this.
         groups = {"ops": set(), "viewers": {"bob@pve"}, "best": set()}
         report = self.cluster(*acl, entry("best", "All", "/vms/100"), groups=groups, roles=roles,
