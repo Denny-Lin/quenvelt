@@ -717,7 +717,9 @@ def copier():
     role("Maker3", "VM.Audit VM.Allocate VM.PowerMgmt VM.Console VM.Config.Network VM.Config.Options")
     node("pveum acl modify /vms --users copier@pve --roles Maker3; pveum acl modify /sdn/zones/localnetwork/vmbr9 --users copier@pve --roles PVESDNUser")
     step = next(g["ways"] for g in look(*me)["guests"] if g["id"] == 200)
-    same("copier 2: claims it", [(w["how"], w.get("only")) for w in step], [(COPY, "if the network vmbr9 is still there")])
+    # Version 9 also restores it without a network, as above, so the old one does not matter.
+    same("copier 2: claims it", [(w["how"], w.get("only")) for w in step],
+         [(COPY, None if NINE else "if the network vmbr9 is still there")])
     again["net0"] = "name=eth0,bridge=vmbr9"
     same("copier 2: restores", c.task("POST", "/nodes/pve/lxc", vmid=900, **again), "OK")
     same("copier 2: switches the console", c("PUT", "/nodes/pve/lxc/900/config", cmode="shell")[0], 200)
@@ -1017,7 +1019,11 @@ def zones():
         me = user("clerk5", ("/vms/101", "CtClone"), ("/pool/farm", "PoolMaker"), ("/storage/disks", "PVEDatastoreUser"),
                   *((f"{bridge}/{tag}", "NetUse") for tag in tags))
         r, c = look(*me), Client(*me)
-        same(f"VLANs {tag}{tags}: claimed", ways(r, 101), want if works else [])
+        # This account does not see the versions of the packages, so it gets a condition.
+        depends = NINE and tags == (7, 9)
+        same(f"VLANs {tag}{tags}: claimed",
+             (ways(r, 101), "with libpve-guest-common-perl older than 6.0.16" in conditions(r, 101)),
+             (want if works or depends else [], depends))
         same(f"VLANs {tag}{tags}: clones it", c.task("POST", "/nodes/pve/qemu/101/clone", **given) == "OK", works)
         node("qm destroy 910", check=False)
     node("qm set 101 --net0 virtio,bridge=vmbr0; ip link delete office")
@@ -1174,7 +1180,8 @@ def back_into_a_pool():
     r, d = look(*mover), Client(*mover)
     move = "move it into the pool lab and switch its console to a root shell and restart it"
     same("no name needed: claimed", ways(r, 345),
-         [*(["restore its backup over itself with a new root password, which deletes everything newer than the backup"] if NINE else []), move])
+         [*(["restore its backup over itself with a new root password and unprivileged=1, "
+             "which deletes everything newer than the backup"] if NINE else []), move])
     same("no name needed: moves it", d("PUT", "/pools", poolid="lab", vms=345)[0], 200)
     time.sleep(3)
     same("no name needed: switches the console", d("PUT", base + "/config", cmode="shell")[0], 200)
@@ -1920,9 +1927,13 @@ def hotplug_switched_off():
     me = user("plugger", ("/vms/353", "Own"), ("/vms/100", "Plug"), ("/storage", "PVEAuditor"))
     c = Client(*me)
 
-    def sees():
-        time.sleep(5)
-        return len(re.findall(r"\bsd[a-z]", node("qm guest exec 100 -- ls /sys/block"))) - before
+    def sees(tries=1):
+        for _ in range(tries):  # the kernel of a slow guest takes a while
+            time.sleep(5)
+            new = len(re.findall(r"\bsd[a-z]", node("qm guest exec 100 -- ls /sys/block"))) - before
+            if new:
+                break
+        return new
 
     before = 0
     before = sees()
@@ -1930,7 +1941,7 @@ def hotplug_switched_off():
     same("hotplug: off: claimed", ways(r, 353), [how.format("")])
     same("hotplug: off: with the next start", "once somebody restarts guest 100" in conditions(r, 353), True)
     same("hotplug: off: takes the disk", c("PUT", base, scsi5=disk)[0], 200)
-    same("hotplug: off: does not see it", bool(sees()), False)
+    same("hotplug: off: does not see it", bool(sees(6)), False)
     same("hotplug: may not switch it on", c("PUT", base, hotplug="disk")[0], 403)
     node("qm set 100 --revert scsi5", check=False)
     role("Plug", f"VM.Audit VM.Config.Disk VM.Config.HWType {AGENT}")
@@ -1938,7 +1949,7 @@ def hotplug_switched_off():
     same("hotplug: on again: claimed", ways(r, 353), [how.format(" with hotplug=disk")])
     same("hotplug: on again: switches it on", c("PUT", base, hotplug="disk")[0], 200)
     same("hotplug: on again: takes the disk", c("PUT", base, scsi5=disk)[0], 200)
-    same("hotplug: on again: sees it", bool(sees()), True)
+    same("hotplug: on again: sees it", bool(sees(12)), True)
     print(node("qm config 100; qm guest exec 100 -- ls /sys/block", check=False)[-900:])
     node("pveum user delete plugger@pve; qm set 100 --delete scsi5; sed -i '/^unused/d' /etc/pve/qemu-server/100.conf; qm set 100 --delete hotplug; qm destroy 353", check=False)
 
@@ -3710,7 +3721,7 @@ def known_name():
         me = user(name.lower(), ("/vms/342", name), ("/storage/disks", "PVEDatastoreUser"), ("/sdn/zones/localnetwork", "PVESDNUser"))
         node("pct stop 342", check=False)
         r, c = look(*me), Client(*me)
-        full_way = f"restore its backup over itself with {want}, which deletes everything newer than the backup"
+        full_way = f"restore its backup over itself with {want} and unprivileged=1, which deletes everything newer than the backup"
         same(f"over itself with {want}: claimed on 9 only", ways(r, 342), [full_way] if NINE else [])
         same(f"over itself with {want}: with the name", KNOWS in conditions(r, 342), NINE)
         old = {"ostemplate": newest_backup(root_, 342), "restore": 1, "force": 1, "storage": "disks", **given}
@@ -3843,7 +3854,8 @@ def only_in_the_backup():
     me = user("deployer", ("/vms", "Deployer"), ("/storage", "PVEDatastoreAdmin"), ("/sdn/zones/localnetwork", "PVESDNUser"))
     r, c = look(*me), Client(*me)
     # To read the settings in a backup, version 8 always asks for VM.Backup.
-    unread = "if it has a cloud-init drive and if its settings, which could not be read, need no other right"
+    unread = ("if it has a cloud-init drive and if its settings, which could not be read, "
+              "neither prevent it nor need another right")
     same("in the backup: cloud-init claimed", (ways(r, 353), conditions(r, 353)), (want, "" if NINE else unread))
     if not NINE:
         node("pveum role modify Deployer --privs 'VM.Audit VM.Allocate VM.PowerMgmt VM.Config.Cloudinit VM.Backup'")
@@ -3915,8 +3927,9 @@ def older_backup():
     node("vzdump 356 --storage nightly --compress zstd --mode stop; qm set 356 --ide2 disks:cloudinit")
     settle()
     r = look(*me)
+    # If it can read the older one, which has the drive, it takes that. It was restored above.
     same("older backup: without the drive", best(r, 356),
-         ("", "") if NINE else (want[0], "if the backup, which could not be read, has the same settings and " + UNSEEN))
+         (want[0].replace("backup", "backup " + old["archive"]), UNSEEN) if NINE else (want[0], "if the backup, which could not be read, has the same settings and " + UNSEEN))
     old["archive"] = newest_backup(c, 356)
     same("older backup: restores it without the drive", c.task("POST", "/nodes/pve/qemu", vmid=956, **old), "OK")
     same("older backup: has no drive", "cloudinit" in str(c("GET", base + "/config")[1]), False)
@@ -4125,7 +4138,7 @@ def copy_opens_all():
     me = user("copier2", ("/vms/380", "Cloner"), ("/vms/364", "Look"), ("/pool/farm", "Farm"), ("/storage/disks", "PVEDatastoreAdmin"),
               ("/mapping", "PVEMappingAdmin"), ("/sdn/zones/localnetwork/vmbr0", "PVESDNUser"))
     r, c = look(*me), Client(*me)
-    same("clone: opens a disk: claimed", ways(r, 364), ["attach its disk to a clone of guest 380 and open it there"])
+    same("clone: opens a disk: claimed", ways(r, 364), ["attach its disk to a clone of guest 380 in the pool farm and open it there"])
     same("clone: shares a folder: claimed", [how.startswith("share a folder of node pve, such as /etc, with a clone of guest 380") for how in full(r)], [True])
     same("clone: makes it", c.task("POST", "/nodes/pve/qemu/380/clone", newid=381, pool="farm", full=1), "OK")
     same("clone: makes the mapping", c("POST", "/cluster/mapping/dir", id="lab6", map="node=pve,path=/etc")[0], 200)
