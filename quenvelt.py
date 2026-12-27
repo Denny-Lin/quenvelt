@@ -30,13 +30,14 @@ AGENT = "VM.GuestAgent."
 RESTORE_SETS_PASSWORD = (9, 2, 31)  # pve-container 6.1.16
 FOREIGN_TOKENS_REFUSED = (9, 2, 31)  # libpve-access-control 9.2.1
 CLOUD_INIT_HAS_ITS_OWN_RIGHT = (9, 2, 29)  # qemu-server 9.2.11
-MIGRATION_NEEDS_MORE = (9, 2, 31)  # qemu-server 9.2.13 and pve-container 6.1.15
+MIGRATION_NEEDS_MORE = {"qemu": (9, 2, 29), "lxc": (9, 2, 31)}  # see migrate_ways
 START_COMMAND = (9, 1, 12)  # pve-container 6.0.15
 # qemu-server 9.0.25 and pve-container 6.0.14
 CARD_WITHOUT_BRIDGE = {"qemu": (9, 0, 12), "lxc": (9, 1, 12)}
 # What opens a copy. Who holds Permissions.Modify on it can give itself all of this.
 GUEST_RIGHTS = {
     AGENT + "Unrestricted",
+    "Pool.Allocate",
     "VM.Allocate",
     "VM.Clone",
     "VM.Config.CDROM",
@@ -50,6 +51,8 @@ GUEST_RIGHTS = {
 }
 COPIES = {"VM.Allocate", "VM.Backup", "VM.Clone", "VM.Migrate"}
 LATER = "after its next restart"
+RESTORE = "restore its backup"
+DRIVES = "VM.Config.CDROM"  # to put in a CD or add a cloud-init drive
 COPIES_SNAPSHOTS = "if its storage can copy a snapshot"
 KNOWS_BACKUP = "if it knows the name of a backup"
 KNOWS_POOL = "if it knows the name of a pool"
@@ -270,6 +273,22 @@ def way(how, *needs, only=None, **more):
 
 def also(*conditions):
     return " and ".join(condition for condition in conditions if condition)
+
+
+def waits(step):
+    """True if a way only reads, or if somebody else has to do something first."""
+    only = step.get("only", "")
+    return bool(step.get("reads") or LATER in only or "once somebody" in only)
+
+
+def best(ways):
+    """The way with the easiest conditions, in a list of its own."""
+
+    def rank(step):
+        only = step.get("only", "")
+        return waits(step), KNOWS_BACKUP in only, KNOWS_POOL in only, bool(only)
+
+    return sorted(ways, key=rank)[:1]
 
 
 def held(rights, privilege, path=None):
@@ -619,11 +638,13 @@ def starts_from_cd(config):
 def vm_ways(rights, config, cd, version):
     """Ways into a virtual machine. config is None if the account may not read it."""
     ways, switch, only = [], [], "if the agent runs in the guest and allows it"
+    power = ["VM.PowerMgmt"] if "VM.PowerMgmt" in rights else []
+    later = None if power else LATER
     if config is not None and not is_on(config.get("agent")):
-        switch = ["VM.Config.Options", "VM.PowerMgmt"]
-        only = "if the agent is installed in the guest and allows it"
+        switch = ["VM.Config.Options", *power]
+        only = also("if the agent is installed in the guest and allows it", later)
     if rights.issuperset(switch):
-        first = "switch on the guest agent, restart it and " if switch else ""
+        first = f"switch on the guest agent{', restart it' if power else ''} and " if switch else ""
         # Proxmox VE 8 has one privilege, VM.Monitor, for all of this.
         full = {"VM.Monitor", AGENT + "Unrestricted"} & rights
         if full:
@@ -639,41 +660,38 @@ def vm_ways(rights, config, cd, version):
     system = str((config or {}).get("ostype", "other"))
     drives = [str(value) for value in (config or {}).values()]
     has_drive = any("cloudinit" in drive and "media=cdrom" in drive for drive in drives)
-    how, more, later = "set a new password or SSH key with cloud-init", [], LATER
-    if "VM.PowerMgmt" in rights:
-        how, more, later = how + " and restart it", ["VM.PowerMgmt"], None
+    how = "set a new password or SSH key with cloud-init" + (" and restart it" if power else "")
     adds_drive = None
     if {"VM.Config.Cloudinit", "VM.Config.CDROM"} <= rights and re.match("l|other", system):
-        needs = ["VM.Config.Cloudinit", "VM.Config.CDROM", *more]
+        needs = ["VM.Config.Cloudinit", "VM.Config.CDROM", *power]
         only = also("if cloud-init is installed in it", later)
         adds_drive = way(f"add a cloud-init drive, {how}", *needs, only=only)
     if has_drive or (config is None and not adds_drive):
         drive = None if has_drive else "if it has a cloud-init drive"
         if "VM.Config.Cloudinit" in rights:
-            ways.append(way(how, "VM.Config.Cloudinit", *more, only=also(drive, later)))
+            ways.append(way(how, "VM.Config.Cloudinit", *power, only=also(drive, later)))
         elif "VM.Config.Network" in rights and version < CLOUD_INIT_HAS_ITS_OWN_RIGHT:
             only = "with qemu-server older than 9.2.11" if version >= (9,) else None
-            ways.append(way(how, "VM.Config.Network", *more, only=also(drive, only, later)))
-    needs = ["VM.Config.CDROM", "VM.PowerMgmt"]
-    if cd and rights.issuperset(needs):
-        images, own = cd
+            ways.append(way(how, "VM.Config.Network", *power, only=also(drive, only, later)))
+    if cd and "VM.Config.CDROM" in rights:
+        (images, own), needs = cd, ["VM.Config.CDROM", *power]
         only = "if its disk is not encrypted"
         order = [] if starts_from_cd(config or {}) else ["VM.Config.Disk"]
-        if "VM.Console" in rights:  # there it can choose the CD in the boot menu
+        if power and "VM.Console" in rights:  # there it can choose the CD in the boot menu
             if not own:
                 only += " and one of the CD images starts a system"
             how = "start it from another CD and open its disk"
             ways.append(way(how, *needs, "VM.Console", *images, only=only))
         elif own and rights.issuperset(order):
             how = "upload a CD image that opens the disk by itself and start it from that"
-            ways.append(way(how, *needs, *order, *images, only=only))
+            ways.append(way(how, *needs, *order, *images, only=also(only, later)))
     if "VM.Console" in rights and re.match("l|other", system):
         only = "if neither its boot menu nor its disk has a password"
         if system == "other":
             only = "if it runs Linux, and neither its boot menu nor its disk has a password"
         shell = "start a root shell from its boot menu"
-        if "VM.PowerMgmt" in rights:
-            found = way(f"restart it and {shell}", "VM.Console", "VM.PowerMgmt", only=only)
+        if power:
+            found = way(f"restart it and {shell}", "VM.Console", *power, only=only)
         else:
             only = also("if Ctrl+Alt+Del restarts it", only)
             found = way(f"press Ctrl+Alt+Del on its console and {shell}", "VM.Console", only=only)
@@ -783,11 +801,13 @@ class Guests:
         # A new guest gets the rights of /vms, and those of the pool that it is made in.
         others = rights.ask(f"/vms/{UNUSED_ID}")
         self.places = [("a new guest", others, ["VM.Allocate"], None)]
+        pools = {path for path in rights.entries if path.startswith("/pool/")}
         try:
-            pools = {f"/pool/{pool['poolid']}" for pool in api.get("/pools")}
+            listed = {f"/pool/{pool['poolid']}" for pool in api.get("/pools")}
+            # The list has every pool that it may see, so an entry for another one is a mistake.
+            pools = listed | {path for path in pools if "Pool.Audit" not in rights.entries[path]}
         except Refused:
-            pools = set()
-        pools |= {path for path in rights.entries if path.startswith("/pool/")}
+            pass
         self.pools = {path[len("/pool/") :]: rights.ask(path) for path in sorted(pools)}
         for name, mine in self.pools.items():
             place = f"a new guest in the pool {name}"
@@ -795,7 +815,7 @@ class Guests:
         # What it may do in a pool that it makes, or that the server does not list for it
         unseen = rights.on("/pool", "not-in-use")
         self.sees_pools = all("Pool.Audit" in mine for mine in [unseen, *self.pools.values()])
-        self.new_pool = unseen if "Pool.Allocate" in unseen else None
+        self.new_pool = unseen if held(unseen, "Pool.Allocate") else None
         self.other_pool = None if "Pool.Audit" in unseen else unseen
         if self.new_pool:
             needs = ["Pool.Allocate", "VM.Allocate"]
@@ -948,7 +968,7 @@ class Guests:
                 needs = [right] if right else ["VM.Backup", space]
                 nodes = storage["nodes"] if storage["shared"] else nodes
                 if right or (space and "VM.Backup" in mine):
-                    yield "restore its backup", needs, None, nodes, True
+                    yield RESTORE, needs, None, nodes, True
         if not guest["visible"]:
             return  # the settings are those of a backup, or none
         if "VM.Clone" in mine and self.connected(config, guest["type"]) is not None:
@@ -994,7 +1014,8 @@ class Guests:
     def copy_ways(self, guest, config, sources, places, replace=False):
         """Copy the guest to one of these places, where the account then opens the copy.
 
-        With replace, this is not a new guest but one that is there already.
+        With replace, this is not a new guest but one that is there already, maybe the guest
+        "itself".
         """
         home, kind, template = guest.get("node"), guest["type"], guest.get("template")
         found = ([], []) if kind == "lxc" else self.devices(config or {})
@@ -1009,7 +1030,7 @@ class Guests:
         for how, needs, only, nodes, restored in sources:
             if others and not restored:
                 continue
-            if restored and missing:
+            if restored and missing and not (replace == "itself" and kind == "lxc"):
                 how += f" without {' and '.join(missing)}"
             extra, last, settings = ["VM.Config.HWType"] if others else [], "open that", others
             turned = template and restored and kind == "qemu"
@@ -1050,6 +1071,7 @@ class Guests:
             rights = rights | GUEST_RIGHTS
         # On version 8, a restore may start the copy without this right, but not a clone of it.
         starts = restored and self.version < (9,) and not {"VM.PowerMgmt", "VM.Clone"} & set(first)
+        restarts = "VM.PowerMgmt" in rights
         if starts:
             rights = rights | {"VM.PowerMgmt"}
         network = self.reach(config, rights, restored, kind)
@@ -1069,15 +1091,17 @@ class Guests:
         else:
             found = vm_ways(rights, config, cd_for(self.storages, node), self.version)
             found = [step for step in found if not step.get("reads")]
+            if not restarts:  # a restore takes no new drive, only settings
+                found = [step for step in found if DRIVES not in step["needs"]]
         if not found:
             return None
         step = min(found, key=lambda step: "only" in step)  # best without a condition
         inside += [need for need in step["needs"] if " on " not in need]
+        if starts and DRIVES not in step["needs"]:
+            inside = [need for need in inside if need != "VM.PowerMgmt"]
         more = more + [need for need in step["needs"] if " on " in need]
         if not rights.issuperset(inside):
             return None
-        if starts:
-            inside = [need for need in inside if need != "VM.PowerMgmt"]
         only = also(unsure, step.get("only"))
         return ["Permissions.Modify"] if every else list(dict.fromkeys(inside)), more, only
 
@@ -1115,7 +1139,7 @@ class Guests:
         backup = storage_for(self.storages, node, "backup") if right == "VM.Backup" else None
         how, more = "back it up and restore it", [backup]
         if not backup:
-            how = "restore its backup"
+            how = RESTORE
             lost.insert(0, "everything newer than the backup")
             seen = [source for source in self.sources(guest, config, mine) if source[0] == how]
             more = next((source[1] for source in seen if node in source[3]), None)
@@ -1127,44 +1151,55 @@ class Guests:
         only = also(unsure, only, None if console else OVER_SSH)
         return [way(how, *needs, *change, *more, disk, *nets, only=only)]
 
-    def pool_ways(self, guest, config, mine):
-        """Restore a backup that it may not see over the same guest, into a pool of its own.
+    def pool_ways(self, guest, config, sources, mine):
+        """Restore a backup over the same guest, which puts it into a pool of the account.
 
-        Version 8 asks only for the right to make a guest in this pool. If the guest is in
-        another pool, it is then in both, and the first one in the alphabet counts.
+        The server asks for a right on the guest, but not on the pool. Version 8 also takes the
+        right to make a guest in this pool. If the guest is in another pool, it is then in both,
+        and the first one in the alphabet counts.
         """
-        home = guest.get("pool")
-        if self.version >= (9,) or guest.get("template"):
+        home, node, settings = guest.get("pool"), guest.get("node"), config or {}
+        if guest.get("template") or guest.get("status") == "deleted":
             return []
-        if guest.get("status") == "deleted" or is_on((config or {}).get("protection")):
+        right = next((name for name in ("VM.Backup", "VM.Allocate") if name in mine), None)
+        if is_on(settings.get("protection")) or (self.version >= (9,) and not right):
             return []
-        runs = guest.get("status") != "stopped"
-        stop = runs and "VM.PowerMgmt" in mine
-        known = also(
-            KNOWS_BACKUP,
-            None if home or self.sees_pools else "if it is in no other pool",
-            "once somebody stops it" if runs and not stop else None,
-        )
-        if home:  # it loses the rights of the pool where it is now, but not for the restore
-            restore = {"VM.Allocate", "VM.PowerMgmt"}
-            mine = mine & (self.rights.ask(f"/vms/{UNUSED_ID}") | restore)
-        places = [
-            (f"over itself in the pool {name}", f"it in the pool {name}", mine | there)
+        before, inside = ([right], []) if right else ([], ["VM.Allocate"])
+        known = None if home or self.sees_pools else "if it is in no other pool"
+        if guest.get("status") != "stopped":
+            if "VM.PowerMgmt" in mine:
+                before.append("VM.PowerMgmt")
+            else:
+                known = also(known, "once somebody stops it")
+        if home:  # it loses the rights of the pool where it is now
+            mine = mine & self.rights.ask(f"/vms/{UNUSED_ID}")
+        pools = [
+            (f"the pool {name}", f"it in the pool {name}", mine | there, inside, None, False)
             for name, there in self.pools.items()
             if not home or name < home
         ]
-        places = [(*place, ["VM.Allocate"], None, stop) for place in places]
-        # The name of a pool starts with a letter, so no new one comes before some old ones.
-        if self.new_pool and (not home or home > "A"):
-            how = "over itself in a new pool" + (f" with a name before {home}" if home else "")
-            needs = ["Pool.Allocate", "VM.Allocate"]
-            places.append((how, "it in the new pool", mine | self.new_pool, needs, None, stop))
+        first = f" with a name before {home}" if home else ""
+        # On version 9, the name of a new pool starts with a letter.
+        if self.new_pool and (not home or home > "A" or self.version < (9,)):
+            needs = [held(self.new_pool, "Pool.Allocate"), *inside]
+            rights = mine | self.new_pool
+            pools.append((f"a new pool{first}", "it in the new pool", rights, needs, None, False))
         if self.other_pool:
-            how = "over itself in a pool" + (f" with a name before {home}" if home else "")
             rights = mine | self.other_pool
-            places.append((how, "it in that pool", rights, ["VM.Allocate"], KNOWS_POOL, stop))
-        source = ("restore its backup", [], known, {guest.get("node")}, True)
-        return self.copy_ways(guest, config, [source], lambda node: places, True)
+            pools.append((f"a pool{first}", "it in that pool", rights, inside, KNOWS_POOL, False))
+        # Nobody asks for a right on the backup of the same guest.
+        found = []
+        for how, needs, only, nodes, _ in [*sources, (RESTORE, [], KNOWS_BACKUP, {node}, True)]:
+            lost = [] if how != RESTORE else ["everything newer than the backup"]
+            if guest["type"] == "lxc":
+                lost += left_out(settings)
+            if "parent" in settings:
+                lost.append("its snapshots")
+            end = f", which deletes {' and '.join(lost)}," if lost else ""
+            places = [(f"over itself in {name}{end}", *more) for name, *more in pools]
+            source = (how, [*before, *needs], also(only, known), nodes & {node}, True)
+            found += self.copy_ways(guest, config, [source], lambda node: places, "itself")
+        return best(found)
 
     def migrate_ways(self, guest, config, mine):
         """Send the guest to another cluster, where the account may do everything."""
@@ -1189,7 +1224,7 @@ class Guests:
             more = ["VM.Audit", "VM.Config.Disk"]
             if {"cicustom", "cipassword"} & set(config):
                 more.append("VM.Config.Cloudinit")
-            if self.version < MIGRATION_NEEDS_MORE and not mine.issuperset(more):
+            if self.version < MIGRATION_NEEDS_MORE[kind] and not mine.issuperset(more):
                 old = "pve-container older than 6.1.15"
                 only = f"with {old if kind == 'lxc' else 'qemu-server older than 9.2.13'}"
                 more = []
@@ -1223,7 +1258,7 @@ class Guests:
             found = self.ways(guest, config, mine | there, moved=True)
             found = [step for step in found if not step.get("reads")]
             if found:
-                step = min(found, key=lambda step: "only" in step)
+                step = best(found)[0]
                 for need in step["needs"]:
                     needed.append(f"{need} on {path}" if need in there - mine else need)
                 pool = f"the pool {name}" if name else "a new pool"
@@ -1275,11 +1310,15 @@ class Guests:
         restores = [source for source in sources if source[-1]]
         for more in (
             lambda: self.move_ways(guest, config, mine),
-            lambda: self.copy_ways(guest, saved, restores, others, True),
-            lambda: self.pool_ways(guest, config, mine),
+            lambda: best(
+                self.pool_ways(guest, saved, restores, mine)
+                + self.copy_ways(guest, saved, restores, others, True)
+            ),
         ):
-            if all(step.get("reads") for step in ways) and not moved:
-                ways += more()
+            if moved or not all(waits(step) for step in ways):
+                break
+            none = all(step.get("reads") for step in ways)
+            ways += [step for step in more() if none or not waits(step)]
         return ways
 
     def find(self):

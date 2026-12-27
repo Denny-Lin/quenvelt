@@ -505,9 +505,14 @@ class Guests(unittest.TestCase):
     def test_agent_that_is_off(self):
         privs = ["VM.GuestAgent.Unrestricted", "VM.Config.Options", "VM.PowerMgmt"]
         found = self.ways(privs, {"agent": 0})
-        self.assertIn("switch on the guest agent", found[0]["how"])
+        self.assertTrue(found[0]["how"].startswith("switch on the guest agent, restart it and"))
         self.assertEqual(found[0]["needs"], privs)
-        self.assertEqual(self.ways(privs[:2], {"agent": 0}), [])
+        found = self.ways(privs[:2], {"agent": 0})
+        self.assertTrue(found[0]["how"].startswith("switch on the guest agent and run"))
+        self.assertTrue(found[0]["only"].endswith("allows it and after its next restart"))
+        found = self.ways(privs[:2], {"agent": 0}, guest={"status": "stopped"})
+        self.assertTrue(found[0]["only"].endswith("allows it and once somebody starts it"))
+        self.assertEqual(self.ways([privs[0], privs[2]], {"agent": 0}), [])
 
     def test_a_template_never_runs(self):
         config = {"agent": 1, "ide2": "disks:vm-100-cloudinit,media=cdrom"}
@@ -739,8 +744,11 @@ class Guests(unittest.TestCase):
         given["paths"] = {"/storage/cds": own[1:]}  # those that are there wait for a person
         self.assertEqual(self.ways([*privs, "VM.Config.Disk"], {}, **given, **listed), [])
         given["paths"] = {"/storage/cds": own}
-        for left in privs:
-            self.assertEqual(self.ways([left, "VM.Config.Disk"], {}, **given), [])
+        self.assertEqual(self.ways(["VM.PowerMgmt", "VM.Config.Disk"], {}, **given), [])
+        found = self.ways(["VM.Config.CDROM", "VM.Config.Disk", "VM.Console"], {}, **given)
+        self.assertEqual(how(found)[0], upload)  # it cannot choose the CD in the boot menu
+        self.assertTrue(found[0]["only"].endswith("encrypted and after its next restart"))
+        self.assertNotIn("VM.PowerMgmt", found[0]["needs"])
 
     def test_cd_of_another_node(self):
         audit = "Datastore.Audit on /storage/cds"
@@ -1101,6 +1109,24 @@ class Guests(unittest.TestCase):
         self.assertEqual(self.copy(["VM.Backup"], {}, new=new), [])
         given = {"new": new, "guest": {"status": "stopped"}}
         self.assertEqual(self.copy(["VM.Clone"], {}, version="8.4.1", **given), [])
+        # A restore takes no new drive, and to add one later takes a restart.
+        cds = {"/storage/cds": ["Datastore.AllocateTemplate", "Datastore.Audit"]}
+        for config, more in (
+            ({"ostype": "win11"}, ["VM.Config.CDROM", "VM.Config.Disk"]),
+            ({"ostype": "l26"}, ["VM.Config.CDROM", "VM.Config.Cloudinit"]),
+        ):
+            for power, count in (([], 0), (["VM.PowerMgmt"], 1)):
+                found = self.copy(["VM.Backup"], config, "qemu", version="8.4.1", paths=cds,
+                                  stores=(BACKUPS, DISKS, ISOS),
+                                  new=["VM.Allocate", *more, *power])
+                self.assertEqual(len(found), count, config)
+                for step in found:
+                    self.assertIn("VM.PowerMgmt", step["needs"][-1])
+        drive = {"ostype": "l26", "ide2": "disks:vm-100-cloudinit,media=cdrom"}
+        found = self.copy(["VM.Backup"], drive, "qemu", new=["VM.Allocate", "VM.Config.Cloudinit"],
+                          version="8.4.1")
+        self.assertEqual(found[0]["needs"][-1], "VM.Allocate, VM.Config.Cloudinit on a new guest")
+        self.assertNotIn("only", found[0])
 
     def test_restore_a_container_over_itself(self):
         privs = ["VM.Backup", "VM.PowerMgmt", "VM.Console"]
@@ -1631,7 +1657,7 @@ class Guests(unittest.TestCase):
             }
             privs = ["VM.Audit", "VM.Backup", "VM.Monitor", "VM.Config.Options"]
             report = quenvelt.examine(Fake(mine, {"/vms": privs}, answers=answers), "bob@pve")
-            found = [how(entry["ways"])[0] for entry in report["guests"]]
+            found = [how(entry["ways"])[-1] for entry in report["guests"]]
             self.assertIn("over guest 101", found[0])
             for other in found[1:]:
                 self.assertIn("over guest 100", other)
@@ -1759,8 +1785,9 @@ class Guests(unittest.TestCase):
             return self.ways(privs, config, paths=pool, stores=[DISKS], version=version,
                              guest={"status": "stopped", **about})
 
+        newer = "which deletes everything newer than the backup, and open that"
         found = ways()
-        self.assertEqual(how(found), ["restore its backup over itself in the pool p and open that"])
+        self.assertEqual(how(found), [f"restore its backup over itself in the pool p, {newer}"])
         self.assertTrue(found[0]["only"].startswith("if it knows the name of a backup and if"))
         self.assertIn("if it is in no other pool", found[0]["only"])
         self.assertEqual(found[0]["needs"], [
@@ -1798,33 +1825,160 @@ class Guests(unittest.TestCase):
         for home, words in ((None, "a pool"), ("Kunde", "a pool with a name before Kunde")):
             found = self.ways([], config, inherited={"/pool": ["VM.Allocate", "VM.Console"]},
                               guest={"status": "stopped", "pool": home}, **given)
-            want = [f"restore its backup over itself in {words} and open that"]
+            want = [f"restore its backup over itself in {words}, {newer}"]
             self.assertEqual(how(found), want)
             self.assertIn("if it knows the name of a pool", found[0]["only"])
             self.assertTrue(found[0]["needs"][-1].endswith("on it in that pool"))
         seen["inherited"]["/pool"] += ["Pool.Allocate", "VM.Allocate", "VM.Console"]
-        for home, words in ((None, "a new pool"), ("Kunde", "a new pool with a name before Kunde"),
-                            ("7", None)):
+        for home in (None, "Kunde", "7"):
             seen["guest"]["pool"] = home
             found = self.ways([], config, stores=[DISKS], version="8.4.1", **seen,
                               paths={"/storage/disks": SPACE})
-            want = [f"restore its backup over itself in {words} and open that"] if words else []
-            self.assertEqual(how(found), want)
-        # An old pool can have a name that starts with a digit. Then it has to know one.
-        seen["inherited"]["/pool"].remove("Pool.Audit")
-        for home, words in ((None, "a new pool"), ("7", "a pool with a name before 7")):
-            seen["guest"]["pool"] = home
-            found = self.ways([], config, stores=[DISKS], version="8.4.1", **seen,
-                              paths={"/storage/disks": SPACE})
-            want = [f"restore its backup over itself in {words} and open that"]
-            self.assertEqual(how(found), want)
-            self.assertEqual("the name of a pool" in found[0]["only"], home == "7")
+            words = f"a new pool with a name before {home}" if home else "a new pool"
+            self.assertEqual(how(found), [f"restore its backup over itself in {words}, {newer}"])
+            self.assertNotIn("the name of a pool", found[0]["only"])
         self.assertEqual(ways(config={**config, "protection": 1}), [])
         self.assertEqual(ways(config={**config, "hostpci0": "0000:01:00.0"}), [])
         self.assertIn("once somebody stops it", ways(status="running")[0]["only"])
         found = ways(["VM.PowerMgmt"], status="running")
         self.assertNotIn("stops", found[0]["only"])
-        self.assertIn("VM.PowerMgmt", found[0]["needs"][-1])
+        self.assertEqual(found[0]["needs"][0], "VM.PowerMgmt")
+
+    def test_a_backup_over_the_guest_into_another_pool(self):
+        """For this, the account needs no right to make a guest, on both versions."""
+        pool = {"/pool/lab": ["VM.Console", "VM.PowerMgmt", "Pool.Audit"]}
+        config = {"ostype": "l26"}
+
+        def ways(privs=("VM.Backup",), config=config, kind="qemu", **more):
+            guest = {"status": "stopped", **more.pop("guest", {})}
+            paths = {**self.PATHS, **pool, **more.pop("paths", {})}
+            return self.ways(list(privs), config, kind, paths, stores=[BACKUPS, DISKS],
+                             guest=guest, **{"inherited": {"/pool": ["Pool.Audit"]}, **more})
+
+        for version in ("8.4.1", "9.3.1"):
+            found = ways(version=version)
+            self.assertEqual(
+                how(found), ["back it up, restore it over itself in the pool lab and open that"]
+            )
+            space = [f"{SPACE[0]} on /storage/{name}" for name in ("bk", "disks")]
+            last = ["VM.PowerMgmt, VM.Console on it in the pool lab"]
+            if version == "8.4.1":
+                last = ["VM.Console on it in the pool lab"]
+            self.assertEqual(found[0]["needs"], ["VM.Backup", *space, *last])
+            self.assertEqual(
+                found[0]["only"], "if neither its boot menu nor its disk has a password"
+            )
+            self.assertEqual(ways([], version=version), [])
+            # With this one it can only take a backup that is there already.
+            found = ways(["VM.Allocate"], version=version)
+            self.assertIn("which deletes everything newer than the backup", found[0]["how"])
+            self.assertTrue(found[0]["only"].startswith("if it knows the name of a backup"))
+            self.assertEqual(found[0]["needs"][0], "VM.Allocate")
+            # It keeps its place in the pool that comes first in the alphabet.
+            self.assertEqual(ways(version=version, guest={"pool": "dev"}), [])
+            self.assertEqual(len(ways(version=version, guest={"pool": "prod"})), 1)
+            for more in ({"protection": 1}, {"hostpci0": "0000:01:00.0"}):
+                self.assertEqual(ways(version=version, config={**config, **more}), [])
+            for guest in ({"template": 1}, {"status": "running", "pool": "dev"}):
+                self.assertEqual(ways(version=version, guest=guest), [])
+            found = ways(version=version, guest={"status": "running"})
+            self.assertTrue(found[0]["only"].startswith("once somebody stops it"))
+            found = ways(["VM.Backup", "VM.PowerMgmt"], version=version,
+                         guest={"status": "running"})
+            self.assertNotIn("stops", found[0]["only"])
+            self.assertEqual(found[0]["needs"][:2], ["VM.Backup", "VM.PowerMgmt"])
+            found = ways(version=version, inherited={})
+            self.assertTrue(found[0]["only"].startswith("if it is in no other pool"))
+            # Without a pool, it keeps the rights that it has on the guest alone.
+            found = ways(["VM.Backup", "VM.Console"], {**config, "cmode": "shell"}, "lxc",
+                         version=version, paths={"/pool/lab": ["VM.PowerMgmt", "Pool.Audit"]})
+            self.assertEqual(found[0]["only"], "once somebody starts it")
+            self.assertIn("over itself in the pool lab", found[1]["how"])
+        # What a restore over the guest itself deletes
+        found = ways(config={**config, "parent": "old", "scsi1": "disks:vm-100-disk-1,backup=0"})
+        self.assertEqual(
+            how(found),
+            [
+                "back it up, restore it without scsi1 over itself in the pool lab, "
+                "which deletes its snapshots, and open that"
+            ],
+        )
+        box = {"ostype": "debian", "cmode": "shell", "mp0": "disks:subvol-100-disk-1,mp=/srv"}
+        found = ways(config=box, kind="lxc")
+        self.assertEqual(
+            how(found),
+            [
+                "back it up, restore it over itself in the pool lab, "
+                "which deletes mp0, and open that"
+            ],
+        )
+        # In a new pool. On version 9, its name starts with a letter.
+        pool = {}
+        more = {"inherited": {"/pool": ["Pool.Allocate", "Pool.Audit", "VM.Console",
+                                        "VM.PowerMgmt"]}}
+        for home, version, count in (
+            (None, "9.3.1", 1), ("Kunde", "9.3.1", 1), ("7", "9.3.1", 0), ("7", "8.4.1", 1),
+        ):
+            found = ways(guest={"pool": home}, version=version, **more)
+            self.assertEqual(len(found), count)
+            for step in found:
+                self.assertIn("over itself in a new pool", step["how"])
+                self.assertIn("Pool.Allocate", step["needs"][-1])
+
+    def test_a_new_pool_with_every_right(self):
+        """Who may hand out every right on all pools can make one, and guests in it."""
+        config = {"ostype": "l26"}
+        found = self.copy(["VM.Backup"], config, "qemu", inherited={"/pool": [ADMIN]})
+        self.assertEqual(
+            how(found), ["back it up, restore it as a new guest in a new pool and open that"]
+        )
+        self.assertEqual(found[0]["needs"][-1], f"{ADMIN} on a new guest in a new pool")
+
+    def test_no_backup_over_a_template_or_a_deleted_guest(self):
+        """Proxmox VE refuses the first, and there is nothing left of the second."""
+        privs = ["VM.Console", "VM.Config.Options", "VM.PowerMgmt", "Pool.Audit"]
+        paths = {**self.PATHS, "/pool/lab": privs}
+        given = {"stores": [BACKUPS, DISKS], "version": "8.4.1"}
+        off = {"status": "stopped"}
+        for template, count in ((0, 1), (1, 0)):
+            guest = {**off, "template": template}
+            found = self.ways(["VM.Backup"], {"ostype": "l26"}, paths=paths, guest=guest, **given)
+            self.assertEqual(len(found), count)
+        listed = {"/nodes/one/storage/bk/content?backup": [backup(300, 1)], SAVED: "ostype: l26\n"}
+        report = self.examine(paths, {}, new=["VM.Audit", "VM.Backup"], **given, **listed)
+        self.assertEqual([entry["status"] for entry in report["guests"]], ["running", "deleted"])
+        self.assertEqual(report["guests"][1]["ways"], [])
+
+    def test_a_way_that_waits_for_nobody(self):
+        """What works after the next restart does not hide a way that works now."""
+        pool = {"/pool/lab": ["VM.Console", "VM.PowerMgmt", "Pool.Audit", "Pool.Allocate"]}
+        cloud = {"ostype": "l26", "ide2": "disks:vm-100-cloudinit,media=cdrom"}
+        privs = ["VM.Config.Cloudinit", "VM.Allocate"]
+        found = self.ways(privs, cloud, paths=pool, inherited={"/pool": ["Pool.Audit"]})
+        self.assertIn("after its next restart", found[0]["only"])
+        self.assertEqual(
+            how(found)[1:],
+            ["move it into the pool lab and set a new password or SSH key with cloud-init "
+             "and restart it"],
+        )
+        # To read files is less than to take it over.
+        files = ["VM.GuestAgent.FileRead", "VM.Allocate"]
+        found = self.ways(files, {"agent": 1}, paths=pool, inherited={"/pool": ["Pool.Audit"]})
+        self.assertEqual(len(found), 2)
+        self.assertIn("move it into the pool lab", found[1]["how"])
+        pool["/pool/lab"] = ["Pool.Audit", "Pool.Allocate"]
+        found = self.ways(privs, cloud, paths=pool, inherited={"/pool": ["Pool.Audit"]})
+        self.assertEqual(len(found), 1)
+
+    def test_a_pool_that_does_not_exist(self):
+        """An entry for a pool stays when the pool is deleted."""
+        config, privs = {"ostype": "l26"}, ["VM.Allocate", "VM.Console", "VM.PowerMgmt"]
+        given = {"stores": [BACKUPS, DISKS], "guest": {"status": "stopped"}}
+        for audit, count in (("Pool.Audit", 0), ("VM.Audit", 1)):
+            paths = {**self.PATHS, "/pool/gone": [*privs, audit]}
+            listed = {"/pools": []}
+            found = self.ways(["VM.Backup"], config, paths=paths, **given, **listed)
+            self.assertEqual(len(found), count)
 
     def test_migrate_to_another_cluster(self):
         """This is what an account that balances the load has."""
@@ -1842,10 +1996,11 @@ class Guests(unittest.TestCase):
             package = "qemu-server older than 9.2.13"
             if kind == "lxc":
                 package = "pve-container older than 6.1.15"
-            found = self.ways(mine, {}, kind, version="9.2.30")
+            last, since = ("9.2.30", "9.2.31") if kind == "lxc" else ("9.2.28", "9.2.29")
+            found = self.ways(mine, {}, kind, version=last)
             self.assertEqual(found[0]["only"], f"{reach} and with {package}")
-            self.assertEqual(self.ways(mine, {}, kind, version="9.2.31"), [])
-        found = self.ways([*mine, "VM.Config.Disk"], {}, version="9.2.30")
+            self.assertEqual(self.ways(mine, {}, kind, version=since), [])
+        found = self.ways([*mine, "VM.Config.Disk"], {}, version="9.2.28")
         self.assertEqual((found[0]["only"], len(found[0]["needs"])), (reach, 3))
         lost = quenvelt.Refused(500, "no such file")
         self.assertEqual(self.ways(mine, lost, version="8.4.1"), [])
