@@ -55,6 +55,21 @@ Backups it can delete: 5 of 5
   vault: can read the files inside 1 backup
 ```
 
+## Status
+
+This is an early version with known gaps. If it finds nothing, that only means that `quenvelt`
+did not find a way. It is no proof that the account is harmless.
+
+- **It misses some ways.** Known gaps are in how it judges disks, snapshots, roles and login
+  realms. So the real reach of an account can be larger than the report says.
+- **It can be slow with many pools.** If the account may manage pools, a server with hundreds of
+  guests and about 100 pools can take more than ten minutes.
+- **The tests on real servers are not finished.** They ran on single nodes with Proxmox VE 8.4 and
+  9.3, not on a cluster. The last run was stopped before its end, and some of its results did not
+  match what the tests expect.
+
+See also [what it does not tell you](#what-it-does-not-tell-you).
+
 ## Install
 
 You need Python 3.9 or later, and nothing else.
