@@ -17,7 +17,7 @@ jobs:
         # After "Only " in the message of a commit come the names of the cases to try.
         part: ${{ fromJSON(startsWith(github.event.head_commit.message, 'Only ') && '["0"]' || '["1", "2"]') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 360
     env:
       PVE: ${{ matrix.pve }}
       PART: ${{ matrix.part }}
