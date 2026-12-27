@@ -1566,14 +1566,72 @@ class Guests(unittest.TestCase):
         paths = {bridge: use}
         self.assertIsNone(self.network("bridge=vmbr0,trunks=2-4094", paths))  # not propagated
         given = {"inherited": {bridge: use}}
-        found = self.network("bridge=vmbr0,trunks=2-4094", paths, **given)
-        self.assertEqual(found, [f"SDN.Use on {bridge}/1;2-4094"])
-        # The server does not list a VLAN on which it has no right, so it asks for each of a few.
-        given["paths"] = {f"{bridge}/7": []}
-        for trunks, want in (("6-8", None), ("8-10", [f"SDN.Use on {bridge}/1;8-10"])):
-            found = self.network(f"bridge=vmbr0,trunks={trunks}", {bridge: use, **given["paths"]},
-                                 inherited={bridge: use})
-            self.assertEqual(found, want)
+        unsure = "if no permission takes the right to one of these VLANs of vmbr0 away"
+        # The server does not list a VLAN on which it has no right, so it asks for each of them.
+        paths[f"{bridge}/7"] = []
+        for trunks, want in (("6-8", None), ("8-10", "1;8-10"), ("2-60", None), ("2-500", None),
+                             ("8-60", "1;8-60"), ("8-500", "1;8-500")):
+            found = self.network(f"bridge=vmbr0,trunks={trunks}", paths, **given)
+            self.assertEqual(found, want and [f"SDN.Use on {bridge}/{want}"], trunks)
+        found = self.network("bridge=vmbr0,trunks=2-4094", paths, **given)  # but not for all
+        self.assertEqual(found, [f"SDN.Use on {bridge}/1;2-4094", unsure])
+        paths[f"{bridge}/7"] = ["SDN.Audit"]  # the server lists this one
+        self.assertIsNone(self.network("bridge=vmbr0,trunks=2-4094", paths, **given))
+
+    def test_many_vlans(self):
+        """Whoever sees all permissions does not have to ask for every VLAN."""
+        net = "/sdn/zones/localnetwork/vmbr0"
+        roles = {"Clone": ["VM.Audit", "VM.Clone"], "New": self.NEW, "Disks": SPACE,
+                 "Use": ["SDN.Use"], "Sees": ["Sys.Audit"], "Members": ["User.Modify"]}
+        acl = [("New", "/vms"), ("Clone", "/vms/100"), ("Disks", "/storage/disks"),
+               ("Sees", "/access")]
+        config = {"cmode": "shell", "net0": "name=eth0,bridge=vmbr0,tag=1,trunks=2-4094"}
+
+        def only(*more, groups=None, pools=None, own=(("Use", net),)):
+            """The conditions of the ways to clone it, and how many VLANs it has asked for."""
+            fake = Cluster(
+                "bob@pve", [*(entry("bob@pve", role, path) for role, path in (*acl, *own)), *more],
+                roles, groups, pools, **{
+                    "/version": {"version": "9.3.1"}, "/nodes/one/network": self.NETS,
+                    "/nodes/one/storage": [DISKS],
+                    "/cluster/resources": [guest(100, "lxc", status="stopped")],
+                    "/nodes/one/lxc/100/config": config})
+            asked, get = [], fake.get
+
+            def count(url, **params):
+                asked.append(params.get("path", ""))
+                return get(url, **params)
+
+            fake.get = count
+            ways = fake.examine()["guests"][0]["ways"]
+            self.asked = sum(path.startswith(net + "/") for path in asked)
+            return {step["how"].partition("clone")[0]: step.get("only") for step in ways}
+
+        self.assertEqual(only(), {"": None})
+        self.assertLess(self.asked, 5)
+        ops = {"ops": {"bob@pve"}}
+        self.assertEqual(only(entry("bob@pve", "NoAccess", net + "/25")), {})
+        self.assertEqual(only(entry("ops", "NoAccess", net + "/4094"), groups=ops), {})
+        self.assertEqual(only(entry("bob@pve", "Sees", net + "/25")), {})
+        self.assertEqual(only(entry("eve@pve", "NoAccess", net + "/25")), {"": None})
+        self.assertEqual(only(entry("bob@pve", "NoAccess", net + "/4095")), {"": None})
+        # A pool that it does not see could have one of them and take this right away.
+        dark = entry("bob@pve", "NoAccess", "/pool/dark")
+        self.assertEqual(only(dark, pools={"dark": []}), {
+            "": "if no permission takes the right to one of these VLANs of vmbr0 away"})
+        config["net0"] = config["net0"].replace("4094", "60")
+        self.assertEqual(only(dark, pools={"dark": []}), {"": None})  # it asks for all of these
+        self.assertEqual(only(dark, pools={"dark": [net + "/25"]}), {})
+        config["net0"] = config["net0"].replace("60", "4094")
+        # The same after a change. It does not see this bridge now.
+        still = "if the network vmbr0 is still there"
+        joins = entry("bob@pve", "Members", "/access/groups")
+        ops, first = {"ops": set()}, 'add bob@pve to the group "ops" and '
+        gives = entry("ops", "Use", net)
+        self.assertEqual(only(joins, gives, groups=ops, own=()), {first: still})
+        self.assertLess(self.asked, 9)
+        self.assertEqual(only(joins, gives, entry("ops", "NoAccess", net + "/9"), groups=ops,
+                              own=()), {})
 
     def test_kind_of_a_backup(self):
         for want, item in (
@@ -6713,6 +6771,36 @@ class Changes(unittest.TestCase):
             self.assertEqual([step["only"] for step in found], [
                 "if it is not in the pool b and if the agent runs in the guest and allows it"])
             self.assertTrue(how(found)[0].startswith('create a new user in the group "new"'), pool)
+
+    def test_a_pool_that_it_only_sees_after_a_change(self):
+        """The list of pools has those that it may see now, whatever it may do later."""
+        roles = {"Clone": ["VM.Audit", "VM.Clone"], "Joins": ["User.Modify"],
+                 "Fill": ["Pool.Audit", "Pool.Allocate", "VM.Allocate", "VM.Console",
+                          "VM.PowerMgmt", "VM.Config.Options"], "Disks": SPACE,
+                 "Moves": ["VM.Audit", "VM.Allocate"], "Pools": ["Pool.Audit"]}
+        given = {"/nodes/one/storage": [DISKS],
+                 "/cluster/resources": [guest(100, "lxc", status="stopped")],
+                 "/nodes/one/lxc/100/config": {"cmode": "shell"}}
+        acl = [entry("bob@pve", "PVEAuditor", "/access"),
+               entry("bob@pve", "Disks", "/storage/disks"),
+               entry("bob@pve", "Joins", "/access/groups"), entry("ops", "Fill", "/pool/lab")]
+        first = 'add bob@pve to the group "ops" and '
+
+        def ways(*more):
+            found = self.ways(*acl, *more, who=(), groups={"ops": set()}, roles=roles,
+                              pools={"lab": [], "x": []}, **given)
+            return {step["how"]: step.get("only") for step in found}
+
+        found = ways(entry("bob@pve", "Clone", "/vms/100"))
+        self.assertEqual(found, {
+            f"{first}clone it as a new guest in the pool lab and open that": None})
+        # It may be in a pool that it does not see now, also if it sees all pools later.
+        moves = f"{first}move it into the pool lab and open its console, which is a root shell"
+        for more in ([], [entry("ops", "Pools", "/pool")]):
+            self.assertEqual(ways(entry("bob@pve", "Moves", "/vms/100"), *more), {
+                moves: "if it is in no other pool"})
+        self.assertEqual(ways(entry("bob@pve", "Moves", "/vms/100"),
+                              entry("bob@pve", "Pools", "/pool")), {moves: None})
 
     def test_a_number_with_backups_of_both_kinds(self):
         """Each of them is a guest of its own that somebody deleted."""

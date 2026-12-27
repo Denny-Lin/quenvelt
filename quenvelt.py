@@ -132,7 +132,8 @@ UNSEEN = "its settings could not be read"
 BLIND = "the account may copy or move it, but not read its settings"
 LATER_UNREAD = "changes that wait for the next restart could not be read"
 BACKUP_UNREAD = "a backup of it could not be read"
-MANY_VLANS = 50  # it asks for the rights on each of them if a trunk has no more than this
+SOME_VLANS = 50  # it asks for the rights on each of them if a trunk has no more than this
+MANY_VLANS = 500  # or than this, if it does not see all permissions
 OLDER = 5  # how many older backups of a guest it reads in every storage, to find a better way
 OLDER_IN_ALL = 500  # and how many of all guests
 ENCRYPTED = "if its disk is not encrypted"
@@ -2232,10 +2233,11 @@ class Guests:
                              others)]
         pools = {path for path in rights.entries if path.startswith("/pool/")}
         self.old_pools = ()  # those that only a permission names, if nobody could read the list
+        asker = rights.now or rights  # these lists have what it may see now, not after a change
         try:
             listed = {f"/pool/{pool['poolid']}" for pool in api.get("/pools")}
             # The list has every pool that it may see, so an entry for another one is a mistake.
-            pools = listed | {path for path in pools if "Pool.Audit" not in rights.entries[path]}
+            pools = listed | {path for path in pools if "Pool.Audit" not in asker.ask(path)}
         except Refused as error:
             if error.status != 403:
                 self.old_pools = {path[len("/pool/") :] for path in pools}
@@ -2257,10 +2259,12 @@ class Guests:
         for name, mine in self.pools.items():
             add(mine, name, f"the pool {name}", known=self.old_pool(name))
         # What it may do in a pool that it makes, or that the server does not list for it
-        unseen = rights.below("/pool")
-        self.sees_pools = all("Pool.Audit" in mine for mine in [unseen, *self.pools.values()])
+        unseen, sees = rights.below("/pool"), "Pool.Audit" in asker.below("/pool")
+        self.sees_pools = sees and all(
+            "Pool.Audit" in asker.ask(f"/pool/{name}") for name in self.pools
+        )
         self.new_pool = unseen if held(unseen, "Pool.Allocate") else None
-        self.other_pool = None if "Pool.Audit" in unseen else unseen
+        self.other_pool = None if sees else unseen
         if self.new_pool:
             add(unseen, None, "a new pool", "Pool.Allocate")
         elif self.other_pool is not None:
@@ -2432,23 +2436,35 @@ class Guests:
             asks = version.has(NETWORKS_NEED_MORE)
         right, parts, known = None, [], []
         if trunks and asks is not False:
-            right, parts = self.on_trunk(path, f"1;{trunks}")
+            right, parts, *known = self.on_trunk(path, f"1;{trunks}")
         if trunks and not right and not asks:
-            right, parts = self.on_trunk(path, ";".join(filter(None, (tag, trunks))))
-            known = [version.before(NETWORKS_NEED_MORE)] if asks is None else []
+            right, parts, *known = self.on_trunk(path, ";".join(filter(None, (tag, trunks))))
+            known += [version.before(NETWORKS_NEED_MORE)] if asks is None else []
         elif not trunks:
             parts = [f"{path}/{tag}" if tag else path]
             right = held(self.rights.ask(parts[0]), "SDN.Use", parts[0])
         return right, known + [self.rights.unsure(part, f"network {name}") for part in parts]
 
     def on_trunk(self, path, trunks):
-        """The right to use all these VLANs of a network, or None, and the path of each."""
+        """The right to use all these VLANs of a network, or None, the paths that count for that,
+        and a condition.
+
+        The server asks for the right on every VLAN. All those that no permission and no pool
+        names have the same rights.
+        """
+        rights, name, known = self.rights, path.rpartition("/")[2], None
         parts = [f"{path}/{vlan}" for vlan in vlans(trunks)]
-        if len(parts) > MANY_VLANS:  # all but those with an entry of their own are the same
-            each = [self.rights.on(path, part.rpartition("/")[2]) for part in parts]
-        else:
-            each = [self.rights.ask(part) for part in parts]
-        return held(set.intersection(*each), "SDN.Use", f"{path}/{trunks}"), parts
+        few, world, asker = parts, rights.world, rights.now or rights
+        if len(parts) > SOME_VLANS and world and not any(
+            world.is_denied(rights.who, pool) for pool in asker.world.hidden(asker.who)
+        ):
+            few = [part for part in parts if part in world.acl or part in world.pools]
+        elif len(parts) > MANY_VLANS:
+            few = [part for part in parts if part in rights.entries]
+            known = f"if no permission takes the right to one of these VLANs of {name} away"
+        each = [rights.ask(part) for part in few]
+        each += [rights.below(path)] if len(few) < len(parts) else []
+        return held(set.intersection(*each), "SDN.Use", f"{path}/{trunks}"), few, known
 
     def unlisted(self, config, node=None):
         """The condition if a network is in no list of the server.
