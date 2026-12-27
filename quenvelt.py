@@ -6886,6 +6886,8 @@ def show(report):
     guests, least = report["guests"], "at least " if unknown or lacks else ""
     if is_sure(control):
         lines.append("Guests and backups: all of them, because of the full control above")
+        if lacks or any(storage["type"] == "pbs" for storage in report["backups"]):
+            lines[-1] += ", but a backup server may not let the node delete its backups"
         lines.append("Without it:")
     taken = [g for g in guests if any(not step.get("reads") for step in g["ways"])]
     readable = [g for g in guests if g["ways"] and g not in taken]

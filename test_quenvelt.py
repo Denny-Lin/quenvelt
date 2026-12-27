@@ -12490,7 +12490,12 @@ class Report(unittest.TestCase):
         report["full_control"] = [quenvelt.way("this is root@pam")]
         text = quenvelt.show(report)
         self.assertIn("Full control of Proxmox: YES\n  - this is root@pam\n", text)
-        self.assertIn("Guests and backups: all of them", text)
+        whole = "\nGuests and backups: all of them, because of the full control above"
+        but = ", but a backup server may not let the node delete its backups"
+        self.assertIn(f"{whole}{but}\nWithout it:\n", text)
+        for notes, end in ((["something"], ""), ([f"{quenvelt.NO_STORAGES} one"], but)):
+            text = quenvelt.show({**report, "backups": report["backups"][:1], "notes": notes})
+            self.assertIn(f"{whole}{end}\nWithout it:\n", text)
         report["full_control"] = []
         for kind, name, want in (
             ("users", "eve@pve", "can log in as these users: eve@pve"),
