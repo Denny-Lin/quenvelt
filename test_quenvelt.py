@@ -2247,14 +2247,14 @@ class Guests(unittest.TestCase):
         # Before the first time, and after the last one, the name is that of a bridge.
         gone = ("if the network net is about to be deleted, and not moved to a zone that it may "
                 "not list")
-        for soon, now, more in (("green", None, []), (None, "green", [gone])):
+        bridge = "if net is a bridge of the node and not a network of a zone"
+        for soon, now, more in (("green", None, [bridge]), (None, "green", [gone])):
             given = {"soon": soon, "now": now, "version": "10.0.1"}
             self.assertEqual(sorted(needs([green, local], **given)),
                              [f"SDN.Use on {green}", f"SDN.Use on {local}", *more])
             for path in (green, local):
                 self.assertIsNone(needs([path], **given))
         # The lists leave out the zones that it may not list.
-        bridge = "if net is a bridge of the node and not a network of a zone"
         given = {"version": "10.0.1", "hides": [blue]}
         self.assertIsNone(needs([green], **given))
         self.assertEqual(needs([green, local], **given),
@@ -2271,6 +2271,44 @@ class Guests(unittest.TestCase):
         given = {"version": "10.0.1", "hides": [green, blue]}
         waits = "if no change of the network net waits to be applied"
         self.assertEqual(needs([blue], **given), [f"SDN.Use on {blue}", waits])
+
+    def test_a_bridge_with_the_name_of_a_network(self):
+        """The server goes by the networks of the cluster, also if their zone is on other nodes."""
+        green, local = "/sdn/zones/green/net", "/sdn/zones/localnetwork/net"
+        bridge = "if net is a bridge of the node and not a network of a zone"
+        config = {"cmode": "shell", "net0": "name=eth0,bridge=net", "rootfs": "disks:x"}
+        entry = {"iface": "net", "type": "bridge"}
+
+        def only(looks, one=True, two=False, soon="green", now=None, **other):
+            rights = {green: ["SDN.Use", "SDN.Audit"], local: ["SDN.Use"], **other,
+                      "/sdn/zones": [looks] if looks else [], "/vms/100": ["VM.Audit", "VM.Clone"],
+                      "/storage/disks": SPACE}
+            nets = {"/cluster/sdn/vnets": soon, "/cluster/sdn/vnets?running": now}
+            answers = {
+                **{url: [{"vnet": "net", "zone": zone}] if zone else []
+                   for url, zone in nets.items()},
+                "/nodes": [{"node": "one"}, {"node": "two"}], "/version": {"version": "10.0.1"},
+                "/nodes/one/network": [entry] * one, "/nodes/two/network": [entry] * two,
+                "/nodes/one/storage": [DISKS], "/nodes/two/storage": [],
+                "/cluster/resources": [guest(100, "lxc", status="stopped")],
+                "/nodes/one/lxc/100/config": config}
+            fake = Fake(rights, {"/vms": self.NEW, "/sdn/zones": [looks]}, answers=answers)
+            ways = quenvelt.examine(fake, "bob@pve")["guests"][0]["ways"]
+            self.assertEqual(how(ways), ["clone it as a new guest and open that"])
+            self.assertIn(f"SDN.Use on {local}", ways[0]["needs"])
+            return ways[0].get("only")
+
+        for one, two in ((True, False), (True, True), (False, True), (False, False)):
+            self.assertEqual(only(None, one, two), bridge)
+            # Whoever lists all zones knows that there is no such network.
+            for looks in ("SDN.Audit", "SDN.Allocate"):
+                self.assertEqual(only(looks, one, two), None if one else bridge, (one, two))
+        self.assertEqual(only("SDN.Use"), bridge)
+        self.assertEqual(only("SDN.Audit", **{"/sdn/zones/blue": ["SDN.Use"]}), bridge)
+        self.assertIsNone(only("SDN.Audit", **{"/sdn/zones/blue": ["SDN.Audit"]}))
+        # The same for one that is about to go
+        self.assertIn("is about to be deleted", only(None, soon=None, now="green"))
+        self.assertIsNone(only("SDN.Audit", soon=None, now="green"))
 
     def test_another_network_that_is_not_there_yet(self):
         """A copy cannot use it before somebody applies the change."""
@@ -4688,7 +4726,7 @@ class Roots(unittest.TestCase):
             self.assertEqual(how(found), [want.format("re")])
             self.assertEqual(found[0]["needs"], [
                 "Mapping.Modify on /mapping/dir", "Mapping.Use on /mapping/dir",
-                "VM.Config.Disk on guest 100", "VM.PowerMgmt on guest 100"])
+                f"VM.Config.Disk, {agent}, VM.PowerMgmt on guest 100"])
             self.assertEqual(found[0]["only"], "if it gets into guest 100")
             for missing in mine:
                 left = [right for right in mine if right != missing]
@@ -4747,7 +4785,8 @@ class Roots(unittest.TestCase):
         still = f"if the folder mapping share is still there and {sure}"
         self.assertEqual(ask([], self.FOLDER, {}), [(both, still)])
         self.assertEqual(ask([], [ADMIN], gone), [
-            ([f"{ADMIN} on {share}", "VM.Config.Disk on guest 100"], still)])
+            ([f"{ADMIN} on {share}",
+              f"VM.Config.Disk, {AGENT_RIGHT}, VM.PowerMgmt on guest 100"], still)])
         # Whoever may add folders can delete this one and add it again.
         new = ["Mapping.Modify on /mapping/dir", f"Mapping.Use on {share}"]
         for listed in (there, gone, {}):
@@ -5069,7 +5108,8 @@ class Disks(unittest.TestCase):
                           **{"/nodes/one/qemu/101/config": {"agent": 1}})
         self.assertEqual(how(found), [want])
         self.assertEqual(found[0]["needs"],
-                         [disk, "Datastore.Audit on /storage/disks", f"{disk} on guest 101"])
+                         [disk, "Datastore.Audit on /storage/disks",
+                          f"{disk}, {AGENT_RIGHT} on guest 101"])
         self.assertTrue(found[0]["only"].endswith("and if it gets into guest 101"))
         # One of these is not enough, on either side.
         for mine, storage, on in (
@@ -5507,13 +5547,18 @@ class Disks(unittest.TestCase):
         for more, count in (({"scsi1": "files:100/base-100-disk-1.raw"}, 0),
                             ({"efidisk0": "files:100/base-100-disk-1.raw"}, 0),
                             ({"tpmstate0": "files:100/base-100-disk-1.raw"}, 0),
-                            ({"scsi1": "hidden:base-100-disk-1"}, 0),
-                            ({"scsi0": "none"}, 0),
+                            ({"scsi1": "hidden:base-100-disk-1"}, 1),
+                            ({"scsi0": "none"}, 0), ({"scsi1": "/dev/sdb"}, 1),
                             ({"efidisk0": "disks:base-100-disk-1"}, 1),
                             ({"unused0": "files:100/vm-100-disk-1.raw"}, 1),
                             ({"ide2": "files:iso/x.iso,media=cdrom"}, 1)):
             config = {"agent": 1, "scsi0": "disks:base-100-disk-0", **more}
-            self.assertEqual(len(ways(*mine, config=config)), count, more)
+            found = ways(*mine, config=config)
+            self.assertEqual(len(found), count, more)
+            self.assertEqual("ZFS" in str(found), "hidden" in str(more))
+        found = ways(*mine, stores=())  # an account with rights on guests only
+        self.assertTrue(found[0]["only"].startswith(
+            "if the storage disks, which it may not list, is one with ZFS or Ceph RBD and "))
         self.assertEqual(ways(*mine, stores=[{**zfs, "type": "lvmthin"}]), [])
         # A container
         found = ways("VM.Config.Options", "VM.PowerMgmt", "VM.Console", kind="lxc", config={
@@ -5528,6 +5573,179 @@ class Disks(unittest.TestCase):
         self.assertEqual(ways(*mine, **plain), [])
         # Only to read files is no reason to change it.
         self.assertEqual(ways(*mine[:2], "VM.GuestAgent.FileRead"), [])
+
+    def test_which_storage_can_write_to_the_disk_of_a_template(self):
+        """The server marks a file as fixed and a thin volume as read-only, but nothing else."""
+        turned = "turn it back into a normal guest, "
+        run = "start it and open its console, which is a root shell"
+        agent = "start it and run commands or set a password as root or SYSTEM with the guest agent"
+        disk, space = "VM.Config.Disk", "Datastore.AllocateSpace"
+        full = {"content": "images,rootdir"}
+
+        def ways(name, *mine, kind="qemu", rights=(AUDIT,), more=(), version="9.3.1", **config):
+            stores = [{**DISKS, **full, "type": name}, *more]
+            power = {"qemu": ["VM.Allocate", AGENT_RIGHT], "lxc": ["VM.Config.Options",
+                                                                   "VM.Console"]}[kind]
+            if not config:
+                config = {"qemu": {"agent": 1, "scsi0": "disks:base-100-disk-0"},
+                          "lxc": {"rootfs": "disks:base-100-disk-0", "cmode": "shell"}}[kind]
+            listed = [{"Package": "qemu-server", "OldVersion": "9.2.26"}]
+            answers = {"/cluster/resources": [{**guest(100, kind, status="stopped"),
+                                               "template": 1}],
+                       f"/nodes/one/{kind}/100/config": {"template": 1, **config},
+                       "/nodes/one/storage": stores, "/version": {"version": version},
+                       "/nodes/one/apt/versions": listed}
+            allowed = {"/vms/100": ["VM.Audit", "VM.PowerMgmt", *power, *mine],
+                       "/storage/disks": [*rights], "/nodes/one": ["Sys.Audit"],
+                       **{f"/storage/{entry['storage']}": [AUDIT, space] for entry in more}}
+            found = quenvelt.examine(Fake(allowed, answers=answers), "bob@pve")
+            return found["guests"][0]["ways"]
+
+        clones, only = "if it has no linked clones", "if the agent runs in the guest and allows it"
+        lets = "if the storage disks lets root write to the disk of a template"
+        for name, as_it_is in (("zfspool", ""), ("zfs", ""), ("rbd", ""), ("dir", None),
+                               ("btrfs", None), ("lvmthin", None), ("nfs", f"{lets} and "),
+                               ("cifs", f"{lets} and "), ("cephfs", f"{lets} and "),
+                               ("glusterfs", f"{lets} and ")):
+            found = ways(name)
+            self.assertEqual(how(found), [turned + agent] * (as_it_is is not None), name)
+            for step in found:
+                self.assertEqual(step["only"], f"{as_it_is}{clones} and {only}")
+            # It can also move the disk, but only to another storage or to another format.
+            self.assertEqual(ways(name, disk), found)
+            self.assertEqual(ways(name, rights=[AUDIT, space]), found)
+            moves = [f"{turned}move its disk, {agent}"]
+            files = name in ("dir", "btrfs", "nfs", "cifs", "cephfs", "glusterfs")
+            want = [turned + agent] if as_it_is == "" else moves if files else []
+            found = ways(name, disk, rights=[AUDIT, space])
+            self.assertEqual(how(found), want, name)
+            other = {**DISKS, **full, "storage": "other", "type": "lvmthin"}
+            found = ways(name, disk, more=[other])
+            self.assertEqual(how(found), [turned + agent] if as_it_is == "" else moves, name)
+            if as_it_is != "":
+                self.assertEqual(found[0]["only"], f"{clones} and {only}")
+                self.assertEqual(found[0]["needs"], [
+                    "VM.Allocate", disk, f"{space} on /storage/other", "VM.PowerMgmt",
+                    AGENT_RIGHT])
+            for wrong in ({"content": "iso"}, {"type": "nvmeof"}, {"active": 0}):
+                self.assertEqual(how(ways(name, disk, more=[{**other, **wrong}])),
+                                 how(ways(name)), (name, wrong))
+            # A container starts only in a folder of ZFS, but it can move its disk to where it is.
+            as_it_is = name == "zfspool"
+            self.assertEqual(how(ways(name, kind="lxc")), [turned + run] * as_it_is, name)
+            found = ways(name, disk, kind="lxc", rights=[AUDIT, space])
+            moves = f"{turned}{'' if as_it_is else 'move its disk, '}{run}"
+            self.assertEqual(how(found), [moves], name)
+            self.assertNotIn("only", found[0])
+        # Every disk counts for a virtual machine, only the first one for a container.
+        both = {"agent": 1, "scsi0": "disks:base-100-disk-0", "scsi1": "disks:base-100-disk-1"}
+        found = ways("dir", disk, rights=[AUDIT, space], **both)
+        self.assertEqual(how(found), [f"{turned}move its disks, {agent}"])
+        self.assertEqual(found[0]["needs"].count(f"{space} on /storage/disks"), 1)
+        thin = {**DISKS, "storage": "thin", "type": "lvmthin"}
+        both["scsi1"] = "thin:base-100-disk-1"
+        found = ways("zfspool", disk, rights=[AUDIT, space], more=[thin], **both)
+        self.assertEqual(how(found), [f"{turned}move its disk, {agent}"])
+        self.assertIn(f"{space} on /storage/disks", found[0]["needs"])
+        both["scsi0"] = "disks:100/base-100-disk-0.raw"  # that one has nowhere to go
+        self.assertEqual(ways("zfspool", disk, more=[thin], **both), [])
+        both["scsi1"] = "disks:vm-100-disk-1"  # and this one was never fixed
+        both["scsi0"] = "disks:vm-100-disk-0"
+        self.assertEqual(how(ways("lvm", **both)), [turned + agent])
+        root = {"rootfs": "disks:basevol-100-disk-0", "mp0": "thin:base-100-disk-1,mp=/x",
+                "cmode": "shell"}
+        self.assertEqual(how(ways("zfspool", kind="lxc", more=[thin], **root)), [turned + run])
+        # The server moves no disk of a protected container, but it may switch that off.
+        root = {"rootfs": "disks:base-100-disk-0", "protection": 1, "cmode": "shell"}
+        self.assertEqual(
+            how(ways("dir", disk, kind="lxc", rights=[AUDIT, space], **root)),
+            ["turn it back into a normal guest without protection, move its disk, " + run])
+        hidden = "if the storage disks, which it may not list, is one with ZFS"
+        found = ways("dir", kind="lxc", rights=())
+        self.assertEqual((how(found), found[0]["only"]), ([turned + run], hidden))
+
+    def test_write_to_the_disk_of_a_template_from_another_guest(self):
+        """Where the storage lets it, a new guest can also start from that disk."""
+        for name, opens in (("zfspool", True), ("rbd", True), ("zfs", True), ("lvmthin", False),
+                            ("dir", False), ("nfs", False), ("lvm", True)):
+            volume = "disks:vm-100-disk-0" if name == "lvm" else "disks:base-100-disk-0"
+            given = {"/cluster/resources": [{**guest(100, status="stopped"), "template": 1},
+                                            guest(101)],
+                     "status": "stopped", "config": {"scsi0": volume, "template": 1},
+                     "/nodes/one/storage": [{**DISKS, "type": name}]}
+            found = self.ways(storage=WHOLE_STORAGE, **given)
+            self.assertEqual(how(found), [
+                f"attach its disk{'' if opens else ' read-only'} to guest 101 and open it there"])
+            self.assertTrue(found[0]["reads"])  # it does not run, so there is nothing to take over
+            self.assertNotIn("VM.PowerMgmt", found[0]["needs"])
+            found = self.ways(storage=WHOLE_STORAGE, new=["VM.Allocate", ADMIN], **given)
+            self.assertEqual("start its disk as a new guest and open that" in how(found), opens)
+        # A container never gets one of these as a disk of its own, but the folders of ZFS.
+        for name, volume, count in (("rbd", "base-100-disk-0", 0),
+                                    ("zfspool", "basevol-100-disk-0", 1)):
+            given = {"/cluster/resources": [{**guest(100, "lxc", status="stopped"), "template": 1},
+                                            guest(101, "lxc")],
+                     "status": "stopped", "config": {"rootfs": f"disks:{volume}"},
+                     "/nodes/one/storage": [{**DISKS, "type": name}]}
+            found = self.ways(kinds=("lxc", "lxc"), storage=WHOLE_STORAGE, **given)
+            self.assertEqual(len(found), count, name)
+
+    def test_the_rights_to_get_into_the_other_guest(self):
+        """Without these, nobody opens the disk there."""
+        disk, power = "VM.Config.Disk", "VM.PowerMgmt"
+        whole = "Datastore.Allocate on /storage/disks"
+        for mine, config, needs in (
+            ([AGENT_RIGHT], {"agent": 1}, [AGENT_RIGHT]),
+            (["VM.Config.Cloudinit", power], {"ide2": "disks:vm-101-cloudinit,media=cdrom"},
+             ["VM.Config.Cloudinit", power]),
+            (["VM.Console", power], {}, ["VM.Console", power]),
+            ([ADMIN], {}, None),
+        ):
+            more = {"/nodes/one/qemu/101/config": {"scsi0": "disks:vm-101-disk-0", **config}}
+            found = self.ways(on=[disk, *mine], status="stopped", **more)
+            self.assertEqual(how(found), ["attach its disk to guest 101 and open it there"])
+            want = f"{ADMIN} on guest 101"
+            if needs:
+                self.assertEqual(found[0]["needs"][0], whole)
+                want = f"{', '.join([disk, *needs])} on guest 101"
+            self.assertEqual(found[0]["needs"][-1], want)
+            for missing in needs or ():  # and the program goes by them
+                left = [right for right in mine if right != missing]
+                for step in self.ways(on=[disk, *left], status="stopped", **more):
+                    self.assertNotIn(missing, str(step["needs"]))
+                    self.assertGreater(len(step["only"]), len(found[0]["only"]) - 1)
+            # The same to copy the disk
+            found = self.ways("VM.Clone", on=[disk, *mine], storage=SPACE, **more)
+            self.assertEqual(how(found), ["copy its disk to guest 101 and open it there"])
+            self.assertEqual(found[0]["needs"][-1], want)
+
+    def test_a_copy_of_the_other_guest_does_not_have_the_disk(self):
+        """It has to get into the guest that the disk is attached to."""
+        new = ["VM.Allocate", "VM.PowerMgmt", AGENT_RIGHT]
+        space = [AUDIT, *SPACE, "Datastore.Allocate"]
+        more = {"/nodes/one/qemu/101/config": {"scsi0": "disks:vm-101-disk-0", "agent": 1},
+                "/nodes/one/qemu/100/config": {"scsi0": "disks:vm-100-disk-0", "agent": 0},
+                "/cluster/nextid": "900"}
+        rights = {"/vms/100": ["VM.Audit"], "/vms/101": ["VM.Audit", "VM.Clone", "VM.Config.Disk"],
+                  "/vms/900": [*new, "VM.Audit"], "/storage/disks": space}
+        guests = self.examine(rights, **more)["guests"]
+        ways = {entry["id"]: how(entry["ways"]) for entry in guests}
+        self.assertEqual(ways[100], [])
+        self.assertEqual(ways[101], ["clone it as the new guest 900 and open that"])
+        self.assertNotIn("copy", guests[1]["ways"][0])  # this is only for the program itself
+
+    def test_the_best_of_the_other_guests(self):
+        """A disk that a container cannot wait for can still go into a virtual machine."""
+        config = {"agent": 1, "scsi0": "disks:vm-102-disk-0"}
+        more = {"/cluster/resources": [guest(100, "lxc"), guest(101, "lxc"), guest(102)],
+                "/nodes/one/qemu/102/config": config}
+        disk = "VM.Config.Disk"
+        rights = {"/vms/102": ["VM.Audit", disk, AGENT_RIGHT]}
+        found = self.ways(kinds=("lxc", "lxc"), rights=rights, **more)
+        self.assertEqual(how(found), ["attach its disk read-only to guest 102 and open it there"])
+        self.assertTrue(found[0]["reads"])
+        found = self.ways("VM.PowerMgmt", kinds=("lxc", "lxc"), rights=rights, **more)
+        self.assertEqual(how(found), ["stop it, attach its disk to guest 101 and open it there"])
 
     def test_the_disks_of_a_template(self):
         """Nothing can write to them, so nothing starts from them, but they can be read."""
