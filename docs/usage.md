@@ -143,6 +143,7 @@ These words can also be in the answer:
 | `1 protected, but it can remove the protection` | one of the backups in the number above is protected |
 | `withdraw its waiting change of agent`, `with revert=agent` | undo a change that waits for the next restart, Revert in the web interface |
 | `which applies its waiting changes` | the restart also puts these changes into effect |
+| `resume it` | start a virtual machine that is suspended to disk |
 | `template=0`, `hotplug=1`, `idmap=...` and others | settings to use in this step |
 | `unprivileged=1`, `allow-identity-mismatch=1` | options for the restore. Newer versions refuse it without them. Older versions do not know `allow-identity-mismatch`. If `quenvelt` cannot read the version, it adds `if the server asks for it` |
 | `not-listed` in a path | a zone that the account may not list |

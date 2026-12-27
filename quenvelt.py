@@ -165,6 +165,7 @@ NOTHING_WAITS = "if no waiting change of {} prevents it"
 BACKUP_UNREAD = "a backup of it could not be read"
 SOME_VLANS = 50  # it asks for the rights on each of them if a trunk has no more than this
 MANY_VLANS = 500  # or than this, if it does not see all permissions
+ALTERNATIVES = 5000  # how many places of PCI devices it tries, see all_taken
 POOL_LEVELS = 3  # a pool can be in another one, up to this
 OLDER = 5  # how many older backups of a guest it reads in every storage, to find a better way
 OLDER_IN_ALL = 500  # and how many of all guests
@@ -554,6 +555,7 @@ class Rights:
         self.entries = {path: set(privs) for path, privs in own.items()}
         self.known, self.unused = {}, {}  # what ask found, and see below
         self.vague = {}  # paths where nobody can tell if it can use a right above, and that one
+        self.doubts = {}  # all paths where an entry could prevent that, for each of these
         self.trusts = ()  # those of them where it takes for granted that it can
         self.members = None  # the pools of every path, if it does not see the permissions
 
@@ -647,6 +649,7 @@ class Rights:
                     return False
                 unsure.append(path)
         self.vague.update(dict.fromkeys(unsure, above))
+        self.doubts.update((there, unsure[: number + 1]) for number, there in enumerate(unsure))
         return all(there in self.trusts for there in unsure)
 
     def beaten(self, path, last):
@@ -676,7 +679,8 @@ class Rights:
         above = self.vague.get(path)
         if not above:
             return None, None
-        return f"Permissions.Modify on {above}", self.unless(self.may_deny(path), f"on {path}")
+        there = f"on {' or '.join(self.doubts[path])}"
+        return f"Permissions.Modify on {above}", self.unless(self.may_deny(path), there)
 
     def may_deny(self, path):
         """Could a pool take away what it gives itself here? If so, it has no rights there now."""
@@ -694,7 +698,9 @@ class Rights:
             groups.setdefault((self.vague[path], self.may_deny(path)), []).append(path)
         for (above, denied), some in sorted(groups.items()):
             more = f" and {len(some) - SHOWN} more" if len(some) > SHOWN else ""
-            there = f"on {some[0]}" if len(some) == 1 else "on the path itself"
+            others = {there for path in some for there in self.doubts[path]} - set(some)
+            there = [*sorted(others), some[0] if len(some) == 1 else "these paths"]
+            there = f"on {' or '.join(there)}"
             yield (
                 f"it can give itself every right on {', '.join(some[:SHOWN])}{more} with "
                 f"{min(self.stays[above])} on {above}, {self.unless(denied, there)}"
@@ -2234,6 +2240,22 @@ class Nodes:
         ]
 
 
+    def each(self, node, find):
+        """What find returns for this node, with None. If the node does not say its version, this
+        is what it returns for 9 and for 8, with each of them.
+        """
+        used, guessed = set(self.used), self.guessed
+        self.release(node)
+        if node in self.releases:
+            return [(None, find())]
+        found = []
+        for version in ("9", "8"):
+            self.guessed = version
+            found.append((version, find()))
+        self.used, self.guessed = used, guessed
+        return found
+
+
 def packages_of(nodes, node):
     """The versions of the packages on this node, if the account may see them."""
     if nodes.rights is not None and "Sys.Audit" in nodes.rights.on("/nodes", node):
@@ -2451,6 +2473,37 @@ def same_device(one, other):
     return slot == other_slot and (part == other_part or not part or not other_part)
 
 
+def all_taken(places, others):
+    """Can the others together prevent every one of these places? Each of them has one place out of
+    a list of its own, and nobody knows which one. A place is a list of PCI addresses.
+    """
+
+    def meet(one, other):
+        return any(same_device(here, there) for here in one for there in other)
+
+    others = [
+        [(place, {n for n, mine in enumerate(places) if meet(mine, place)}) for place in other]
+        for other in others
+    ]
+    others = [[one for one in other if one[1]] for other in others]
+    others, tries = [other for other in others if other], [ALTERNATIVES]
+    if sum(max(len(hits) for _, hits in other) for other in others) < len(places):
+        return False
+
+    def fill(free, left, held):
+        for number, other in enumerate(left) if free else ():
+            for place, hits in other:
+                tries[0] -= 1
+                if tries[0] < 0:
+                    return True  # too many to try them all, so better a condition too many
+                if min(free) in hits and not any(meet(place, one) for one in held):
+                    if fill(free - hits, left[:number] + left[number + 1 :], [*held, place]):
+                        return True
+        return not free
+
+    return fill(set(range(len(places))), others, [])
+
+
 def file_of(value):
     """The volume, folder or device in the setting of a disk or drive."""
     parts = parts_of(value)
@@ -2497,12 +2550,22 @@ def lock_of(guest):
     return f"once it is not locked any more ({lock})" if lock else None
 
 
+def resumes(config):
+    """Does this machine go on from its saved memory at its next start? Then what waits for a start
+    has to wait for the one after it.
+    """
+    return bool(config and (config.get("lock") == "suspended" or "vmstate" in config))
+
+
 def unlocked(guest, step):
     """A way into a guest itself, with the condition for a guest that is locked."""
     known = lock_of(guest) and lock_of(guest) in step.get("only", "")
-    if not known and any(blocked(guest, need) for need in step["needs"]):
-        step["only"] = also(step.get("only"), lock_of(guest))
-    return step
+    if known or not any(blocked(guest, need) for need in step["needs"]):
+        return step
+    if guest["lock"] == "suspended" and "VM.PowerMgmt" in guest.get("mine", ()):
+        needs = [*step["needs"], *({"VM.PowerMgmt"} - {*step["needs"]})]
+        return {**step, "how": f"resume it, {step['how']}", "needs": needs}
+    return {**step, "only": also(step.get("only"), lock_of(guest))}
 
 
 def may_run(guest):
@@ -2751,9 +2814,10 @@ def container_ways(rights, config, version, instead=None):
     else:
         return []
     power, again, able = restart(rights, instead)
+    unread = UNREAD if config is None else None
     if power:
-        return [way(f"{how} and {again}", *needs, *power, only=also(only, able))]
-    return [way(how.rstrip(","), *needs, only=also(only, LATER))]
+        return [way(f"{how} and {again}", *needs, *power, only=also(only, able, unread))]
+    return [way(how.rstrip(","), *needs, only=also(only, LATER, unread))]
 
 
 def networks(config):
@@ -3426,24 +3490,36 @@ class Guests:
         Only one at a time can have a PCI device, unless the node divides it. stops is the name of
         the guest that does not run then, and has are the devices that it does have now.
         """
-        devices, used, busy = [one for one in pci_devices(config) if one not in has], [], []
-        for other, settings in self.looked if devices else ():
+        devices, used, busy = pci_devices(config), [], []
+        for other, settings in self.looked if set(devices) - set(has) else ():
             if other["visible"] and other["node"] == node and may_run(other):
                 if f"guest {other['vmid']}" != stops:
                     used += pci_devices(settings)
         used = [one[:2] for one in used if self.alone(*one, node) is not False]
-        there = [self.choices(*one, node) for one in used]
-        there = [one for choices in there if len(choices) == 1 for one in choices[0]]
+        held = [self.choices(*one, node) for one in used]
         for name, mapped, part in devices if used else ():
             # A mapped device and another one can be the same.
             choices, alone = self.choices(name, mapped, node), self.alone(name, mapped, part, node)
-            if alone is not False and ((name, mapped) in used or choices and all(
-                any(same_device(one, other) for one in choice for other in there)
-                for choice in choices
-            )):
+            if alone is False:
+                continue
+            taken = all_taken(choices, held) if choices else (name, mapped) in used
+            if taken and (name, mapped, part) not in has:
                 shared = "" if alone else " or its driver shares it"
                 busy.append(f"if the device {name} is free{shared}")
+            held.append(choices)  # the next one cannot be in the same place
         return also(*busy) or None
+
+    def to_start(self, guest, config, name, has=()):
+        """The condition for a start of this guest with all that waits for it. name is what the text
+        calls it, and for has see taken.
+        """
+        if config is None:
+            return UNREAD
+        later, only = config, None
+        if not resumes(config):
+            later = self.later(guest, config)
+            only = NOTHING_WAITS.format(name) if self.unread(guest) else None
+        return also(only, self.taken(later, guest["node"], f"guest {guest['vmid']}", has))
 
     def alone(self, name, mapped, part, node):
         """Can only one guest have this device, although its settings ask for a part of it?
@@ -3480,11 +3556,14 @@ class Guests:
         node, template, status = guest.get("node"), guest.get("template"), guest.get("status")
         locked = also(lock_of(guest), self.off(guest)) or None
         direct = []  # the storages where it can put a backup without a job
+        starts = None  # to back up a virtual machine that is off, the node starts it for a while
+        if guest["type"] == "qemu" and config and status in ("stopped", "unknown") and not template:
+            starts = self.to_start(guest, config, "it")
         if status != "deleted" and "VM.Backup" in mine:
             for storage, right in storages_for(self.storages, node, "backup"):
                 direct.append(storage)
                 nodes = storage["nodes"] if storage["shared"] else {node}
-                only = also(locked, on_server(storage, SERVER_KEEPS)) or None
+                only = also(locked, starts, on_server(storage, SERVER_KEEPS)) or None
                 yield Source("back it up, restore it", ["VM.Backup", right], only, nodes, True)
         if status != "deleted" and "Sys.Modify" in self.rights.ask("/"):
             # The jobs run as root, and nobody asks for a right on the guest.
@@ -3495,7 +3574,7 @@ class Guests:
                 nodes = storage["nodes"] if storage["shared"] else storage["nodes"] & {node}
                 if whole and "backup" in storage["content"] and node in storage["nodes"]:
                     how = "back it up with a scheduled job, restore it"
-                    only = also(locked, on_server(storage, SERVER_KEEPS)) or None
+                    only = also(locked, starts, on_server(storage, SERVER_KEEPS)) or None
                     yield Source(how, ["Sys.Modify on /", whole], only, nodes, True)
         for name, storage in sorted(self.storages.items()):
             # It gets to see only the backups that it may also restore.
@@ -3994,6 +4073,7 @@ class Guests:
                 inside, more, condition = found
                 stops = f"guest {guest['vmid']}" if replace == "itself" else place.name
                 free_too = self.taken(config, node, stops)
+                free_too = None if free_too and free_too in (only or "") else free_too
                 condition = also(place.known, since, free, free_too, sent, condition)
                 if config is None and UNREAD not in condition:
                     condition = also(condition, UNREAD)
@@ -4500,23 +4580,29 @@ class Guests:
             stopped, power = guest.get("status") == "stopped", restart(mine, instead)
             sets = min((right for right in mine if right.startswith("VM.Config.")), default=None)
             sets = sets if kind == "qemu" else None
-            off = guest.get("status") in ("stopped", "unknown")
+            off, asleep = guest.get("status") in ("stopped", "unknown"), resumes(config)
 
             def to_start(later):
                 """What it takes to start it with these settings."""
-                name, has = f"guest {guest['vmid']}", () if off else pci_devices(config)
+                name, has = f"guest {guest['vmid']}", pci_devices(config) if again else ()
                 busy = self.taken(later, guest["node"], name, has) if off or power[0] else None
                 return also(NOTHING_WAITS.format("it") if self.unread(guest) else None, busy)
 
+            again = not off or asleep  # it runs before the start that applies what waits
             found = after_restart(
-                *(direct, config, read_later, not stopped, power, sets),
-                lambda later: None if off else to_start(later),
+                *(direct, config, read_later, not stopped or asleep, power, sets),
+                lambda later: to_start(later) if again else None,
             )
-            busy = to_start(read_later()) if off and found else None
+            busy = None
+            if off and found:
+                busy = self.to_start(guest, config, "it")
             if kind == "lxc" and not found:
                 found = self.overwrite_ways(guest, config, mine)
             for step in found if off else ():
-                if "VM.PowerMgmt" not in mine and stopped:
+                if "VM.PowerMgmt" not in mine and asleep:
+                    wait = lock_of(guest) or "once somebody starts it"
+                    step["only"] = also(wait, step.get("only"))
+                elif "VM.PowerMgmt" not in mine and stopped:
                     only = step.get("only", "").removesuffix(LATER).removesuffix(" and ")
                     step["only"] = also(only, "once somebody starts it")
                 elif "VM.PowerMgmt" not in mine:
@@ -4591,25 +4677,37 @@ class Guests:
         Only a backup may say what it is and where, maybe of another one that had the same number
         before. So it can be of any kind and on every node.
         """
-        key = frozenset(mine), self.versions()
+        key, names = frozenset(mine), self.nodes.names
+
+        def ways_on(node):
+            cd, image = self.media(node)
+            for step in vm_ways(mine, None, cd, self.release(node), image=image):
+                yield "virtual machine", step
+            for step in container_ways(mine, None, self.release(node)):
+                yield "container", step
+
         if key not in self.unseen:
             self.unseen[key] = ways = {}
-            for node in self.nodes.names:
-                version = self.release(node)
-                cd, image = self.media(node)
-                for name, found in (
-                    ("virtual machine", vm_ways(mine, None, cd, version, image=image)),
-                    ("container", container_ways(mine, None, version)),
-                ):
-                    for step in found:
+            for node in names:
+                for version, found in self.nodes.each(node, lambda: list(ways_on(node))):
+                    for name, step in found:
                         later = "VM.PowerMgmt" in step["needs"] or LATER in step.get("only", "")
                         what = f"a {name} and no template" if later else f"a {name} that runs"
                         only = also(f"if it is {what}", step.get("only"))
                         same = step["how"], tuple(step["needs"]), only, step.get("reads", False)
-                        ways.setdefault(same, []).append(node)
-        for (how, needs, only, reads), nodes in self.unseen[key].items():
-            where = None if len(nodes) == len(self.nodes.names) else on_one_of(nodes)
-            yield way(how, *needs, only=also(only, where), **({"reads": True} if reads else {}))
+                        ways.setdefault(same, {}).setdefault(version, []).append(node)
+        for (how, needs, only, reads), found in self.unseen[key].items():
+            either = [node for node in found.get("9", ()) if node in found.get("8", ())]
+            groups = {None: sorted([*found.get(None, ()), *either])}
+            for version in ("9", "8"):
+                groups[version] = [node for node in found.get(version, ()) if node not in either]
+            for version, nodes in groups.items():
+                where = None if nodes == names else on_one_of(nodes)
+                if version:
+                    where = f"{on_one_of(nodes)}, which runs Proxmox VE {version}"
+                if nodes:
+                    step = way(how, *needs, only=also(only, where))
+                    yield {**step, "reads": True} if reads else step
 
     def fixed(self, volume, kind="qemu"):
         """True for the disk of a template that no guest of this kind can write to."""
@@ -5519,9 +5617,8 @@ class Guests:
                 if guest["type"] != "qemu" or guest.get("template") or guest["node"] not in old:
                     continue
                 only = "once somebody starts it" if off and not power else None
-                now = configs.get(number) if off else None
-                later = now and self.later(guest, now)  # it starts with these settings
-                only = also(only, later and self.taken(later, guest["node"], f"guest {number}"))
+                if off and power:
+                    only = self.to_start(guest, configs.get(number), f"guest {number}")
             else:  # a backup does not say what it is now, see ways
                 only = f"if it is a virtual machine {'and no template' if power else 'that runs'}"
                 node = f"node {old[0]}"
@@ -5889,13 +5986,18 @@ def kind_in_name(volume):
 
 
 def owner_in_name(item):
-    """The number of its guest, as the name of a backup has it.
+    """The number of its guest, as the name of a backup has it, or None.
 
-    It can have zeros in front there. The server lists it without these, but takes it with them
-    if it asks for a right on the guest, and for another group of backups.
+    It can have zeros in front there, or be too short or too long for a guest. The server lists it
+    without these zeros, or not at all, but takes it as it is if it asks for a right on the guest,
+    and for another group of backups.
     """
-    found = re.search(r":backup/(?:vzdump-[a-z]+-|(?:vm|ct)/)(0\d+)", str(item.get("volid")))
-    return found[1] if found else str(item.get("vmid"))
+    name = r":backup/(?:vzdump-(?:openvz|lxc|qemu)-(\d+)-.|(?:vm|ct)/(\d+)/)"
+    found, number = re.search(name, str(item.get("volid"))), item.get("vmid")
+    written = found and (found[1] or found[2])
+    if written and written != "0" and (not number or written.startswith("0")):
+        return written
+    return str(number) if number else None
 
 
 def deletes(rights, mine, name, storage, seen):
@@ -5916,7 +6018,7 @@ def deletes(rights, mine, name, storage, seen):
         pbs, owner = storage["type"] == "pbs", owner_in_name(item)
         kind = kind_in_name(item.get("volid"))
         if pbs:
-            kind = None if owner.startswith("0") else backup_kind(item)
+            kind = None if not owner or owner.startswith("0") else backup_kind(item)
         return (item.get("node"), item.get("vmid"), kind) if kind else None
 
     for item in storage["backups"]:
@@ -5924,11 +6026,11 @@ def deletes(rights, mine, name, storage, seen):
         if int(item.get("ctime") or 0) > int(other.get("ctime") or 0):
             stays[group_of(item)] = item
     for item in storage["backups"]:
-        owner, own, only = item.get("vmid"), None, None
-        if owner and space:
-            number, theirs = owner_in_name(item), rights.of_guest(owner, int(owner) in seen)
-            theirs = rights.ask(f"/vms/{number}") if number.startswith("0") else theirs
-            own, only = held(theirs, "VM.Backup"), rights.unsure(f"/vms/{owner}", "their guest")
+        number, own, only = owner_in_name(item), None, None
+        if number and space:
+            listed = str(item.get("vmid")) == number and int(number) in seen
+            theirs = rights.of_guest(number, listed)
+            own, only = held(theirs, "VM.Backup"), rights.unsure(f"/vms/{number}", "their guest")
             if not own:
                 own, only = rights.may_get(f"/vms/{number}")
         if own:
@@ -5936,7 +6038,7 @@ def deletes(rights, mine, name, storage, seen):
             single.setdefault(only, []).append(item)
             if only is None:
                 continue
-        if whole and not owner:
+        if whole and not number:
             orphans.append(item)
         elif whole and group_of(item) and item is not stays[group_of(item)]:
             pruned.append(item)
