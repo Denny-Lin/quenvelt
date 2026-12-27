@@ -925,6 +925,19 @@ class Guests(unittest.TestCase):
             ],
         )
         self.assertNotIn("only", found[0])
+        # A new SSH key needs no console, but a network.
+        use = {"/sdn/zones/localnetwork/vmbr0/5": ["SDN.Use"]}
+        for more in ([], ["VM.Config.Network"]):
+            found = self.copy(["VM.Backup"], self.BOX, new=[*new[:2], *more], paths=use)
+            self.assertEqual(found[0]["only"], "if you can reach it with SSH")
+            self.assertEqual(found[0]["needs"][-1], "VM.Allocate, VM.PowerMgmt on a new guest")
+            for config in ({}, {"net0": "name=eth0"}):
+                found = self.copy(["VM.Backup"], config, new=[*new[:2], *more], paths=use)
+                self.assertEqual(found, [])
+        self.assertEqual(self.copy(["VM.Backup"], self.BOX, new=[*new[:2], *more]), [])
+        old = {"new": new[:2], "paths": use, "version": "8.4.1"}
+        self.assertEqual(self.copy(["VM.Backup"], self.BOX, **old), [])
+        self.assertEqual(self.copy(["VM.Clone"], self.BOX, new=new[:2], paths=use), [])
         older = {"new": [*new, "VM.Config.Network"], "version": "9.2.30"}
         self.assertIn("6.1.16", self.copy(["VM.Backup"], self.BOX, **older)[0]["only"])
         # Version 8 wants a network on every restore, so it takes another one.
@@ -1078,6 +1091,10 @@ class Guests(unittest.TestCase):
             self.assertEqual(found[0]["only"], "if it knows the name of a backup")
             self.assertEqual(found[0]["needs"],
                              [*mine, "Datastore.AllocateSpace on /storage/disks"])
+        # Only VM.Backup allows it to make a backup.
+        found = self.copy(["VM.Allocate", *privs[1:]], {})
+        self.assertEqual(how(found), [want])
+        self.assertEqual(found[0]["only"], "if it knows the name of a backup")
         listed = {"/nodes/one/storage/bk/content?backup": [backup(100, 1, subtype="lxc")]}
         paths = {"/storage/bk": WHOLE_STORAGE, "/storage/disks": SPACE}
         found = self.copy(["VM.Allocate", *privs[1:]], {}, paths=paths, **listed)
@@ -1550,6 +1567,7 @@ class Guests(unittest.TestCase):
         found = ways(plain)
         self.assertEqual(how(found), ["restore its backup as a new guest and open that"])
         self.assertNotIn("could not be read", found[0]["only"])
+        self.assertEqual(how(ways(plain, new=["VM.Clone", *privs])), how(found))  # it is gone
         self.assertEqual(ways(plain + "hostpci0: 0000:01:00.0\n"), [])
         self.assertEqual(ways(plain + "net0: virtio=AA:BB,bridge=vmbr0\n"), [])
         found = ways(plain + "template: 1\n")
@@ -1567,6 +1585,12 @@ class Guests(unittest.TestCase):
         fake.asked.clear()
         quenvelt.examine(fake, "bob@pve")
         self.assertIn((SAVED, {"volume": backup(300, 300)["volid"]}), fake.asked)
+        both = [backup(300, 9), backup(300, 12), backup(300, 10)]
+        fake.answers["/nodes/one/storage/bk/content?backup"] = both
+        fake.asked.clear()
+        quenvelt.examine(fake, "bob@pve")
+        self.assertEqual([more for url, more in fake.asked if url == SAVED],
+                         [{"volume": both[1]["volid"]}])
 
     def test_a_guest_that_it_may_copy_but_not_see(self):
         for name in ("VM.Backup", "VM.Clone", "VM.Migrate", "VM.Allocate", "VM.Snapshot"):
@@ -1592,6 +1616,7 @@ class Guests(unittest.TestCase):
         self.assertEqual(notes(paths={"/storage/bk": WHOLE_STORAGE}), [])  # it sees them all
         self.assertEqual(len(notes(paths={"/storage/bk": SPACE})), 1)
         self.assertEqual(notes(paths={"/storage/bk": SPACE}, new=[*privs, "VM.Backup"]), [])
+        self.assertEqual(len(notes(new=["VM.Backup"])), 1)
         self.assertEqual(notes(stores=[BACKUPS]), [])
         self.assertEqual(notes(paths={"/pool/p": privs[:2]}), [])
         self.assertEqual(notes(paths={"/pool/p": [privs[0], *privs[2:]]}), [])
@@ -1613,6 +1638,12 @@ class Guests(unittest.TestCase):
             "Datastore.AllocateSpace on /storage/disks",
             "VM.Allocate, VM.Console on it in the pool p",
         ])
+        found = ways(["VM.PowerMgmt"])  # it is off, so nobody has to stop it
+        self.assertNotIn("stops", found[0]["only"])
+        self.assertNotIn("VM.PowerMgmt", found[0]["needs"][-1])
+        seen = {"inherited": {"/pool": ["Pool.Audit"]}, "guest": {"status": "stopped"}}
+        found = self.ways([], config, paths=pool, stores=[DISKS], version="8.4.1", **seen)
+        self.assertNotIn("in no other pool", found[0]["only"])
         self.assertEqual(ways(version="9.3.1"), [])
         self.assertEqual(ways(pool="other"), [])
         found = ways(pool="p2")  # the first pool in the alphabet counts
