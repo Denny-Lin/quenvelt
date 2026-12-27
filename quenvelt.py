@@ -1253,11 +1253,11 @@ class Climb:
                     yield self.next(before, did, *needs, only=only, who=name, by_token=False)
 
         outside = self.passwords.elsewhere(rights)
-        sees = {"User.Modify", "Sys.Audit"} & rights.ask(top)  # the second factors of all users
+        sees = "Sys.Audit" in rights.ask(top)  # the second factors of all users
         for name in sorted(self.users.union(*(world.groups[name] for name in self.strong))):
             right, off = over(name), switched_off(self.accounts.get(name, {}))
             realm = name.rpartition("@")[2]
-            if realm in outside and "!" not in name and (name != me or token):
+            if realm in outside:
                 removes = right and not state.by_token
                 did, only = self.passwords.by_server(name, sees or right, removes)
                 if not off or right:
@@ -2469,39 +2469,46 @@ class Guests:
             pools.append(
                 place(title, "it in that pool", self.other_pool, None, inside, KNOWS_POOL)
             )
-        # Nobody asks for a right on the backup of the same guest.
         found = []
-        for source in [*sources, Source(RESTORE, [], KNOWS_BACKUP, {node}, True)]:
-            _, needs, only, nodes, *_ = source
+        for source in self.of_itself(guest, sources):
             end = self.lost_by(guest, settings, source)
             places = [
                 pool._replace(words=f"over itself in {pool.words}{end}") for pool in pools
             ]
             source = source._replace(
-                needs=[*before, *needs], only=also(only, known), nodes=nodes & {node}
+                needs=[*before, *source.needs], only=also(source.only, known)
             )
             found += self.copy_ways(guest, config, [source], lambda node: places, "itself")
         return best(found)
 
-    def start_ways(self, guest, config, sources, mine):
-        """Start a guest that is off, by restoring it over itself.
+    def itself_ways(self, guest, config, sources, mine):
+        """Restore the guest over itself, which brings back the settings in the backup.
 
-        Version 8 can start it then, and does not ask for the right to do that.
+        Version 8 can start it then as well, and does not ask for the right to do that.
         """
-        node, settings = guest.get("node"), config or {}
-        if guest.get("template") or guest.get("status") != "stopped" or "VM.PowerMgmt" in mine:
+        right = next((name for name in ("VM.Backup", "VM.Allocate") if name in mine), None)
+        settings, status = config or {}, guest.get("status")
+        if guest.get("template") or status == "deleted" or is_on(settings.get("protection")):
             return []
-        protected = is_on(settings.get("protection"))
-        if self.release(node) >= (9,) or "VM.Backup" not in mine or protected:
-            return []
-        found = []
-        for source in sources:
-            end = self.lost_by(guest, settings, source)
-            place = Place(f"over itself{end}", "it", mine, [], None, False, mine)
-            needs = ["VM.Backup", *source.needs]
-            source = source._replace(needs=needs, nodes=source.nodes & {node})
+        found, stop = [], status != "stopped" and "VM.PowerMgmt" in mine
+        wait = "once somebody stops it" if status != "stopped" and not stop else None
+        for source in self.of_itself(guest, sources) if right else ():
+            words = f"over itself{self.lost_by(guest, settings, source)}"
+            place = Place(words, "it", mine, [], None, stop, mine)
+            source = source._replace(needs=[right, *source.needs], only=also(source.only, wait))
             found += self.copy_ways(guest, config, [source], lambda node: [place], "itself")
         return best(found)
+
+    def of_itself(self, guest, sources):
+        """Where a backup can come from that goes back over the guest. It stays on its node."""
+        node, there = guest.get("node"), None
+        if not guest["visible"] and len(self.nodes.names) > 1:
+            there = f"if the guest is on node {node}"
+        if not any(source.storage and node in source.nodes for source in sources):
+            # Nobody asks for a right on the backup of the same guest.
+            sources = [*sources, Source(RESTORE, [], KNOWS_BACKUP, {node}, True)]
+        for source in sources:
+            yield source._replace(only=also(source.only, there), nodes=source.nodes & {node})
 
     @staticmethod
     def lost_by(guest, settings, source):
@@ -2686,7 +2693,7 @@ class Guests:
         for more in (
             lambda: self.move_ways(guest, config, mine),
             lambda: self.pool_ways(guest, saved, restores, mine),
-            lambda: self.start_ways(guest, config, restores, mine),
+            lambda: self.itself_ways(guest, saved, restores, mine),
             lambda: self.copy_ways(guest, saved, restores, others, True),
             lambda: self.no_template(guest, config, mine, direct),
         ):
