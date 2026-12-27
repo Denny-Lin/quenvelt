@@ -3159,7 +3159,7 @@ class Login(unittest.TestCase):
         self.assertIn("refused the login of bob@pve!t", text)
 
     def test_what_it_asks_for(self):
-        for user, want in (("bob@pve", "Password bob"), ("bob@pve!t", "Secret of the token bob")):
+        for user, want in (("bob@pve", "Password of bob"), ("bob@pve!t", "Secret of the token bob")):
             with mock.patch.object(quenvelt.getpass, "getpass", return_value="x") as asked:
                 self.run_main("-u", user)
             self.assertIn(want, asked.call_args[0][0])

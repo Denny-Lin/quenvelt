@@ -14,7 +14,45 @@ It names the privileges behind every answer, so you know what to use in a report
 take away. It only reads. Apart from the login it sends nothing but GET requests.
 
 ```
-EXAMPLE
+$ python3 quenvelt.py 10.0.0.5 -u support@pve -k
+Password of support@pve:
+support@pve on 10.0.0.5 (Proxmox VE 9.3.1)
+
+Full control of Proxmox: no
+
+Guests it can take over: 4 of 5
+  100 files, 102 secret
+    - write any file as root or SYSTEM with the guest agent (if the agent runs in the guest and allows it)
+        with VM.GuestAgent.FileWrite
+    - read any file with the guest agent (if the agent runs in the guest and allows it)
+        with VM.GuestAgent.FileRead
+    - set a new password or SSH key with cloud-init and restart it
+        with VM.Config.Cloudinit, VM.PowerMgmt
+    - start it from another CD and open its disk (if its disk is not encrypted and one of the CD images starts a system)
+        with VM.Config.CDROM, VM.PowerMgmt, VM.Console, Datastore.Audit on /storage/local
+    - restart it and start a root shell from its boot menu (if neither its boot menu nor its disk has a password)
+        with VM.Console, VM.PowerMgmt
+  101 dc01
+    - start it from another CD and open its disk (if its disk is not encrypted and one of the CD images starts a system)
+        with VM.Config.CDROM, VM.PowerMgmt, VM.Console, Datastore.Audit on /storage/local
+    - restart it and start a root shell from its boot menu (if neither its boot menu nor its disk has a password)
+        with VM.Console, VM.PowerMgmt
+    - add a cloud-init drive, set a new password or SSH key with cloud-init and restart it (if cloud-init is installed in it)
+        with VM.Config.Cloudinit, VM.Config.CDROM, VM.PowerMgmt
+  201 old
+    - back it up and restore it over itself with a new root password
+        with VM.Backup, VM.PowerMgmt, VM.Console, Datastore.AllocateSpace on /storage/local, Datastore.AllocateSpace on /storage/disks
+
+Backups it can delete: 5 of 5
+  nightly: 4, of guests 100, 101, 200
+    - delete them
+        with VM.Backup, Datastore.AllocateSpace on /storage/nightly
+    1 protected, but it can remove the protection
+  vault: 1, of guests 200
+    - delete them
+        with VM.Backup, Datastore.AllocateSpace on /storage/vault
+    the Proxmox Backup Server has its own rules and may refuse
+  vault: can read the files inside 1 backup
 ```
 
 ## Install
