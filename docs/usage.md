@@ -120,7 +120,8 @@ Exit code: 0 done, whatever it found, 1 error, 2 wrong usage, 130 stopped with C
   pool that the guest, storage or network is in. Other texts that end with `rights away` mean the
   same for the place that they name, such as `if no entry on /vms takes its rights away`.
 - **`if it is not in the pool dark`**: in that pool, the account would have fewer rights on it, or
-  none. An administrator can look up in which pool it is.
+  none. An administrator can look up in which pool it is. `in a pool below cust` means every pool
+  inside the pool `cust`, such as `cust/web`.
 - **`MAYBE`**: all ways to full control have a condition, or there are only leads, such as a group
   that the account can join without seeing what the group may do.
 - **`Guests it can take over`** counts every guest with at least one way in, even if all its ways
@@ -156,6 +157,8 @@ These conditions are common:
 | `if it gets into guest 101` | the disk or folder is opened in guest 101. So one of the ways into guest 101 itself has to work, or you need a login there. A way that opens a copy of it, or moves it to another Proxmox VE, does not count |
 | `if it is in no other pool` | the account may not see every pool. If the guest is in another one, a move also takes `Pool.Allocate` there. Restoring it into a pool then leaves it in both, and only the one whose name comes first counts |
 | `if the pool lab is still there` | only a permission names this pool. The account may not see if there is such a pool |
+| `if the network web is in the zone green`, or `in another zone` | the account may use networks of more than one zone, but may not see in which zone this one is. An administrator can look it up under Datacenter, SDN, VNets |
+| `if no change of the network web waits to be applied` | somebody may have moved or deleted the network under SDN without applying that yet. The account may not see such a change, and it can need another right then |
 | `if it knows the name of a backup` | the account can use the backup, but may not list it |
 | `if it has no linked clones` | a template with linked clones cannot be turned back into a guest |
 

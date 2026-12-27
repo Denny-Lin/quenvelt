@@ -159,6 +159,7 @@ REALM = re.compile(r"[A-Za-z][A-Za-z0-9.\-_]{1,31}")
 HIDDEN = "not-listed"  # the name for a zone that the account may not list
 BRIDGE = "if {} {} of the node and not a network of a zone"
 WAITS = "if no change of the network {} waits to be applied"
+IN_ZONE = "if the network {} is in the zone {}"
 STILL = "if the {} is still there"  # when only a permission names it
 NO_DENIAL = "if no entry on /vms takes its rights away"
 DENYING_POOL = "if {} is in no pool that takes these rights away"
@@ -585,6 +586,8 @@ class Rights:
             names = ["Permissions.Modify"] + ["Sys.Modify"] * (path == "/access")
             self.stays[path] = {name for name in names if str(privs.get(name, 1)) == "0"}
         self.entries = {path: set(privs) for path, privs in own.items()}
+        # Those that are propagated, so that they do not come from a pool
+        self.lasting = {path: {n for n in privs if is_on(privs[n])} for path, privs in own.items()}
         self.known, self.unused = {}, {}  # what ask found, and see below
         self.vague = {}  # paths where nobody can tell if it can use a right above, and that one
         self.doubts = {}  # all paths where an entry could prevent that, for each of these
@@ -643,19 +646,24 @@ class Rights:
         if not self.now and self.MEMBER.fullmatch(path) and path not in self.unused.values():
             self.world.check(self.who, path, set(self.plain(path)))
 
-    def unsure(self, path, name="it"):
+    def unsure(self, path, name="it", uses=None):
         """The condition if a pool that the account does not see may take the rights here away.
 
-        This only matters after a change. The server knows the rights of now.
+        This only matters after a change. The server knows the rights of now. uses are the only
+        ones that matter, if not all of them do.
         """
         if not self.now or not self.ask(path):
             return None
-        pools = self.world.denying(self.who, path)
+        pools = self.world.denying(self.who, path, uses)
         if not pools:
             return None
         if None in pools:
             return DENYING_POOL.format(name)
-        return f"if {name} is not in the pool {' or '.join(pools)}"
+        inside = [pool.removesuffix(f"/{UNUSED}") for pool in pools if pool.endswith(UNUSED)]
+        pools = [pool for pool in pools if not pool.endswith(UNUSED)]
+        where = [f"in the pool {' or '.join(pools)}"] if pools else []
+        where += [f"in a pool below {' or '.join(inside)}"] if inside else []
+        return f"if {name} is not {' or '.join(where)}"
 
     def goes_down(self, above, path, end=None):
         """Does an entry that it makes on a path above count here? end is the path itself, or a
@@ -797,7 +805,8 @@ class Rights:
         if self.world is None:
             mine = guest["mine"] if guest else others
             if guest and guest.get("pool"):  # it loses those of the pool where it is now
-                mine = mine & others | mine - self.ask(f"/pool/{guest['pool']}")
+                stays = self.lasting.get(f"/vms/{guest['vmid']}", set())
+                mine = mine & stays | mine - self.ask(f"/pool/{guest['pool']}")
             return there | mine
         number = guest["vmid"] if guest else random.randrange(9 * 10**8, 10**9)
         pools = {name or f"unused-{random.randrange(10**12)}"}
@@ -837,6 +846,7 @@ class World:
         self.absent = absent  # those that only have an entry, as it could see them otherwise
         self.maybe_in = {}  # the other pools that a path may be in, None for one without a name
         self.guessed = {}  # the pools that check knew before it added one that fits, by path
+        self.also_in = {}  # those that a path may be in besides this one
         self.wrong = set()  # paths with less than this says, for a reason that it does not see
         self.open_token = False  # it does not know if the token that asks has limits
         self.unseen = set()  # groups with members that it may not see
@@ -996,14 +1006,30 @@ class World:
                 self.wrong.add(path)
                 return
             self.guessed[path] = now
-            self.pools[path] = now | {fits.pop(0)}
+            self.pools[path] = both = now | {fits.pop(0)}
+            if not path.startswith("/vms/"):
+                self.also_in[path] = [
+                    name for name in self.hidden(who)
+                    if name not in both and set(self.privs(who, path, both | {name})) == there
+                ]
         self.maybe_in[path] = fits
 
     def hidden(self, who):
-        """The pools whose members this account does not see, None for one without a name."""
+        """The pools whose members this account does not see, None for one without a name.
+
+        A pool in one with an entry that is not propagated can have other rights. If no entry
+        names it, this has it with UNUSED at the end.
+        """
         names = {path[len("/pool/") :] for path in self.acl if path.startswith("/pool/")}
         blind = "Pool.Audit" not in self.privs(who, f"/pool/{UNUSED}")
-        return sorted(names - {*self.names, *self.absent}) + [None] * blind
+        inside = {
+            f"{name}/{UNUSED}"
+            for name in names - {*self.absent}
+            if name.count("/") < POOL_LEVELS - 1
+            and not all(all(roles.values()) for roles in self.acl[f"/pool/{name}"].values())
+            and "Pool.Audit" not in self.privs(who, f"/pool/{name}/{UNUSED}")
+        }
+        return sorted(names - {*self.names, *self.absent} | inside) + [None] * blind
 
     def is_denied(self, who, name):
         """Does this pool take all rights away from an account on what is in the pool?"""
@@ -1015,10 +1041,13 @@ class World:
             self.denied[who, name] = denied
         return self.denied[who, name]
 
-    def denying(self, who, path):
-        """The pools that would take rights on this path away, if it is in one of them."""
-        others = self.maybe_in.get(path, ())
-        mine = self.privs(who, path).keys() if others else ()
+    def denying(self, who, path, uses=None):
+        """The pools that would take rights on this path away, if it is in one of them. For uses,
+        see Rights.unsure.
+        """
+        others, more = self.maybe_in.get(path, ()), self.also_in.get(path, ())
+        mine = self.privs(who, path).keys() if others or more else set()
+        mine = mine if uses is None else mine & uses
         if not mine:
             return []
         # A guest is only in one pool, so another one would be there instead of the one it knows.
@@ -1030,7 +1059,7 @@ class World:
             for name in others
             if self.is_denied(who, name)
             or instead and mine - self.privs(who, path, sure | {name}).keys()
-        ]
+        ] + [name for name in more if name not in others and self.is_denied(who, name)]
 
     def fits(self, who, rights):
         """Does this give the same answers as the server for the account itself?
@@ -1045,6 +1074,15 @@ class World:
             if here != there and not (by_pool and re.match("/(vms|storage|sdn)/", path)):
                 return False
         return True
+
+
+def pool_name(name):
+    """What a note calls one of those that World.hidden returns."""
+    if name is None:
+        return "pools that it does not see"
+    if name.endswith(UNUSED):
+        return f"a pool below {name.removesuffix(f'/{UNUSED}')}"
+    return f"pool {name}"
 
 
 def read_pools(api):
@@ -3129,12 +3167,11 @@ def no_folder(config, newer):
 def has_member(rights, pool):
     """Does a guest, storage or network have rights that seem to come from this pool?"""
     gives, acl = rights.ask(pool), rights.world.acl if rights.world else ()
-    for path in rights.entries:
-        above = path.rpartition("/")[0]
-        if re.fullmatch(r"/vms/\d+|/storage/[^/]+|/sdn/zones/[^/]+/.+", path) and path not in acl:
-            if gives <= rights.ask(path) and not gives <= rights.below(above):
-                return True
-    return False
+    return any(
+        gives <= rights.ask(path) and not gives <= rights.lasting[path]
+        for path in rights.entries
+        if re.fullmatch(r"/vms/\d+|/storage/[^/]+|/sdn/zones/[^/]+/.+", path) and path not in acl
+    )
 
 
 def without_repeats(places):
@@ -3329,14 +3366,15 @@ class Guests:
     def shows_pool_rights(self):
         """Does a guest in a pool have the rights of this pool, so that nothing denies them?"""
         for guest in self.api.get("/cluster/resources", type="vm"):
-            there = self.pools.get(guest.get("pool"))
-            if there and there <= self.rights.on("/vms", guest["vmid"]):
+            there, path = self.pools.get(guest.get("pool")), f"/vms/{guest['vmid']}"
+            # An entry of its own would replace the one on /vms.
+            if there and not self.rights.lasting.get(path) and there <= self.rights.ask(path):
                 return True
         return False
 
     def find_zones(self):
         """The zone of every bridge and network that the account can use."""
-        lists, failed, unsure = [], [], set()
+        lists, failed, unsure, spots = [], [], set(), {}
         for when in ({}, {"running": 1}):
             nets = []
             try:
@@ -3376,15 +3414,18 @@ class Guests:
                         unsure.add(name)
                         zones.setdefault(name, HIDDEN)
                         continue
-                    for zone in [*others, HIDDEN]:
-                        mine = self.rights.ask(f"/sdn/zones/{zone}/{name}")
-                        if "SDN.Use" in mine and not mine & {"SDN.Audit", "SDN.Allocate"}:
-                            now[name] = zone
-                            if name not in soon:
-                                zones[name] = zone
-                                spots = (zone, HIDDEN, "localnetwork")
-                                self.sites[name] = [dict.fromkeys(spots, WAITS.format(name))]
-                            break
+                    # It is in one of these, but nobody can say in which one.
+                    fits = [zone for zone in dict.fromkeys([*others, HIDDEN])
+                            if self.only_uses(zone, name)]
+                    if fits:
+                        now[name] = fits[0]
+                        spots[name] = {zone: IN_ZONE.format(name, zone) for zone in fits}
+                        if HIDDEN in fits[1:]:
+                            spots[name][HIDDEN] = f"if the network {name} is in another zone"
+                        if len(fits) == 1:
+                            spots[name] = {fits[0]: None}
+                        if name not in soon:
+                            zones[name] = fits[0]
         unsure |= self.entered if 1 in failed else set()
         for name in {*soon, *now, *unsure, *([*self.bridges, *self.entered] if failed else ())}:
             gone = {
@@ -3400,12 +3441,17 @@ class Guests:
             if name in self.entered:
                 here = gone = {zones[name]: None}
             if name in now:
-                here = {now[name]: None}
-            there = {soon[name]: None} if name in soon else self.sites.get(name, [gone])[0]
+                here = spots.get(name, {now[name]: None})
+            there = {soon[name]: None} if name in soon else gone
+            if name in spots and name not in soon:
+                there = {
+                    **{zone: also(only, WAITS.format(name)) for zone, only in here.items()},
+                    **{zone: only for zone, only in gone.items() if zone not in here},
+                }
             if failed:  # it can be in any zone then
                 listed = {parts[3] for parts in known if parts[4:5] in ([], [name])}
                 listed = sorted(listed - {"localnetwork"})
-                every = {zone: f"if the network {name} is in the zone {zone}" for zone in listed}
+                every = {zone: IN_ZONE.format(name, zone) for zone in listed}
                 every[HIDDEN] = f"if the network {name} is in {'another' if listed else 'a'} zone"
                 if 1 in failed:
                     first = {soon[name]: WAITS.format(name)} if name in soon else {}
@@ -3414,6 +3460,14 @@ class Guests:
                     there = dict.fromkeys((*here, *every, "localnetwork"), WAITS.format(name))
             self.sites[name] = [there, here]
         return zones
+
+    def only_uses(self, zone, name):
+        """May it use this network, or a VLAN of it, but not look at it?"""
+        path = f"/sdn/zones/{zone}/{name}"
+        paths = [path, *(one for one in self.rights.entries if one.startswith(f"{path}/"))]
+        if self.rights.ask(path) & {"SDN.Audit", "SDN.Allocate"}:
+            return False
+        return any("SDN.Use" in self.rights.ask(one) for one in paths)
 
     def lists_every(self, name):
         """False if there may be a network of this name that the server does not list.
@@ -3454,9 +3508,10 @@ class Guests:
                     return None, None
                 if not found:
                     unsure.append(version.before(NETWORKS_NEED_MORE))
-                for _, right, known in found[:1]:
-                    needs.append(right)
-                    unsure += known
+                needs += [right for _, right, _ in found[:1]]
+                # If it may use the network in every zone, what each of them asks for counts.
+                every = len(found) == len(place)
+                unsure += [one for *_, known in found[: None if every else 1] for one in known]
                 if len(found) < len(place) or len(place) == 1:
                     unsure += [place[zone] for zone, *_ in found[:1]]
                 if node in self.bridges.get(name, ()):
@@ -3638,20 +3693,21 @@ class Guests:
         Only one at a time can have a PCI device, unless the node divides it. stops is the name of
         the guest that does not run then, and has are the devices that it does have now.
         """
-        devices, used, busy = pci_devices(config), [], []
+        devices, used, busy, unread = pci_devices(config), [], [], False
         for other, settings in self.looked if set(devices) - set(has) else ():
             if other["visible"] and other["node"] == node and may_run(other):
                 if f"guest {other['vmid']}" != stops:
                     used += pci_devices(settings)
+                    unread |= settings is None and other["type"] == "qemu"  # it may have any
         used = [one[:2] for one in used if self.alone(*one, node) is not False]
         held = [self.choices(*one, node) for one in used]
-        for name, mapped, part in devices if used else ():
+        for name, mapped, part in devices if used or unread else ():
             # A mapped device and another one can be the same.
             choices, alone = self.choices(name, mapped, node), self.alone(name, mapped, part, node)
             if alone is False:
                 continue
             taken = all_taken(choices, held) if choices else (name, mapped) in used
-            if taken and (name, mapped, part) not in has:
+            if (taken or unread) and (name, mapped, part) not in has:
                 shared = "" if alone else " or its driver shares it"
                 busy.append(f"if the device {name} is free{shared}")
             held.append(choices)  # the next one cannot be in the same place
@@ -5409,11 +5465,15 @@ class Guests:
                 return " and ".join(back), None
         return None, only
 
+    def contents(self, volume):
+        """What the storage of a disk is for, or None if nobody knows."""
+        return self.storages.get(volume.partition(":")[0], {}).get("content")
+
     def is_for(self, kind, volume):
         """Is this storage for disks of this kind of guest, as far as the server says? Otherwise,
         no virtual machine starts with one of its disks, and a container does not take it.
         """
-        content = self.storages.get(volume.partition(":")[0], {}).get("content")
+        content = self.contents(volume)
         names = {"images", "vm-vol"} if kind == "qemu" else {"rootdir", "ct-vol"}
         return content is None or bool(content & names)
 
@@ -5642,7 +5702,9 @@ class Guests:
                     how = f"attach {words}{' read-only' if only_reads else ''}"
                     runs = None
                     is_there = machine.kind == "qemu" and machine.name.startswith("guest ")
-                    if is_there and not self.is_for("qemu", disk.volume):  # a new one starts first
+                    # A new one starts first, for which the storage has to be for such disks.
+                    sees = disk.kind == "qemu" or self.contents(disk.volume)
+                    if is_there and not (sees and self.is_for("qemu", disk.volume)):
                         runs = f"if {machine.name} runs then and sees a new disk without a restart"
                     yield way(
                         f"{'' if live else first}{how} to {machine.name}{lost}{mapped}{plugged} "
@@ -6358,6 +6420,7 @@ class Guests:
         self.read, self.slow, self.older = before.read, before.slow, before.older
         self.maps, self.asker = before.maps, before.asker
         self.agents, self.waited = before.agents, before.waited
+        self.unclear |= before.unclear
         for guest, config in before.looked:
             yield {**guest, "unknown": []}, config
         numbers = {guest["vmid"] for guest, _ in before.looked}
@@ -6435,7 +6498,7 @@ class Guests:
                     {k: v for k, v in self.placed(step, guest["vmid"]).items() if k not in INSIDE}
                     for step in ways
                 ],
-                "unknown": guest.get("unknown", []),
+                "unknown": guest.setdefault("unknown", []),  # there can be more later
             }
             for guest, ways in found
         ]
@@ -6727,7 +6790,7 @@ def gains(rights, later, storages, before):
         return not found or not before.is_free(int(found[1]))
 
     denied = [
-        f"pool {name}" if name else "pools that it does not see"
+        pool_name(name)
         for name in rights.world.hidden(rights.who)
         if later.world.is_denied(later.who, name)
     ]
@@ -6758,7 +6821,7 @@ def gains(rights, later, storages, before):
         for name in rights.world.hidden(rights.who):
             was, still = (some.world.is_denied(some.who, name) for some in (rights, later))
             if was and not still:
-                yield f"what is in {f'pool {name}' if name else 'pools that it does not see'}"
+                yield f"what is in {pool_name(name)}"
     for name, storage in storages.items():
         # It sees all backups with Datastore.Allocate, or else those of some guests.
         old, new = storage["rights"], later.on("/storage", name)
@@ -6818,9 +6881,12 @@ def follow(guests, states, nodes, storages, before, notes, gaps):
         before.older, before.waited = after.older, after.waited  # one limit for all states
         for entry in listed:
             key = key_of(entry)
-            ways, only = entries.get(key, {"ways": []})["ways"], now.unsure(f"/vms/{entry['id']}")
+            ways, path = entries.get(key, {"ways": []})["ways"], f"/vms/{entry['id']}"
             for release in (None, "8", "9"):  # for each version on its own, as in all_disks
                 for step in best(one for one in entry["ways"] if version_in(one) == release):
+                    # What it needs without a place is on the guest itself.
+                    one = "Permissions.Modify"
+                    only = now.unsure(path, uses={one} if step["needs"] == [one] else None)
                     step = Climb.told(state, {**step, "only": also(only, step.get("only"))})
                     had = better.get(key, [])
                     now_fit = [one for one in had + ways if version_in(one) in (None, release)]
@@ -6932,7 +6998,9 @@ def examine(api, user):
     states = [(state, rights_in(api, state.world, state.who, rights)) for state in states]
     gaps = list(finder.not_followed())
     guests, roots = follow(guests, states, nodes, storages, finder, notes, gaps)
-    wrong = sorted(rights.world.wrong) if rights.world else []  # what it could do there is missing
+    # What it could do there is missing. Some of these stand for everything without an entry.
+    wrong = sorted({re.sub(r"/unused-\d+$", "", path) for path in rights.world.wrong}
+                   if rights.world else ())
     if wrong and not is_sure(ways):
         more = f" and {len(wrong) - SHOWN} more" if len(wrong) > SHOWN else ""
         unknown.append(
