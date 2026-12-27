@@ -160,9 +160,13 @@ def settle():
 def look(user, secret):
     api = quenvelt.Api(HOST, PORT, True)
     api.login(user, secret, None)
+    began, asked, get = time.time(), [], api.get
+    api.get = lambda *path, **more: asked.append(path) or get(*path, **more)
     report = quenvelt.examine(api, user)
+    took = time.time() - began
     text = quenvelt.show(report)
     print(text)
+    print(f"    {len(asked)} requests in {took:.1f} seconds")
     name = re.sub(r"\W", "_", user)
     with open(f"work/out/{name}.json", "w") as file:
         json.dump(report, file, indent=1)
@@ -1405,10 +1409,17 @@ def hidden_group():
     node("pveum user delete usermgr4@pve")
 
 
-def picture(number):
-    """The text on the screen of a guest, which the node reads from the memory of its graphics card."""
-    out = node(f"pvesh create /nodes/pve/qemu/{number}/monitor --command 'xp /2000xh 0xb8000' --output-format json", check=False)
-    words = [int(word, 16) & 255 for word in re.findall(r"0x([0-9a-f]{4})\b", out)]
+def picture(number, pages=1):
+    """The text on the screen of a guest, which the node reads from the memory of its graphics card.
+
+    Linux does not move the text when it scrolls. It shows a later part of this memory, which has
+    room for eight pages.
+    """
+    words = []
+    for page in range(pages):
+        read = f"xp /2000xh {0xb8000 + 4000 * page:#x}"
+        out = node(f"pvesh create /nodes/pve/qemu/{number}/monitor --command '{read}' --output-format json", check=False)
+        words += [int(word, 16) & 255 for word in re.findall(r"0x([0-9a-f]{4})\b", out)]
     text = "".join(chr(word) if 32 <= word < 127 else " " for word in words)
     return "\n".join(line.rstrip() for line in (text[i:i + 80] for i in range(0, len(text), 80)) if line.strip())
 
@@ -1475,8 +1486,8 @@ def without_a_screen():
             time.sleep(100)
             type_in(c, "\rid\r")
             time.sleep(5)
-            shown = picture(101)
-            print("    screen:\n" + shown)
+            shown = picture(101, 8)
+            print("    screen:\n" + shown[-1500:])
             if "uid=0" in shown:
                 break
         same(f"{what}: is root", "uid=0" in shown, True)
@@ -4151,8 +4162,9 @@ def monitor_keys():
         return str(answer)
 
     def screen():
-        """The text on the screen, from the memory of the graphics card."""
-        words = re.findall(r"0x([0-9a-f]{4})\b", monitor("xp /2000xh 0xb8000"))
+        """The text on the screen, from the memory of the graphics card. See picture."""
+        pages = [monitor(f"xp /2000xh {0xb8000 + 4000 * page:#x}") for page in range(8)]
+        words = re.findall(r"0x([0-9a-f]{4})\b", " ".join(pages))
         text = "".join(chr(int(word, 16) & 255) if 32 <= int(word, 16) & 255 < 127 else " " for word in words)
         return "\n".join(line.rstrip() for line in (text[i:i + 80] for i in range(0, len(text), 80)) if line.strip())
 
