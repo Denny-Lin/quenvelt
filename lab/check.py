@@ -3658,6 +3658,68 @@ def snapshots():
     node("pvesm remove thin; pvesm remove tank; zpool destroy labzfs; vgremove -fy labthin; losetup -D; rm -f /srv/thin.img /srv/zfs.img", check=False)
 
 
+def kinds_of_disks():
+    """Take a snapshot of every kind of disk, and clone a guest from it, on every kind of storage."""
+    print(node("truncate -s 4G /srv/kinds-1.img /srv/kinds-2.img /srv/kinds-3.img /srv/kinds-4.img; "
+               "one=$(losetup -f --show /srv/kinds-1.img); vgcreate labthin $one && lvcreate -L 3G -T labthin/pool && "
+               "pvesm add lvmthin thin --vgname labthin --thinpool pool --content rootdir,images; "
+               "two=$(losetup -f --show /srv/kinds-2.img); vgcreate labthick $two && pvesm add lvm thick --vgname labthick --content rootdir,images"
+               + (" --snapshot-as-volume-chain 1" if NINE else "") + "; "
+               "modprobe zfs; zpool create -f labzfs /srv/kinds-3.img && pvesm add zfspool tank --pool labzfs --content rootdir,images --sparse 1; "
+               "which mkfs.btrfs && mkfs.btrfs -f /srv/kinds-4.img && mkdir -p /mnt/tree && mount -o loop /srv/kinds-4.img /mnt/tree && "
+               "pvesm add btrfs tree --path /mnt/tree --is_mountpoint 1 --content rootdir,images; pvesm status 2>&1", check=False))
+    root_ = Client(*ROOT)
+    stores = {s["storage"]: {**s, "content": set(s["content"].split(","))} for s in root_("GET", "/nodes/pve/storage")[1]}
+    says = object.__new__(quenvelt.Guests)
+    says.storages, says.release = stores, lambda _: (9, 3) if NINE else (8, 4)
+
+    def agrees_with(what, answer, works):
+        print("   ", what, "| the program says", answer, "| works", works)
+        same(f"kinds: {what}", answer if answer in (None, False) else "unsure", None if works else False)
+
+    machines = [("disks", kind) for kind in ("raw", "qcow2", "vmdk")] + [("thin", "raw"), ("thick", "raw"), ("tank", "raw")]
+    machines += [("thick", "qcow2")] * NINE + [("tree", kind) for kind in ("raw", "qcow2", "vmdk")]
+    for storage, kind in machines:
+        for drive in ("", "disks", "thin", "tank"):
+            if storage not in stores or drive and (storage, kind) not in (("thin", "raw"), ("disks", "qcow2")):
+                continue
+            node("qm destroy 961 --purge 1; qm destroy 960 --purge 1", check=False)
+            made = node(f"qm create 960 --name kinds --memory 256 --scsi0 {storage}:1,format={kind} 2>&1 && echo MADE", check=False)
+            if drive:
+                made = node(f"qm set 960 --ide2 {drive}:cloudinit 2>&1 && echo MADE", check=False)
+            if "MADE" not in made:
+                print("    not made:", storage, kind, drive, made[-300:])
+                continue
+            config, what = root_("GET", "/nodes/pve/qemu/960/config")[1], f"machine {storage} {kind}" + (f", cloud-init on {drive}" if drive else "")
+            takes = "TAKEN" in node("qm snapshot 960 before 2>&1 && echo TAKEN", check=False)
+            agrees_with(f"{what}: snapshot", says.takes_snapshots("qemu", "pve", config), takes)
+            if takes:
+                out = node("qm clone 960 961 --snapname before --full 1 --storage disks 2>&1 && echo CLONED", check=False)
+                agrees_with(f"{what}: clone of it", says.copies_snapshots("qemu", "pve", config), "CLONED" in out)
+                if "CLONED" not in out:
+                    print("     ", out[-300:])
+    node("qm destroy 961 --purge 1; qm destroy 960 --purge 1; pct stop 200", check=False)
+    # quenvelt says of a container only if a clone of the snapshot works, together with taking one.
+    for storage in ("disks", "thin", "thick", "tank", "tree"):
+        if storage not in stores:
+            continue
+        node(f"pct destroy 963; pct destroy 962; pct clone 200 962 --full 1 --storage {storage} --hostname kinds", check=False)
+        status, config = root_("GET", "/nodes/pve/lxc/962/config")
+        if status != 200:
+            print("    not made:", storage)
+            continue
+        takes = "TAKEN" in node("pct snapshot 962 before 2>&1 && echo TAKEN", check=False)
+        agrees_with(f"container on {storage}: snapshot", says.takes_snapshots("lxc", "pve", config), takes)
+        if takes:
+            out = node("pct clone 962 963 --snapname before --full 1 --storage disks 2>&1 && echo CLONED", check=False)
+            agrees_with(f"container on {storage}: clone of it", says.copies_snapshots("lxc", "pve", config), "CLONED" in out)
+            if "CLONED" not in out:
+                print("     ", out[-300:])
+    node("pct destroy 963; pct destroy 962; pct start 200; for s in thin thick tank tree; do pvesm remove $s; done; umount /mnt/tree; "
+         "zpool destroy labzfs; vgremove -fy labthin labthick; losetup -D; rm -f /srv/kinds-*.img", check=False)
+    settle()
+
+
 def odd_names():
     """Letters that a header cannot have, and a name that looks like a token."""
     me = user("jörg", ("/", "PVEAuditor"))
@@ -4005,7 +4067,7 @@ def renamed_backup():
     me = user("renamed2", ("/storage/nightly", "OnlyStore"))
     r, c = look(*me), Client(*me)
     found = next(b for b in r["backups"] if b["storage"] == "nightly")
-    same("renamed: claimed", "delete those without a guest" in [w["how"] for w in found["ways"]], True)
+    same("renamed: claimed", "delete those without a guest number in their name" in [w["how"] for w in found["ways"]], True)
     same("renamed: deletes it", c.task("DELETE", path), "OK")
 
 
@@ -4434,7 +4496,7 @@ def main():
                  known_name, settings_of_deleted_guests, cloud_drive, own_pool, lost_with_the_pool, only_in_the_backup, older_backup,
                  renamed_backup, member_with_less, not_propagated, unseen_pool, back_into_a_pool, names_of_pools,
                  drive_after_a_restore, switched_on_later,
-                 odd_names, slow_storage, zones, templates, cpu_model,
+                 kinds_of_disks, odd_names, slow_storage, zones, templates, cpu_model,
                  second_factor, command_line, root, hidden_things)
     # Every machine takes the cases of one part, such as "2/6".
     at, parts = map(int, (part or "1/1").split("/"))
