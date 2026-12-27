@@ -3720,6 +3720,63 @@ def kinds_of_disks():
     settle()
 
 
+def small_rules():
+    """Rules of the server that only a few results rely on."""
+    # A folder with zeros in front: the server asks for the right on this path as it is written.
+    print(node("d=$(dirname $(dirname $(pvesm path disks:100/x.raw))); mkdir -p $d/00944 $d/944; "
+               "for i in 00944 944; do qemu-img create -f raw $d/$i/vm-944-disk-7.raw 8M; done; ls -R $d/00944 $d/944", check=False)[-300:])
+    role("NewVm", "VM.Audit VM.Allocate VM.Config.Disk VM.Config.HWType VM.Config.CPU VM.Config.Memory VM.Config.Options VM.Config.Network")
+    role("OnlyClone", "VM.Audit VM.Clone")
+    me = user("zeros", ("/vms/945", "NewVm"), ("/vms/944", "OnlyClone"), ("/storage/disks", "PVEDatastoreUser"))
+    c = Client(*me)
+    for above in (False, True):
+        if above:
+            node("pveum acl modify /vms --users zeros@pve --roles OnlyClone; pveum acl modify /vms/945 --users zeros@pve --roles NewVm,OnlyClone")
+        for folder in ("944", "00944"):
+            done = c.task("POST", "/nodes/pve/qemu", vmid=945, scsi0=f"disks:0,import-from=disks:{folder}/vm-944-disk-7.raw")
+            print("   ", folder, above, done)
+            same(f"zeros: copies from {folder}{', with the right on /vms' * above}", done == "OK", above or folder == "944")
+            same(f"zeros: {folder}: refused for the right", "403" in done, not (above or folder == "944"))
+            node("qm destroy 945 --purge 1", check=False)
+    node("d=$(dirname $(dirname $(pvesm path disks:100/x.raw))); rm -f $d/00944/vm-944-disk-7.raw $d/944/vm-944-disk-7.raw; rmdir $d/00944 $d/944", check=False)
+
+    # What changes at once in a virtual machine that runs, and what waits
+    at_once = {"ciuser": "lab", "cipassword": "lab-secret", "ipconfig0": "ip=dhcp", "searchdomain": "lab.test"}
+    waits = {"vga": "std", "boot": "order=scsi0;ide2", "agent": "enabled=1,fstrim_cloned_disks=1"}
+    root_ = Client(*ROOT)
+    before = root_("GET", "/nodes/pve/qemu/102/config")[1]
+    same("at once: 102 runs", "running" in node("qm status 102"), True)
+    for name, value in {**at_once, **waits}.items():
+        same(f"at once: sets {name}", root_("PUT", "/nodes/pve/qemu/102/config", **{name: value})[0], 200)
+        entry = next((e for e in root_("GET", "/nodes/pve/qemu/102/pending")[1] if e["key"] == name), {})
+        same(f"at once: {name} waits", "pending" in entry, name in waits)
+        old = before.get(name)
+        if name in waits:
+            root_("PUT", "/nodes/pve/qemu/102/config", revert=name)
+        elif name != "cipassword":
+            root_("PUT", "/nodes/pve/qemu/102/config", **({name: old} if old else {"delete": name}))
+
+    # The backup of a privileged container, in place of one that is not
+    print(node("pct stop 201; pct clone 201 946 --full 1 --hostname older; pct start 201; pct set 946 --delete net0; pct set 946 --cmode shell; "
+               "vzdump 946 --storage nightly --compress zstd --mode stop; f=$(pvesm list nightly --vmid 946 | awk 'NR==2{print $1}'); "
+               "pct restore 946 $f --storage disks --unprivileged 1 --force 1; pct set 946 --cmode tty; pct config 946", check=False)[-500:])
+    settle()
+    role("Older", "VM.Audit VM.Backup VM.PowerMgmt VM.Console")
+    me = user("older", ("/vms/946", "Older"), ("/storage", "PVEDatastoreUser"))
+    r, c, base = look(*me), Client(*me), "/nodes/pve/lxc/946"
+    print("   ", [w for g in r["guests"] if g["id"] == 946 for w in g["ways"]])
+    claims = [how for how in ways(r, 946) if "restore its backup" in how]
+    same("privileged before: claimed", len(claims) > 0, True)
+    same("privileged before: with the option", all("unprivileged=1" in how for how in claims), True)
+    given = {"vmid": 946, "ostemplate": newest_backup(Client(*ROOT), 946), "restore": 1, "force": 1, "storage": "disks"}
+    done = c.task("POST", "/nodes/pve/lxc", **given)
+    print("   ", done)
+    same("privileged before: not without the option", done == "OK", False)
+    same("privileged before: with it", c.task("POST", "/nodes/pve/lxc", unprivileged=1, **given), "OK")
+    same("privileged before: is root in it", open_copy("privileged before", c, 946), True)
+    node("pct stop 946; pct destroy 946 --purge 1; for f in $(pvesm list nightly --vmid 946 | awk 'NR>1{print $1}'); do pvesm free $f; done", check=False)
+
+
 def odd_names():
     """Letters that a header cannot have, and a name that looks like a token."""
     me = user("jörg", ("/", "PVEAuditor"))
@@ -4496,7 +4553,7 @@ def main():
                  known_name, settings_of_deleted_guests, cloud_drive, own_pool, lost_with_the_pool, only_in_the_backup, older_backup,
                  renamed_backup, member_with_less, not_propagated, unseen_pool, back_into_a_pool, names_of_pools,
                  drive_after_a_restore, switched_on_later,
-                 kinds_of_disks, odd_names, slow_storage, zones, templates, cpu_model,
+                 kinds_of_disks, small_rules, odd_names, slow_storage, zones, templates, cpu_model,
                  second_factor, command_line, root, hidden_things)
     # Every machine takes the cases of one part, such as "2/6".
     at, parts = map(int, (part or "1/1").split("/"))
