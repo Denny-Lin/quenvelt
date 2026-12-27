@@ -84,6 +84,7 @@ DRIVES = "VM.Config.CDROM"  # to put in a CD or add a cloud-init drive
 COPIES_SNAPSHOTS = "if its storage can copy a snapshot"
 KNOWS_BACKUP = "if it knows the name of a backup"
 KNOWS_POOL = "if it knows the name of a pool"
+STILL = "if the {} is still there"  # when only a permission names it
 NO_DENIAL = "if no entry on /vms takes its rights away"
 DENYING_POOL = "if {} is in no pool that takes these rights away"
 UNUSED = f"unused-{random.randrange(10**12)}"  # a name that no pool has
@@ -951,10 +952,12 @@ def full_control(api, user, rights, version):
     groups = {
         group["groupid"]: (group.get("users") or "").split(",") for group in api.get(top)
     }
-    # The list leaves out groups that it may not look at. Their members are not known.
+    # The list leaves out groups that it may not look at. Their members are not known. If it has
+    # one of the rights that show a group, this one was deleted, and only a permission is left.
     hidden = {entry["ugid"] for entry in acl if entry["type"] == "group"}
     hidden |= {path[len(top) + 1 :] for path in rights.entries if path.startswith(top + "/")}
-    hidden -= set(groups)
+    shown = {"User.Modify", "Sys.Audit", "Group.Allocate"}
+    hidden = {name for name in hidden - set(groups) if not shown & rights.ask(f"{top}/{name}")}
     groups.update((name, []) for name in hidden)
     accounts = {account["userid"]: account for account in api.get("/access/users", full=1)}
     if me in accounts:  # an account sees its own groups, but a token does not
@@ -1038,7 +1041,7 @@ def full_control(api, user, rights, version):
                 maybe["groups"].append(name)
     listing = {"User.Modify", "Sys.Audit"}
     if everyone and not sees:
-        if not (listing | {"Group.Allocate"}) & rights.below(top):
+        if not shown & rights.below(top):
             maybe["groups"].append("*")
 
     for name in accounts:
@@ -1870,6 +1873,7 @@ class Guests:
     def __init__(self, api, nodes, rights, storages, notes):
         self.api, self.nodes, self.rights, self.storages = api, nodes, rights, storages
         self.release, self.notes = nodes.release, notes
+        self.asker = rights  # those of the account that asks, see look_again
         self.targets = {}
         self.slow = set()  # nodes and their storages that did not answer about a backup
         self.waited = 0  # seconds that it spent on questions to guest agents
@@ -1877,6 +1881,7 @@ class Guests:
         self.older = 0  # how many of these are not the newest
         self.maps = {}  # the mapped devices of every node
         self.here = {}  # the bridges and networks of every node that listed them
+        self.entered = set()  # those that only a permission names, which may be gone
         self.zones = self.find_zones()
         try:
             self.replicated = {str(job["guest"]) for job in api.get("/cluster/replication")}
@@ -1953,7 +1958,9 @@ class Guests:
         known = sorted(path.split("/") for path in self.rights.entries if "/sdn/zones/" in path)
         for parts in known:
             if len(parts) > 4:
-                zones.setdefault(parts[4], parts[3])
+                if parts[4] not in zones:
+                    zones[parts[4]] = parts[3]
+                    self.entered.add(parts[4])
         for node in self.nodes.names:
             try:
                 nets = self.nodes.get(node, "/network", type="any_bridge")
@@ -1962,6 +1969,7 @@ class Guests:
                     self.notes.append(f"the networks of node {node} are missing here: {error}")
                 continue
             self.here[node] = {net["iface"] for net in nets}
+            self.entered -= self.here[node]
             for net in nets:
                 name = net["iface"]
                 if name in zones:
@@ -2039,6 +2047,7 @@ class Guests:
                 # This node may not have the networks of the others.
                 name = path.split("/")[4]
                 known = also(
+                    STILL.format(f"network {name}") if name in self.entered else None,
                     self.unlisted({"net0": f"bridge={name}"}, node),
                     self.rights.unsure(path, f"network {name}"),
                 )
@@ -2059,7 +2068,9 @@ class Guests:
             return [], [], None  # UNREAD says that something may be missing
         version = self.release(node)
         needs, denied = self.connected(config, kind, version)
-        unsure = also(self.unlisted(config, node if new else None), denied)
+        names = sorted({name for name, *_ in networks(config)} & self.entered) if restored else ()
+        gone = [STILL.format(f"network {name}") for name in names]
+        unsure = also(*gone, self.unlisted(config, node if new else None), denied)
         if needs is None or (unsure and restored):  # better another network, or none
             other, known = self.other_network(CARD_WITHOUT_BRIDGE[kind], version, node)
             if other is not None and "VM.Config.Network" in rights:
@@ -3218,17 +3229,44 @@ class Guests:
                     how = text.format(node, "a new guest")
                     yield way(how, whole, *needs, only=place.known)
 
+    def folder(self):
+        """What it takes to offer any folder of a node to a guest, and a condition, or None."""
+        top = "/mapping/dir"
+
+        def pair(there, path):
+            return [held(there, f"Mapping.{name}", path) for name in ("Modify", "Use")]
+
+        adds, others = pair(self.rights.ask(top), top)[0], self.rights.below(top)
+        if adds and held(others, "Mapping.Use"):
+            return [adds, pair(others, top)[1]], None
+        paths = {path for path in self.rights.entries if path.startswith(f"{top}/")}
+        paths = {path: pair(self.rights.ask(path), path) for path in sorted(paths)}
+        for _, use in paths.values() if adds else ():
+            if use:  # whoever may add one may delete it as well, and so change it
+                return [adds, use], None
+        # The others have to be there.
+        some = all(pair(others, top))
+        if not some and not any(map(all, paths.values())):
+            return None, None
+        try:
+            names = {entry["id"] for entry in self.api.get("/cluster/mapping/dir")}
+        except (Refused, NoAnswer):
+            names = None
+        for name in sorted(names or ()):
+            path = f"{top}/{name}"
+            found = paths.get(path) or pair(others, path)
+            if all(found):
+                return found, None
+        for path, found in paths.items():
+            # The server lists all on which the account that asks has any of these rights.
+            hidden = not any(right.startswith("Mapping.") for right in self.asker.ask(path))
+            if all(found) and (names is None or hidden):
+                return found, STILL.format(f"folder mapping {path[len(top) + 1 :]}")
+        return None, None
+
     def by_folder(self, guests):
         """Give a virtual machine a folder of its node, which the node opens for it as root."""
-        top, pairs = "/mapping/dir", []
-        for path in [top, *sorted(self.rights.entries)]:
-            there = self.rights.ask(path)
-            if path == top:  # it can add a folder, and has these rights on that
-                pairs.append((held(there, "Mapping.Modify", path),
-                              held(self.rights.below(top), "Mapping.Use", path)))
-            elif path.startswith(f"{top}/"):  # it can change where this one is
-                pairs.append(tuple(held(there, f"Mapping.{n}", path) for n in ("Modify", "Use")))
-        pair = next(filter(all, pairs), None)
+        pair, unsure = self.folder()
         if not pair:
             return
         text = "share a folder of node {}, such as /etc, with {} and change it as root in there"
@@ -3244,7 +3282,7 @@ class Guests:
                 *pair,
                 *machine.needs,
                 *([f"{power} on {machine.name}"] if power else []),
-                only=also(None if power else later, machine.only),
+                only=also(None if power else later, unsure, machine.only),
             )
         for node in self.nodes.names:
             if self.release(node) < SHARED_FOLDERS:
@@ -3263,6 +3301,7 @@ class Guests:
                             *needs,
                             *source,
                             only=also(
+                                unsure,
                                 place.known,
                                 None if own else "if one of the CD images starts Linux",
                             ),
@@ -3293,7 +3332,7 @@ class Guests:
         That one may see more, but nobody can ask for it without being this account.
         """
         self.read, self.slow, self.older = before.read, before.slow, before.older
-        self.maps = before.maps
+        self.maps, self.asker = before.maps, before.asker
         for guest, config in before.looked:
             yield {**guest, "unknown": []}, config
         numbers = {guest["vmid"] for guest, _ in before.looked}

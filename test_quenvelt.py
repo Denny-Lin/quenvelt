@@ -385,7 +385,8 @@ class FullControl(unittest.TestCase):
 
     def test_a_token_and_a_role_that_it_can_change(self):
         """It does not see the members of a hidden group, and its user may be one of them."""
-        change = {f"/access/groups/{name}": ["User.Modify"] for name in ("ops", "weak", "hidden")}
+        change = {f"/access/groups/{name}": ["User.Modify"] for name in ("ops", "weak")}
+        change["/access/groups/hidden"] = [ADMIN]
         for path in ("/access/groups", "/access/realm"):  # here it can change nothing
             change[path] = ["VM.Audit", "VM.Console"]
         answers = {**self.roles_of_others(), "/access/users/bob%40pve/token/t": {"privsep": 0},
@@ -772,6 +773,8 @@ class FullControl(unittest.TestCase):
     def test_a_group_that_the_list_leaves_out(self):
         """With NoAccess on a group, only the permissions show that it exists."""
         fake = self.seeing(**{"/access/groups": [{"groupid": "ops"}], "/access/users": []})
+        self.assertEqual(self.check(fake), ([], [], []))  # it would see this group
+        fake.rights["/access/groups/admins"] = {}
         want = ['add bob@pve to the group "admins", which can do everything']
         self.assertEqual(self.check(fake), (want, [], []))
         privs = ["User.Modify"]
@@ -783,6 +786,16 @@ class FullControl(unittest.TestCase):
         fake = self.seeing(**{"/access/users": []})  # the permissions name every strong group
         fake.inherited["/access/groups"] = []
         self.assertEqual(self.check(fake), (want, [], []))
+
+    def test_a_group_that_somebody_deleted(self):
+        """The permissions on it stay, but the server lists all groups that it may change."""
+        rights = {"/access/groups/old": ["User.Modify"], "/access/realm/pve": USER_ROLE}
+        for listed, want in (([], []), ([{"groupid": "old"}], ["old"])):
+            fake = Fake(rights, answers={"/access/groups": listed})
+            maybe = self.find(fake)[1]
+            self.assertEqual((maybe["groups"], maybe["users"]), (want, []))
+        fake = Fake({**rights, "/access/groups/old": [ADMIN]})  # this right does not show it
+        self.assertEqual(self.find(fake)[1]["groups"], ["old"])
 
     def test_members_of_a_group_that_is_not_listed(self):
         rights = {"/access/groups": ["Sys.Audit"], "/access/groups/ops": [ADMIN]}
@@ -3305,7 +3318,9 @@ class Guests(unittest.TestCase):
                 SAVED: "ostype: l26\nnet0: virtio=AA,bridge=vmbr7\n"}
         rights["/sdn/zones/localnetwork/vmbr7"] = ["SDN.Use"]
         unsure = f"if node one has vmbr7 too and {menu}"
-        for there, only in ((bridges("vmbr7"), unsure), ([], menu)):
+        for there, only in (
+            (bridges("vmbr7"), unsure), ([], f"if the network vmbr7 is still there and {menu}")
+        ):
             self.assertEqual(look({}, there, **gone)[0]["only"], only)
         rights["/storage/bk"], rights["/vms/100"] = SPACE, ["VM.Audit", "VM.Backup"]
         # The other network has to be there as well. Version 8 does not do without one.
@@ -4305,8 +4320,10 @@ class Roots(unittest.TestCase):
         found = self.folder(*self.INSIDE, top=[ADMIN])
         self.assertIn(f"{ADMIN} on /mapping/dir", found[0]["needs"])
         # Or to change one that is there
+        listed = {"/cluster/mapping/dir": [{"id": "share"}]}
         for there, count in ((self.FOLDER, 1), (["Mapping.Use"], 0), (["Mapping.Modify"], 0)):
-            found = self.folder(*self.INSIDE, top=[], rights={"/mapping/dir/share": there})
+            found = self.folder(*self.INSIDE, top=[], rights={"/mapping/dir/share": there},
+                                **listed)
             self.assertEqual(len(found), count)
         self.assertEqual(self.folder(*self.INSIDE, top=[], rights={"/mapping/pci/x": self.FOLDER}),
                          [])
@@ -4324,6 +4341,34 @@ class Roots(unittest.TestCase):
         self.assertEqual(self.folder(*self.INSIDE, "VM.Console", kind="lxc"), [])
         self.assertEqual(self.folder("VM.Config.Disk", "VM.PowerMgmt", "VM.GuestAgent.FileRead"),
                          [])
+
+    def test_which_folders_it_can_change(self):
+        """A permission stays when somebody deletes what it is for."""
+        share, sure = "/mapping/dir/share", "if it gets into guest 100"
+        there, gone = {"/cluster/mapping/dir": [{"id": "share"}]}, {"/cluster/mapping/dir": []}
+
+        def ask(top, own, listed, **more):
+            found = self.folder(*self.INSIDE, top=top, rights={share: own}, **listed, **more)
+            return [(step["needs"][:2], step["only"]) for step in found]
+
+        both = [f"Mapping.Modify on {share}", f"Mapping.Use on {share}"]
+        self.assertEqual(ask([], self.FOLDER, there), [(both, sure)])
+        self.assertEqual(ask([], self.FOLDER, gone), [])
+        still = f"if the folder mapping share is still there and {sure}"
+        self.assertEqual(ask([], self.FOLDER, {}), [(both, still)])
+        self.assertEqual(ask([], [ADMIN], gone), [
+            ([f"{ADMIN} on {share}", "VM.Config.Disk on guest 100"], still)])
+        # Whoever may add folders can delete this one and add it again.
+        new = ["Mapping.Modify on /mapping/dir", f"Mapping.Use on {share}"]
+        for listed in (there, gone, {}):
+            found = ask(["Mapping.Modify"], ["Mapping.Use"], listed, down={"/mapping/dir": []})
+            self.assertEqual(found, [(new, sure)])
+            self.assertEqual(ask(["Mapping.Modify"], ["Mapping.Audit"], listed,
+                                 down={"/mapping/dir": []}), [])
+        # One without an entry of its own can have more rights than what is above it.
+        for listed, count in ((there, 1), (gone, 0)):
+            found = self.folder(*self.INSIDE, top=["Mapping.Audit"], down=self.FOLDER, **listed)
+            self.assertEqual([step["needs"][:2] for step in found], [both] * count)
 
     def test_share_it_with_a_new_guest(self):
         """The CD or the disk image of the account is root in there."""
@@ -5613,7 +5658,7 @@ class Changes(unittest.TestCase):
     def test_a_node_after_a_change(self):
         """Another group lets it use the monitor of version 8, or share a folder of the node."""
         roles = {"Whole": ["Sys.Modify"], "Watch": ["VM.Audit", "VM.Monitor"],
-                 "Folder": ["Mapping.Modify", "Mapping.Use"],
+                 "Folder": ["Mapping.Modify", "Mapping.Use"], "Look": ["Mapping.Audit"],
                  "Disk": ["VM.Audit", "VM.Config.Disk", "VM.PowerMgmt", AGENT_RIGHT]}
 
         # On version 8, one who may change all users could make a token for root@pam.
@@ -5621,10 +5666,10 @@ class Changes(unittest.TestCase):
                *(entry("bob@pve", "PVEUserAdmin", f"/access/{path}")
                  for path in ("groups/ops", "groups/own", "realm/pve"))]
 
-        def control(*acl, version="9.3.1"):
+        def control(*acl, version="9.3.1", **more):
             groups = {"ops": set(), "own": {"bob@pve"}}
             return self.cluster(*acl, groups=groups, roles=roles, who=who,
-                                **{"/version": {"version": version}}).examine()
+                                **{"/version": {"version": version}}, **more).examine()
 
         monitor = entry("ops", "Whole", "/", 0), entry("ops", "Watch", "/vms/100")
         report = control(*monitor, version="8.4.1")
@@ -5646,6 +5691,15 @@ class Changes(unittest.TestCase):
         self.assertIn("share a folder of node one", report["full_control"][0]["how"])
         self.assertEqual(control(folder[0])["full_control"], [])
         self.assertEqual(control(folder[1])["full_control"], [])
+        # It may not list this one now, so it does not know if it is still there.
+        folder = entry("ops", "Folder", "/mapping/dir/share"), folder[1]
+        gone = {"/cluster/mapping/dir": []}
+        only = control(*folder, **gone)["full_control"][0]["only"]
+        self.assertIn("if the folder mapping share is still there", only)
+        sees = entry("bob@pve", "Look", "/mapping/dir/share")
+        self.assertEqual(control(*folder, sees, **gone)["full_control"], [])
+        report = control(*folder, sees, **{"/cluster/mapping/dir": [{"id": "share"}]})
+        self.assertNotIn("still there", report["full_control"][0]["only"])
         # Without a change it is the shorter way.
         report = control(*monitor, *(entry("bob@pve", e["roleid"], e["path"], 0) for e in monitor),
                          version="8.4.1")
