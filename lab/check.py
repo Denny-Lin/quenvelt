@@ -526,7 +526,8 @@ def backup_user():
     except urllib.error.HTTPError as error:
         text = f"{error.code} {error.reason}"
     same("backup: reads /etc/shadow out of the backup server", "root:" in text, True)
-    same("backup: the tool says so", "vault: can read the files inside 1 backup" in quenvelt.show(r).split("\n  "), True)
+    unread = "vault: can read the files inside 1 backup (if the backup server lets the node read it)"
+    same("backup: the tool says so", unread in quenvelt.show(r).split("\n  "), True)
     # The node may delete there first, and then only add backups.
     node("qm create 350 --memory 64 --scsi0 disks:1; vzdump 350 --storage vault --mode stop; sleep 1; vzdump 350 --storage vault --mode stop")
     server = "proxmox-backup-manager acl update /datastore/main {} --auth-id pve@pbs"
@@ -1929,6 +1930,36 @@ def hotplug_switched_off():
     node("pveum user delete plugger@pve; qm set 100 --delete scsi5; sed -i '/^unused/d' /etc/pve/qemu-server/100.conf; qm set 100 --delete hotplug; qm destroy 353", check=False)
 
 
+def backup_server():
+    """What the backup server lets the node do counts as well, and the list does not show it."""
+    role("Vaulter", "VM.Audit VM.Backup VM.Allocate VM.PowerMgmt VM.Console")
+    me = user("vaulter", ("/vms", "Vaulter"), ("/storage/vault", "PVEDatastoreUser"), ("/storage/disks", "PVEDatastoreUser"),
+              ("/sdn/zones/localnetwork", "PVESDNUser"))
+    server = "proxmox-backup-manager acl update /datastore/main {} --auth-id pve@pbs"
+    c, before = Client(*me), "DatastoreAdmin"
+    for now, reads, makes in (("DatastoreAudit", False, False), ("DatastoreReader", True, False), ("DatastoreBackup", True, True)):
+        node(server.format(now) + "; " + server.format(before + " --delete"))
+        before = now
+        time.sleep(10)
+        files = c("GET", "/nodes/pve/storage/vault/content", content="backup", vmid=200)[1]
+        same(f"backup server, {now}: lists it", len(files), 1)
+        same(f"backup server, {now}: reads it", c("GET", "/nodes/pve/vzdump/extractconfig", volume=files[0]["volid"])[0] == 200, reads)
+        done = c.task("POST", "/nodes/pve/vzdump", vmid=200, storage="vault", mode="stop")
+        same(f"backup server, {now}: makes one", done == "OK", makes)
+        r = look(*me)
+        found = [(step["how"], step.get("only", "")) for step in next(g for g in r["guests"] if g["id"] == 200)["ways"]]
+        print("   ", found)
+        texts = [only for how, only in found if how.startswith("restore its backup")]
+        same(f"backup server, {now}: only a condition if it did not read it", ["lets the node read it" in only for only in texts], [not reads] * len(texts))
+        same(f"backup server, {now}: always a condition for a new one",
+             all("lets the node make backups" in only for how, only in found if how.startswith("back it up")), True)
+        same(f"backup server, {now}: a way with a backup", bool(texts) or any(how.startswith("back it up") for how, _ in found), True)
+    node(server.format("DatastoreAdmin") + "; " + server.format(before + " --delete")
+         + "; sleep 5; pvesm list vault --vmid 200 | awk 'NR>1{print $1}' | sort | tail -n +2 | while read f; do pvesm free $f; done")
+    same("backup server: one backup again", node("pvesm list vault --vmid 200 | tail -n +2 | wc -l").strip(), "1")
+    node("pct start 200", check=False)
+
+
 def commvault():
     """What the manual of a backup product asks for to restore guests."""
     role("Restore", "Datastore.Audit Datastore.Allocate Datastore.AllocateSpace SDN.Use Sys.Audit VM.Allocate VM.Audit VM.Config.CDROM "
@@ -1943,7 +1974,8 @@ def commvault():
     command = ["give it another start command, which runs as root, and restart it"] if NINE else []
     # Only 200 has a backup. It needs no VM.Backup, because of Datastore.Allocate.
     copy = ["restore its backup as a new guest and open that"] if NINE else []
-    same("commvault: containers on 9 only", (ways(r, 200), ways(r, 201)), (command + copy, command))
+    disk = [] if NINE else ["stop it, attach its disk to guest 100 and open it there"]
+    same("commvault: containers", (ways(r, 200), ways(r, 201)), (command + copy + disk, command + disk))
     if NINE:
         old = {"ostemplate": newest_backup(c, 200), "restore": 1, "storage": "disks", "unique": 1}
         same("commvault: restores a copy", c.task("POST", "/nodes/pve/lxc", vmid=946, **old), "OK")
@@ -4256,6 +4288,8 @@ def passing_on():
 
 def permissions_of_the_gone():
     """A group and a user that are gone, but whose permissions stay in the file."""
+    # Without this group, which can do everything: to join it is easier.
+    node("pveum acl delete / --groups admins --roles Administrator", check=False)
     me = user("maker", ("/access", "PVEAuditor"), ("/access", "PVEUserAdmin"))
     c = Client(*me)
     for kind, entry, want in (("group", "@ghosts", 'create the group "ghosts" again and add maker@pve to the group "ghosts", which gives it every right'),
@@ -4274,6 +4308,7 @@ def permissions_of_the_gone():
             same("gone user: makes it", c("POST", "/access/users", userid="ghost@pve", password="ghost-password", groups="staff")[0], 200)
             same("gone user: is admin", admin_now(Client("ghost@pve", "ghost-password")), True)
         node(f"pveum group delete ghosts; pveum user delete ghost@pve; sed -i '/ghost/d' /etc/pve/user.cfg; sleep 5", check=False)
+    node("pveum acl modify / --groups admins --roles Administrator")
     # A group that takes rights away can be deleted.
     node("pveum group add shut; pveum acl modify /vms/100 --groups shut --roles NoAccess")
     role("StepAgent", f"VM.Audit {AGENT}")
@@ -4309,7 +4344,7 @@ def main():
     only, part = sys.argv[1:], os.environ.get("PART")
     cases = (withdrawn_change, back_to_a_snapshot, folder_and_memory, folder_with_a_new_guest, copy_opens_all, containers_open_disks, new_guest_opens_a_disk, monitor_keys, passing_on, groups_of_a_provider, permissions_of_the_gone, example, auditor, user_manager, user_manager_seeing, helpdesk, permission_editor, roles_that_can_change, groups_that_change_their_role, groups_on_the_same_path, hotplug_switched_off,
                  terraform,
-                 monitoring, tenant, customer_without_new_guests, commvault, pool_and_group, vm_user, vm_admin, cloud_init_by_network, hidden_guest,
+                 monitoring, tenant, customer_without_new_guests, backup_server, commvault, pool_and_group, vm_user, vm_admin, cloud_init_by_network, hidden_guest,
                  container_shell, backup_user, store_admin, entries_of_one, backups_of_the_same_time, pool_in_a_pool, backup_token, copier, renewer, container_cloner,
                  cloner, agent_switched_off, other_cd, boot_menu, without_a_screen, deleted_guest, over_its_own_guest,
                  privileged_container, tpm_and_devices, editor_of_users, hidden_group,
