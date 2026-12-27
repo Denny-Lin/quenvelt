@@ -12049,6 +12049,84 @@ class Together(unittest.TestCase):
             self.assertEqual([f"{plug} on /pool/lab" in step["needs"]
                               for step in report["full_control"]], [True] * count)
 
+    def test_the_monitor_with_the_rights_of_the_next_pool(self):
+        """Version 8 asks for VM.Monitor on the guest when it is already in the pool. To start it,
+        the account can use a right that it has before or after the move."""
+        monitor, power, allocate = "VM.Monitor", "VM.PowerMgmt", "VM.Allocate"
+        text = "run commands as root on node one with the monitor of guest 100"
+        for version, status, mine, pool, want, only in (
+            ("8.4.21", "running", [allocate], [monitor], "move guest 100 into", None),
+            ("8.4.21", "stopped", [allocate], [monitor, power], "move guest 100 into", None),
+            ("8.4.21", "stopped", [allocate, power], [monitor], "move guest 100 into", None),
+            ("8.4.21", "stopped", [allocate], [monitor], "move guest 100 into",
+             "once somebody starts it"),
+            ("8.4.21", "stopped", [allocate, monitor], [power], "move guest 100 into", None),
+            ("8.4.21", "running", [allocate, monitor], [power], "", None),
+            ("8.4.21", "running", [], [monitor], None, None),
+            ("9.3.1", "running", [allocate], ["VM.Audit"], None, None),
+        ):
+            roles = {"mine": ["VM.Audit", *mine], "pool": ["Pool.Allocate", "Pool.Audit", *pool],
+                     "host": ["Sys.Modify"], "see": ["Sys.Audit", "Pool.Audit"]}
+            acl = [entry("bob@pve", role, path) for role, path in (
+                ("mine", "/vms/100"), ("pool", "/pool/lab"), ("see", "/access"), ("see", "/pool"))]
+            fake = Cluster("bob@pve", [*acl, entry("bob@pve", "host", "/", 0)], roles,
+                           pools={"lab": []}, **{
+                "/version": {"version": version}, "/nodes/one/version": {"version": version},
+                "/pools": [{"poolid": "lab"}],
+                "/cluster/resources": [{**guest(100), "status": status}],
+                "/nodes/one/qemu/100/config": {"scsi0": "disks:vm-100-disk-0", "ostype": "win11"}})
+            found = quenvelt.examine(fake, "bob@pve")["full_control"]
+            if want is None:
+                self.assertEqual(found, [])
+                continue
+            self.assertEqual(how(found), [f"{want} the pool lab and {text}" if want else text])
+            self.assertEqual(found[0].get("only"), only)
+            needs = ["Sys.Modify on /"]
+            if want:
+                needs += ["VM.Allocate on guest 100", "Pool.Allocate on /pool/lab"]
+            for right in [monitor, power] if status == "stopped" and not only else [monitor]:
+                needs.append(f"{right} on {'guest 100' if right in mine else '/pool/lab'}")
+            self.assertEqual(found[0]["needs"], needs)
+            if [status, mine, pool] != ["stopped", [allocate, power], [monitor]]:
+                continue
+            # The rights of the old pool are gone after the move, so it has to start it before.
+            roles["mine"] += ["Pool.Allocate", "Pool.Audit"]
+            fake = Cluster("bob@pve", [entry("bob@pve", "mine", "/pool/old"), *acl[1:],
+                                       entry("bob@pve", "host", "/", 0)], roles,
+                           pools={"lab": [], "old": ["/vms/100"]}, **{
+                "/version": {"version": version}, "/nodes/one/version": {"version": version},
+                "/pools": [{"poolid": "lab"}, {"poolid": "old"}],
+                "/cluster/resources": [{**guest(100), "status": status, "pool": "old"}],
+                "/nodes/one/qemu/100/config": {"scsi0": "disks:vm-100-disk-0", "ostype": "win11"}})
+            found = quenvelt.examine(fake, "bob@pve")["full_control"]
+            self.assertEqual(how(found), [f"start guest 100, move it into the pool lab and {text}"])
+            self.assertEqual(found[0]["needs"], [
+                "Sys.Modify on /", "VM.Allocate on guest 100", "Pool.Allocate on /pool/old",
+                "Pool.Allocate on /pool/lab", "VM.Monitor on /pool/lab",
+                "VM.PowerMgmt on guest 100"])
+
+    def test_the_newest_backup_after_a_move(self):
+        """Datastore.Allocate only prunes. The pool adds the right to delete the last one."""
+        note = ("it can also delete the newest backup of guest 100 in storage bk once it moves the "
+                "guest into the pool lab")
+        for pool, store, saved, want in (
+            (["VM.Backup"], ["Datastore.Allocate", *SPACE], [100], [note]),
+            (["VM.Backup"], ["Datastore.Allocate"], [100], []),
+            (["VM.Backup"], ["Datastore.Allocate", *SPACE], [300], []),
+            ([], ["Datastore.Allocate", *SPACE], [100], []),
+        ):
+            roles = {"mine": ["VM.Audit", "VM.Allocate"], "store": [AUDIT, *store],
+                     "pool": ["Pool.Allocate", "Pool.Audit", *pool], "see": ["Sys.Audit"]}
+            acl = [entry("bob@pve", role, path) for role, path in (
+                ("mine", "/vms/100"), ("pool", "/pool/lab"), ("store", "/storage/bk"),
+                ("see", "/access"))]
+            files = [backup(number, when) for number in saved for when in (1, 2)]
+            fake = Cluster("bob@pve", acl, roles, pools={"lab": []}, **{
+                "/pools": [{"poolid": "lab"}], "/cluster/resources": [guest(100)],
+                "/nodes/one/storage": [BACKUPS], "/nodes/one/storage/bk/content?backup": files})
+            notes = quenvelt.examine(fake, "bob@pve")["notes"]
+            self.assertEqual([text for text in notes if "newest backup" in text], want)
+
     def test_a_restart_with_the_right_of_the_next_pool(self):
         """The guest gets the disk in the old pool, and shows it after a restart in the new one."""
         for power, want in ((["VM.PowerMgmt"], "restart that guest"), ([], None)):

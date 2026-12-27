@@ -4529,11 +4529,13 @@ class Guests:
                     found.append((node, only))
         return min(found, key=lambda one: rank({"only": one[1]}), default=(None, None))
 
-    def move_ways(self, guest, config, mine):
-        """Move the guest into a pool where the account may do more."""
+    def moves(self, guest, mine):
+        """The pools that it can move the guest into. For each different one the words, what it
+        takes, a condition, the rights on the guest by then, the path, and the rights from there.
+        """
         right, home = held(mine, "VM.Allocate"), guest.get("pool")
         if not right or guest.get("status") == "deleted":
-            return []
+            return
         needs, only = [right], None
         if home:  # it loses the rights of the pool where it is now
             needs.append(held(self.rights.ask(f"/pool/{home}"), "Pool.Allocate", f"/pool/{home}"))
@@ -4542,8 +4544,7 @@ class Guests:
         pools = [(f"/pool/{name}", name, there) for name, there in self.pools.items()]
         if self.new_pool:
             pools.append(("/pool", None, self.new_pool))
-        moves, tried = [], set()
-        opens = any(held(there, "VM.Config.Disk") for there in (mine, *(one[2] for one in pools)))
+        tried = set()
         for path, name, there in pools:
             needed = [*needs, held(there, "Pool.Allocate", path)]
             if (name and name == home) or None in needed:
@@ -4553,19 +4554,25 @@ class Guests:
             if same in tried:
                 continue  # another pool with the same rights gives the same answer
             tried.add(same)
+            words = f"into {f'the pool {name}' if name else 'a new pool'}"
+            yield words, needed, also(only, self.old_pool(name)), after, path, after & there - mine
+
+    def move_ways(self, guest, config, mine):
+        """Move the guest into a pool where the account may do more."""
+        moves, pools = [], list(self.moves(guest, mine))
+        opens = any(held(there, "VM.Config.Disk") for there in (mine, *(one[3] for one in pools)))
+        for words, needed, only, after, path, needs_there in pools:
             sure = [step["after"][0] for step in self.stones(moves, mine) if is_sure([step])]
             if any(self.tools(after) <= self.tools(rights) for rights in sure):
                 continue  # this one gives it nothing more
             found = self.ways(guest, config, after, mine)
             found = [step for step in found if not step.get("reads")]
-            pool = f"the pool {name}" if name else "a new pool"
             for step in self.also_inside(found, mine | after):
-                needs_there = after & there - mine
                 needs_all = [f"{n} on {path}" if n in needs_there else n for n in step["needs"]]
-                how = f"move it into {pool} and {step['how']}"
+                how = f"move it {words} and {step['how']}"
                 kept = {key: step[key] for key in ("copy", "then") if key in step}
                 kept["after"] = after, path, needs_there
-                known = also(only, self.old_pool(name), step.get("only"))
+                known = also(only, step.get("only"))
                 moves.append(way(how, *needed, *needs_all, only=known, **kept))
             if not opens and is_sure(moves):
                 break
@@ -5830,12 +5837,22 @@ class Guests:
         whole, text = "Sys.Modify on /", "run commands as root on {} with the monitor of {}"
         old = [node for node in self.nodes.names if self.release(node) < (9,)]
         configs = {guest["vmid"]: config for guest, config, _ in self.guests if guest["visible"]}
-        for guest in guests:
+
+        def states():
+            """Each guest as it is now, and in each pool that the account can move it into."""
+            for guest in guests if old else ():
+                yield guest, None, guest["mine"], None, ()
+                for move in self.moves(guest, guest["mine"]) if guest["visible"] else ():
+                    yield guest, move[:3], *move[3:]
+
+        for guest, move, mine, path, there in states():
             number, status, only = guest["vmid"], guest.get("status"), None
-            right = held(guest["mine"], "VM.Monitor")
-            off, power = status != "running", held(guest["mine"], "VM.PowerMgmt")
+            right = held(mine, "VM.Monitor")
+            off, power = status != "running", held(mine, "VM.PowerMgmt")
+            first = off and not power and move and held(guest["mine"], "VM.PowerMgmt")
+            power = power or first
             node = f"node {guest.get('node')}"
-            if not right or not old:
+            if not right:
                 continue
             if guest["visible"]:
                 if guest["type"] != "qemu" or guest.get("template") or guest["node"] not in old:
@@ -5850,15 +5867,21 @@ class Guests:
                     node = f"the node of guest {number}"
                     some = len(old) < len(self.nodes.names)
                     only = also(only, "if this node has version 8" if some else None)
-            needs = [whole, f"{right} on guest {number}"]
-            needs += [f"{power} on guest {number}"] if off and power else []
+            how, needs, known = text.format(node, f"guest {number}"), [whole], None
+            if move:
+                words, needed, known = move
+                start = f"start guest {number}, move it" if first else f"move guest {number}"
+                how = f"{start} {words} and {how}"
+                needs += [n if " on " in n else f"{n} on guest {number}" for n in needed]
+            for need in [right, power] if off and power else [right]:
+                needs.append(f"{need} on {path if need in there else f'guest {number}'}")
             yield way(
-                text.format(node, f"guest {number}"),
+                how,
                 *needs,
                 only=also(
-                    only,
+                    *(only, known),
                     lock_of(guest) if off and power and blocked(guest, power) else None,
-                    self.rights.unsure(f"/vms/{number}", f"guest {number}"),
+                    None if move else self.rights.unsure(f"/vms/{number}", f"guest {number}"),
                     self.off(guest),
                 ),
             )
@@ -6047,9 +6070,17 @@ class Guests:
         sees = "it can give itself the right to see "
         for name, storage in self.storages.items():
             mine = storage["rights"]
-            if "backup" not in storage["content"] or "Datastore.Allocate" in mine:
+            if "backup" not in storage["content"]:
                 continue
-            if "Permissions.Modify" in mine:
+            if "Datastore.Allocate" in mine:  # it sees all of them, but not all are its to delete
+                saved = {int(item.get("vmid") or 0) for item in storage["backups"]}
+                saved = saved if "Datastore.AllocateSpace" in mine else ()
+                self.notes += [
+                    f"it can also delete the newest backup of guest {number} in storage {name} "
+                    f"once it moves the guest into the pool {pool}"
+                    for number, pool in [one for one in moved if one[0] in saved][:SHOWN]
+                ]
+            elif "Permissions.Modify" in mine:
                 storage["unknown"].append(f"{sees}all of them")
             elif f"/storage/{name}" in self.rights.vague:
                 storage["unknown"] += self.rights.may_give(f"/storage/{name}")
