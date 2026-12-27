@@ -623,18 +623,45 @@ class FullControl(unittest.TestCase):
                 self.assertEqual(step.get("only"), want)
                 path = top if ADMIN in there else "/access"
                 self.assertEqual(step["needs"], [f"{ADMIN} on {path}"])
-            told = [text for text in report["notes"] if note in text]
+            told = [text for text in report["unknown"] if note in text]
             self.assertEqual(len(told), int(there == access != []), (there, version))
+
+    def test_leads_and_an_entry_on_the_groups(self):
+        """A lead is only one if it has the right for it now, or the right to give itself that."""
+        see, top = ["Sys.Audit", "VM.Audit"], "/access/groups"
+        note = f"it can give itself every right on {top} with {ADMIN} on /access, if it and its "
+        note += "groups have no entry there"
+        users = [{"userid": "bob@pve"}, {"userid": "eve@pve", "groups": "ops"}]
+        for version in "8.4.1", "9.1.9", "9.3.1":
+            for there, right, want in (
+                (see, [], []), (see, ["User.Modify"], ["ops"]),
+                ([ADMIN], [], ["*"]),  # it may not list them
+            ):
+                own = {f"{top}/ops": right} if right else {}
+                fake = Fake({"/access": [ADMIN], top: there, **own},
+                            {"/access": see, **({top: [ADMIN]} if there != see else {})}, answers={
+                    "/version": {"version": version}, "/nodes/one/version": {"version": version},
+                    "/access/groups": [{"groupid": "ops", "users": "eve@pve"}],
+                    "/access/users": users})
+                report = quenvelt.examine(fake, "bob@pve")
+                if any("only" not in step for step in report["full_control"]):
+                    continue
+                self.assertEqual(report["maybe"]["groups"], want, (version, there, right))
+                self.assertEqual(note in report["unknown"], there == see, (version, there, right))
+                self.assertNotIn(note, report["notes"])
+                # On 9.1.9, nobody sees the version of the package.
+                tokens = ["root@pam"] if version == "9.1.9" and there != see else []
+                self.assertEqual("root@pam" in report["maybe"]["tokens"], bool(tokens))
 
     def test_paths_where_it_may_have_an_entry(self):
         """If nobody can tell, it says so for guests, storages and all others."""
-        up = {path: [ADMIN] for path in ("/vms", "/storage", "/pool")}
+        up = {path: [ADMIN] for path in ("/vms", "/storage", "/pool", "/sdn")}
         see = ["VM.Audit", AUDIT]
         text = "it can give itself every right on {} with {} on {}, if it and its groups have no "
         text += "entry there"
         for count, more in ((quenvelt.SHOWN, ""), (quenvelt.SHOWN + 2, " and 2 more")):
             pools = [f"p{n}" for n in range(count)]
-            names = {"/vms": ["100"], "/storage": ["bk"], "/pool": pools}
+            names = {"/vms": ["100"], "/storage": ["bk"], "/pool": pools, "/sdn": ["zones"]}
             listed = {f"{path}/{name}": see for path in names for name in names[path]}
             fake = Fake({**up, **listed}, dict.fromkeys(up, see), answers={
                 "/cluster/resources": [guest(100)], "/nodes/one/qemu/100/config": {},
@@ -645,7 +672,8 @@ class FullControl(unittest.TestCase):
             self.assertIn(text.format("/storage/bk", ADMIN, "/storage"),
                           report["backups"][0]["unknown"])
             some = ", ".join(f"/pool/{name}" for name in pools[:quenvelt.SHOWN])
-            self.assertIn(text.format(some + more, ADMIN, "/pool"), report["notes"])
+            self.assertIn(text.format(some + more, ADMIN, "/pool"), report["unknown"])
+            self.assertIn(text.format("/sdn/zones", ADMIN, "/sdn"), report["notes"])
         # On /access, one of two rights is enough.
         for mine in ([ADMIN], ["Sys.Modify"], ["Sys.Modify", ADMIN]):
             fake = Fake({"/access": mine, "/access/groups/x": see}, {"/access": see})

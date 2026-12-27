@@ -6096,7 +6096,8 @@ def in_control(api, user, rights, version):
     """What full_control returns, also if the account may have an entry of its own on the groups.
 
     The server always lists this path, so it probably has none. If so, it can give itself the
-    rights there that it has on the path above.
+    rights there that it has on the path above. What may come from that has a condition, and the
+    leads leave it out: the report says elsewhere that nobody can tell.
     """
     ways, maybe = full_control(api, user, rights, version)
     top = "/access/groups"
@@ -6104,7 +6105,7 @@ def in_control(api, user, rights, version):
         return ways, maybe
     guess = Rights(api)
     guess.who, guess.unused, guess.trusts = rights.who, rights.unused, top
-    found, maybe = full_control(api, user, guess, version)
+    found, _ = full_control(api, user, guess, version)
     only, known = f"if it and its groups have no entry on {top}", {step["how"] for step in ways}
     found = [step for step in found if step["how"] not in known]
     return ways + [{**step, "only": also(only, step.get("only"))} for step in found], maybe
@@ -6170,9 +6171,13 @@ def examine(api, user):
         may = "can give itself every right" if "Permissions.Modify" in others else "has rights"
         if any(name.startswith(("VM.", "Permissions.")) for name in others):
             notes.append(f"the account {may} on all guests, but may not list them")
-    notes += rights.may_give(
-        *(path for path in rights.vague if not re.match("/(vms|storage)/", path))
-    )
+    # Those of guests and storages are in their own lists. Some of the others can lead to full
+    # control or into more guests.
+    vague = {path for path in rights.vague if not path.startswith(("/vms/", "/storage/"))}
+    leads = {path for path in vague if path.startswith(("/access/", "/pool/", "/mapping/"))}
+    leads = set() if is_sure(ways) else leads
+    unknown += rights.may_give(*leads)
+    notes += rights.may_give(*vague - leads)
     return {
         "host": api.host,
         "user": user,
