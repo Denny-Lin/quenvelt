@@ -84,6 +84,7 @@ the answer can be `MAYBE`, with the names of the groups and users that it can ta
 
 | Way | Privileges |
 |---|---|
+| give itself every right on the guest | `Permissions.Modify` on it or on `/vms` |
 | run commands or set a password with the guest agent | `VM.GuestAgent.Unrestricted`, on Proxmox VE 8 `VM.Monitor`. If the agent is off, also `VM.Config.Options` and `VM.PowerMgmt` |
 | write or read files with the guest agent, on Proxmox VE 9 | `VM.GuestAgent.FileWrite` or `VM.GuestAgent.FileRead`, and the same if the agent is off |
 | set a new password or SSH key with cloud-init | `VM.Config.Cloudinit`. Before qemu-server 9.2.11, `VM.Config.Network` is enough. If the guest has no cloud-init drive, `VM.Config.CDROM` to add one. `VM.PowerMgmt` to restart the guest, or it works after the next restart |
@@ -115,7 +116,8 @@ The last four and a restore of a container over itself also need:
 - `SDN.Use` on every network of the guest. With `VM.Config.Network` on the copy, a restore can
   also leave the network out, or on Proxmox VE 8 use another one
 - for a new guest, `VM.Allocate` and whatever opens it, on `/vms` or in a pool. `VM.PowerMgmt` to
-  start it, but not for a restore on Proxmox VE 8
+  start it, but not for a restore on Proxmox VE 8. The backup of a template of a container becomes
+  a template again, so this also needs `VM.Clone` and always `VM.PowerMgmt`
 - `Mapping.Use` on every mapped device of the guest, and for a clone also on its CPU model if the
   cluster has its own. With `VM.Config.HWType` on the copy, a restore can replace USB devices and
   the random number generator of the node
@@ -179,8 +181,16 @@ again.
 - What the backup server allows. It has permissions of its own.
 - Rights that a `NoAccess` on `/vms` or on a single VLAN takes away again. Proxmox VE does not say
   so in the permissions, and the rights of a pool then do not count.
-- What the account may still do with a guest that has an entry of its own in the permissions, after
-  it moved the guest out of its pool. The way through another pool may then be missing.
+- What the account may still do with a guest that has an entry of its own in the permissions, or
+  that it gives one, after it moved the guest out of its pool. The way through another pool may
+  then be missing.
+- All that follows from `Permissions.Modify` on `/vms` or `/access`, if it is not propagated and
+  the account has other rights further down, such as on a guest in a pool. If it has `NoAccess`
+  there, Proxmox VE does not say so, and the answer can be wrong.
+- Several of these ways one after the other, such as moving a guest into another pool and then
+  restoring a backup over it.
+- That a `NoAccess` of one of its groups hides what another of its groups may do, if it has no
+  `Sys.Audit` on `/access`. It could then leave the first group.
 - What an account can do with rights on nodes, storages and mappings, such as `Sys.Modify`,
   `Datastore.Allocate` on all of `/storage`, or `Mapping.Modify`, which can open folders of a node
   to a guest.

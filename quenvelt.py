@@ -52,6 +52,7 @@ COPIES = {"VM.Allocate", "VM.Backup", "VM.Clone", "VM.Migrate"}
 LATER = "after its next restart"
 COPIES_SNAPSHOTS = "if its storage can copy a snapshot"
 KNOWS_BACKUP = "if it knows the name of a backup"
+KNOWS_POOL = "if it knows the name of a pool"
 OVER_SSH = "if you can reach it with SSH"
 UNREAD = "if its settings, which could not be read, need no other right"
 # A file among the backups without the name of a guest. Only a right on the storage counts.
@@ -221,7 +222,11 @@ class Rights:
 
     def __init__(self, api):
         self.api = api
-        self.known = {path: set(privs) for path, privs in api.get("/access/permissions").items()}
+        own = api.get("/access/permissions")  # the value of a right says if it is propagated
+        self.stays = {
+            path for path, privs in own.items() if str(privs.get("Permissions.Modify", 1)) == "0"
+        }
+        self.known = {path: set(privs) for path, privs in own.items()}
         self.entries = dict(self.known)  # known gets more with every question
         self.inherited = {}
 
@@ -229,6 +234,12 @@ class Rights:
         if path not in self.known:
             answer = self.api.get("/access/permissions", path=path)
             self.known[path] = set(answer.get(path) or {})
+            # Whoever may change the entries above can make one that is propagated down to here.
+            above = path.rpartition("/")[0]
+            while above and above not in self.entries:
+                above = above.rpartition("/")[0]
+            if above in self.stays:
+                self.known[path].add("Permissions.Modify")
         return self.known[path]
 
     def on(self, kind, name):
@@ -350,7 +361,7 @@ def full_control(api, user, rights, version):
         if realm.get("type") == "pve" and right:
             realms[realm["realm"]] = right
 
-    strong, nothing, held_back, own = set(), set(), False, []
+    strong, nothing, held_back, own, blocked = set(), set(), False, [], False
     if sees:
         roles = {r["roleid"]: (r.get("privs") or "").split(",") for r in api.get("/access/roles")}
         for entry in acl:
@@ -361,6 +372,7 @@ def full_control(api, user, rights, version):
                 strong.add(entry["ugid"])
             if entry["type"] == "token" and entry["ugid"] == user:
                 own.append(every)
+                blocked = blocked or entry["roleid"] == "NoAccess"
             if entry["type"] == "group" and entry["roleid"] == "NoAccess":
                 nothing.add(entry["ugid"])
             # An entry of its own on a path beats those of its groups.
@@ -372,7 +384,7 @@ def full_control(api, user, rights, version):
     ways = []
     # A limited token gains from its user if it has every right itself. Its secret then does
     # what both are allowed to do.
-    stuck = held_back or (limited and sees and not any(own))
+    stuck = held_back or (limited and sees and (blocked or not any(own)))
     joins = over(me) and not stuck
     leaves = any(me in groups[name] for name in nothing)
     # A token may belong to a member of a group whose members it does not see.
@@ -784,12 +796,13 @@ class Guests:
         unseen = rights.on("/pool", "not-in-use")
         self.sees_pools = all("Pool.Audit" in mine for mine in [unseen, *self.pools.values()])
         self.new_pool = unseen if "Pool.Allocate" in unseen else None
+        self.other_pool = None if self.new_pool or "Pool.Audit" in unseen else unseen
         if self.new_pool:
             needs = ["Pool.Allocate", "VM.Allocate"]
             self.places.append(("a new guest in a new pool", unseen | others, needs, None))
-        elif "Pool.Audit" not in unseen:
-            only = "if it knows the name of a pool"
-            self.places.append(("a new guest in a pool", unseen | others, ["VM.Allocate"], only))
+        elif self.other_pool is not None:
+            place = ("a new guest in a pool", unseen | others, ["VM.Allocate"], KNOWS_POOL)
+            self.places.append(place)
 
     def find_zones(self):
         """The zone of every bridge and network that the account can use."""
@@ -1035,8 +1048,8 @@ class Guests:
         every = "Permissions.Modify" in rights
         if every:
             rights = rights | GUEST_RIGHTS
-        # On version 8, a restore may start the copy without this right.
-        starts = restored and self.version < (9,) and "VM.PowerMgmt" not in first
+        # On version 8, a restore may start the copy without this right, but not a clone of it.
+        starts = restored and self.version < (9,) and not {"VM.PowerMgmt", "VM.Clone"} & set(first)
         if starts:
             rights = rights | {"VM.PowerMgmt"}
         network = self.reach(config, rights, restored, kind)
@@ -1146,6 +1159,10 @@ class Guests:
             how = "over itself in a new pool" + (f" with a name before {home}" if home else "")
             needs = ["Pool.Allocate", "VM.Allocate"]
             places.append((how, "it in the new pool", mine | self.new_pool, needs, None, stop))
+        if self.other_pool:
+            how = "over itself in a pool" + (f" with a name before {home}" if home else "")
+            rights = mine | self.other_pool
+            places.append((how, "it in that pool", rights, ["VM.Allocate"], KNOWS_POOL, stop))
         source = ("restore its backup", [], known, {guest.get("node")}, True)
         return self.copy_ways(guest, config, [source], lambda node: places, True)
 
@@ -1478,8 +1495,10 @@ def examine(api, user):
     guests = Guests(api, nodes, rights, storages, version, notes).all()
     seen = {guest["id"] for guest in guests if guest["visible"]}
     others = rights.ask(f"/vms/{UNUSED_ID}")
-    if "VM.Audit" not in others and any(name.startswith("VM.") for name in others):
-        notes.append("the account has rights on all guests, but may not list them")
+    if "VM.Audit" not in others:
+        may = "can give itself every right" if "Permissions.Modify" in others else "has rights"
+        if any(name.startswith(("VM.", "Permissions.")) for name in others):
+            notes.append(f"the account {may} on all guests, but may not list them")
     return {
         "host": api.host,
         "user": user,
