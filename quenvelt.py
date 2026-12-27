@@ -2334,8 +2334,8 @@ def after_restart(direct, config, read_later, runs, power, sets=None):
         for step in direct(mixed):
             if rank(step) < min(map(rank, steps), default=(4, 0)) and (waits(step) or not runs):
                 how = f"withdraw its waiting change of {' and '.join(back)}, {step['how']}"
-                able = any(need.startswith("VM.Config.") for need in step["needs"])
-                needed = [*step["needs"], *([] if able else [sets])]
+                listed = any(need.startswith("VM.Config.") for need in step["needs"])
+                needed = [*step["needs"], *([] if listed else [sets])]
                 steps.append({**step, "how": how, "needs": needed})
     if not runs:
         return steps

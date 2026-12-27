@@ -4930,6 +4930,21 @@ class Waiting(unittest.TestCase):
                          [f"withdraw its waiting change of ostype, {shell}"])
         self.assertEqual(how(self.ways(mine, later, now)), [shell])
         self.assertEqual(self.ways(mine[:2], now, later), [])
+        # One change helps after the restart, and the other one is in the way of something else.
+        mine = ["VM.GuestAgent.FileRead", "VM.Config.Cloudinit", "VM.Config.CDROM"]
+        self.storage = ["Datastore.AllocateSpace"]
+        stores = [BACKUPS, {"storage": "disks", "type": "lvmthin", "content": "images"}]
+        now = {"ostype": "l26", "agent": 0, "scsi0": "disks:vm-100-disk-0"}
+        for right, again in (("VM.PowerMgmt", "restart it"),
+                             ("VM.Backup", "restart it with a backup")):
+            found = self.ways([*mine, right], now, {"ostype": "win10", "agent": 1}, stores=stores)
+            texts = how(found)
+            self.assertTrue(any(text.startswith("withdraw its waiting change of ostype, ")
+                                for text in texts), texts)
+            self.assertTrue(any(text.startswith(f"{again}, which applies its waiting changes, "
+                                                "and read any file") for text in texts), texts)
+            for step in found:
+                self.assertIsInstance(step.get("only", ""), str)
         # Not in a container, where it takes the same right as the change
         found = self.ways(["VM.Console", "VM.Config.CPU"], {"cmode": "shell"}, {"cmode": "tty"},
                           "lxc", status="stopped")
