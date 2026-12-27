@@ -105,6 +105,7 @@ DRIVES = "VM.Config.CDROM"  # to put in a CD or add a cloud-init drive
 DRIVE = r"(scsi|sata|ide|virtio)\d+"  # the settings of a virtual machine for its disks and CDs
 COPIES_SNAPSHOTS = "if its storage can copy a snapshot"
 KNOWS_BACKUP = "if it knows the name of a backup"
+KNOWS_OTHER = "if it knows the name of another backup"
 KNOWS_POOL = "if it knows the name of a pool"
 # Who has this right on such a path may give others what it has there itself, or take it away.
 DELEGATES = {
@@ -116,11 +117,13 @@ DELEGATES = {
 REALM = re.compile(r"[A-Za-z][A-Za-z0-9.\-_]{1,31}")
 HIDDEN = "not-listed"  # the name for a zone that the account may not list
 BRIDGE = "if {} {} of the node and not a network of a zone"
+WAITS = "if no change of the network {} waits to be applied"
 STILL = "if the {} is still there"  # when only a permission names it
 NO_DENIAL = "if no entry on /vms takes its rights away"
 DENYING_POOL = "if {} is in no pool that takes these rights away"
 UNUSED = f"unused-{random.randrange(10**12)}"  # a name that no pool has
 OVER_SSH = "if you can reach it with SSH"
+NO_SECOND_FACTOR = "if this user has no second factor"
 UNSEEN = "its settings could not be read"
 BLIND = "the account may copy or move it, but not read its settings"
 LATER_UNREAD = "changes that wait for the next restart could not be read"
@@ -805,7 +808,7 @@ def trouble(step):
         return 3
     if on_others(only):
         return 2
-    return int(KNOWS_BACKUP in only or KNOWS_POOL in only)
+    return int(any(name in only for name in (KNOWS_BACKUP, KNOWS_OTHER, KNOWS_POOL)))
 
 
 def on_others(only):
@@ -821,8 +824,8 @@ def rank(step):
 
 
 def is_sure(ways):
-    """True if one of these ways needs nobody else to do something first."""
-    return any(trouble(step) < 2 for step in ways)
+    """True if one of these ways has no condition."""
+    return any(rank(step) == (0, 0) for step in ways)
 
 
 def best(ways):
@@ -864,11 +867,13 @@ class Passwords:
         self.strict = {realm["realm"] for realm in realms if realm.get("tfa")}
 
     def has_second_factor(self, user):
-        """If the server lists one. It lists those of users that the account may change or see."""
+        """If the server lists one, None if it does not answer. It lists those of users that the
+        account may change or see.
+        """
         try:
             listed = self.api.get("/access/tfa")
         except Refused:
-            listed = []
+            return None
         return any(entry["userid"] == user and entry.get("entries") for entry in listed)
 
     def new(self, user, off=None):
@@ -880,7 +885,10 @@ class Passwords:
         if realm in self.strict:
             off = also(off, f"if it gets past the second factor that the realm {realm} asks for")
         # The privilege for the password is enough to remove a second factor.
-        if self.has_second_factor(user):
+        has = self.has_second_factor(user)
+        if has is None:
+            off = also(off, NO_SECOND_FACTOR)
+        if has:
             return f"remove the second factor of {user} and set a new password for this user", off
         return f"set a new password for {user}", off
 
@@ -914,9 +922,10 @@ class Passwords:
         removes if the account may remove it.
         """
         realm = user.rpartition("@")[2]
-        only = None if sees else "if this user has no second factor"
+        has = self.has_second_factor(user)
+        only = None if sees and has is not None else NO_SECOND_FACTOR
         first = f"send the logins of the realm {realm} to an {self.SERVERS[self.kinds[realm]]}"
-        if self.has_second_factor(user):
+        if has:
             only = None if removes else "if it gets past the second factor of this user"
             first = f"remove the second factor of {user}, {first}" if removes else first
         if realm in self.strict:  # this is a setting of the realm as well
@@ -1166,7 +1175,8 @@ def full_control(api, user, rights, version):
 # was since it changed the roles.
 State = collections.namedtuple("State", "world who no_password did needs only since")
 TRIES = 600  # how many changes it tries
-RESULTS = 20  # and for how many of the results it looks at all guests and backups
+RESULTS = 200  # and for how many of the results it looks at all guests and backups
+SHOWN = 5  # how many changes it describes that give rights on something it may not list now
 
 
 def named(what, names):
@@ -1579,7 +1589,7 @@ def too_late(error):
 
 def read_storages(nodes, rights, notes):
     """All storages the account can see, with the backups and CDs it may read."""
-    storages, unread = {}, {}
+    storages, unread, down = {}, {}, {}
     for node in nodes.names:
         try:
             entries = nodes.get(node, "/storage")
@@ -1605,8 +1615,7 @@ def read_storages(nodes, rights, notes):
             if not int(entry.get("enabled", 1)):
                 continue
             if not int(entry.get("active", 1)):
-                if storage["content"] & {"backup", "iso"}:
-                    storage["unknown"].append(f"it does not work on {node}")
+                down.setdefault(name, []).append(node)
                 continue
             storage["nodes"].add(node)
             shared = storage["shared"]
@@ -1632,6 +1641,14 @@ def read_storages(nodes, rights, notes):
                 # The CD with Windows drivers does not start.
                 elif any("virtio-win" not in str(item.get("volid")) for item in items):
                     storage["cds"].add(None if shared else node)
+    for name, there in down.items():
+        storage, where = storages[name], one_of(there).replace("one of ", "")
+        if "backup" in storage["content"] and not (storage["shared"] and storage["nodes"]):
+            storage["unknown"].append(f"it does not work on {' and '.join(there)}")
+        notes.append(
+            f"storage {name} does not work on {where} now. What the account can do there once it "
+            "works again is missing here"
+        )
     for (name, _, content), error in unread.items():
         if content == "backup":
             storages[name]["unknown"].append(f"it was not read {error}")
@@ -2068,18 +2085,21 @@ class Guests:
         try:
             self.replicated = {str(job["guest"]) for job in api.get("/cluster/replication")}
         except Refused:
-            self.replicated = set()
+            self.replicated = None
         # A new guest gets the rights of /vms, and those of the pool that it is made in.
         others = rights.below("/vms")
         self.places = [Place("as a new guest", "a new guest", others, ["VM.Allocate"], None, False,
                              others)]
         pools = {path for path in rights.entries if path.startswith("/pool/")}
+        self.old_pools = ()  # those that only a permission names, if nobody could read the list
         try:
             listed = {f"/pool/{pool['poolid']}" for pool in api.get("/pools")}
             # The list has every pool that it may see, so an entry for another one is a mistake.
             pools = listed | {path for path in pools if "Pool.Audit" not in rights.entries[path]}
-        except Refused:
-            pass
+        except Refused as error:
+            if error.status != 403:
+                self.old_pools = {path[len("/pool/") :] for path in pools}
+                self.notes.append(f"the pools could not be read: {error}")
         self.pools = {path[len("/pool/") :]: rights.ask(path) for path in sorted(pools)}
         # An entry on /vms can take away what a pool gives, and not every account sees that.
         unsure = rights.world is None and not others and not self.shows_pool_rights()
@@ -2095,7 +2115,7 @@ class Guests:
                 )
 
         for name, mine in self.pools.items():
-            add(mine, name, f"the pool {name}")
+            add(mine, name, f"the pool {name}", known=self.old_pool(name))
         # What it may do in a pool that it makes, or that the server does not list for it
         unseen = rights.below("/pool")
         self.sees_pools = all("Pool.Audit" in mine for mine in [unseen, *self.pools.values()])
@@ -2105,6 +2125,7 @@ class Guests:
             add(unseen, None, "a new pool", "Pool.Allocate")
         elif self.other_pool is not None:
             add(unseen, None, "a pool", known=KNOWS_POOL)
+        self.unclear = set()  # the numbers for which the server did not say if there is a guest
         self.numbers = self.free_numbers()
 
     def free_numbers(self):
@@ -2123,6 +2144,10 @@ class Guests:
                     )
         return list(found.values())
 
+    def old_pool(self, name):
+        """The condition for a way through this pool, if nobody knows whether it still exists."""
+        return STILL.format(f"pool {name}") if name in self.old_pools else None
+
     def shows_pool_rights(self):
         """Does a guest in a pool have the rights of this pool, so that nothing denies them?"""
         for guest in self.api.get("/cluster/resources", type="vm"):
@@ -2133,12 +2158,16 @@ class Guests:
 
     def find_zones(self):
         """The zone of every bridge and network that the account can use."""
-        lists = []
+        lists, failed, unsure = [], [], set()
         for when in ({}, {"running": 1}):
+            nets = []
             try:
                 nets = self.api.get("/cluster/sdn/vnets", **when)
-            except Refused:
-                nets = []
+            except Refused as error:
+                if error.status != 501:  # version 8 can be without any of this
+                    failed.append(len(lists))
+                    why = f"the networks of the zones could not be read: {error}"
+                    self.notes += [why] if why not in self.notes else []
             lists.append({net["vnet"]: net["zone"] for net in nets})
         soon, now = lists
         zones = {**dict.fromkeys(now, "localnetwork"), **soon}
@@ -2164,32 +2193,48 @@ class Guests:
                 elif name not in now:
                     # It may use this network, but not list it, and so not look up its zone.
                     others = [parts[3] for parts in known if parts[4:5] in ([], [name])]
-                    for zone in [zone for zone in others if zone != "localnetwork"] + [HIDDEN]:
+                    others = [zone for zone in others if zone != "localnetwork"]
+                    if 1 in failed:  # nothing says which one it is
+                        unsure.add(name)
+                        zones.setdefault(name, HIDDEN)
+                        continue
+                    for zone in [*others, HIDDEN]:
                         mine = self.rights.ask(f"/sdn/zones/{zone}/{name}")
                         if "SDN.Use" in mine and not mine & {"SDN.Audit", "SDN.Allocate"}:
                             now[name] = zone
                             if name not in soon:
                                 zones[name] = zone
-                                waits = f"if no change of the network {name} waits to be applied"
-                                self.sites[name] = [
-                                    dict.fromkeys((zone, HIDDEN, "localnetwork"), waits)
-                                ]
+                                spots = (zone, HIDDEN, "localnetwork")
+                                self.sites[name] = [dict.fromkeys(spots, WAITS.format(name))]
                             break
-        for name in {*soon, *now}:
+        unsure |= self.entered if 1 in failed else set()
+        for name in {*soon, *now, *unsure, *([*self.bridges, *self.entered] if failed else ())}:
             gone = {
                 "localnetwork": f"if the network {name} is about to be deleted, and not moved to a "
                 "zone that it may not list",
                 HIDDEN: f"if the network {name} is about to be moved, and not deleted",
             }
-            if self.lists_every(name):
+            if self.lists_every(name) and not failed:
                 gone = {"localnetwork": None}
             elif name in self.bridges:  # there may be such a network in a zone of other nodes
                 self.bridges[name] = set()
-            bridge = BRIDGE.format(name, "is a bridge")
-            self.sites[name] = [
-                {soon[name]: None} if name in soon else self.sites.get(name, [gone])[0],
-                {now[name]: None} if name in now else {"localnetwork": bridge},
-            ]
+            here = {"localnetwork": BRIDGE.format(name, "is a bridge")}
+            if name in self.entered:
+                here = gone = {zones[name]: None}
+            if name in now:
+                here = {now[name]: None}
+            there = {soon[name]: None} if name in soon else self.sites.get(name, [gone])[0]
+            if failed:  # it can be in any zone then
+                listed = {parts[3] for parts in known if parts[4:5] in ([], [name])}
+                listed = sorted(listed - {"localnetwork"})
+                every = {zone: f"if the network {name} is in the zone {zone}" for zone in listed}
+                every[HIDDEN] = f"if the network {name} is in {'another' if listed else 'a'} zone"
+                if 1 in failed:
+                    first = {soon[name]: WAITS.format(name)} if name in soon else {}
+                    here = {**first, **every, **({} if name in unsure else here), **first}
+                if 0 in failed:
+                    there = dict.fromkeys((*here, *every, "localnetwork"), WAITS.format(name))
+            self.sites[name] = [there, here]
         return zones
 
     def lists_every(self, name):
@@ -2317,7 +2362,7 @@ class Guests:
         if config is None:
             return [], [], None  # UNREAD says that something may be missing
         needs, denied = self.connected(config, kind, asked or node)
-        names = sorted({name for name, *_ in networks(config)} & self.entered) if restored else ()
+        names = sorted({name for name, *_ in networks(config)} & self.entered)
         gone = [STILL.format(f"network {name}") for name in names]
         unsure = also(*gone, self.unlisted(config, node if new else None), denied)
         if needs is None or (unsure and restored):  # better another network, or none
@@ -2518,10 +2563,13 @@ class Guests:
         listed.sort(key=lambda entry: -int(entry.get("snaptime") or 0))
         read = 0
         for entry in listed[: OLDER + 1]:
-            if self.older >= OLDER_IN_ALL:
-                break
-            read, self.older = read + 1, self.older + 1
             only, name = source.only, entry["name"]
+            key = guest["node"], guest["vmid"], name
+            if key not in self.read:
+                if self.older >= OLDER_IN_ALL:
+                    break
+                self.read[key], self.older = None, self.older + 1
+            read += 1
             try:
                 saved = self.nodes.get(guest["node"], f"{path}/{quote(name)}/config")
             except (Refused, NoAnswer) as error:
@@ -2756,13 +2804,14 @@ class Guests:
             chosen = [(source, config, None)]
         else:
             lost.insert(0, "everything newer than the backup")
-            # Nobody asks for a right on the backup of the same guest.
-            chosen = [(Source(RESTORE, [], KNOWS_BACKUP, {node}, True), config, None)]
-            for source in self.sources(guest, config, mine):
-                if source.storage and node in source.nodes:
-                    chosen = self.candidates(guest, source._replace(nodes={node}), config)
-                    break
-        console = "VM.Console" in mine
+            sources = [source for source in self.sources(guest, config, mine) if source.storage]
+            chosen = [
+                found
+                for source in self.of_itself(guest, sources)
+                if source.nodes
+                for found in self.candidates(guest, source, config)
+            ]
+        console, ways = "VM.Console" in mine, []
         for (how, more, known, *_), saved, _ in chosen:
             needs = [right, "VM.PowerMgmt", *(["VM.Console"] if console else [])]
             if has_folder(saved):
@@ -2780,8 +2829,8 @@ class Guests:
                 how += f", which deletes {' and '.join(gone)}"
             only = also(unsure, known, version.since(sets), None if console else OVER_SSH)
             only = also(only, lock_of(guest))
-            return [way(how, *needs, *change, *more, disk, *nets, only=only)]
-        return []
+            ways.append(way(how, *needs, *change, *more, disk, *nets, only=only))
+        return best(ways)
 
     def pool_ways(self, guest, config, sources, mine):
         """Restore a backup over the same guest, which puts it into a pool of the account.
@@ -2809,6 +2858,7 @@ class Guests:
         def place(title, name, there, pool, needs, known=None):
             """The guest in another pool. During the restore, the rights in the old one count."""
             rights = self.rights.in_pool(there, pool, guest)
+            known = also(known, self.old_pool(pool))
             return Place(title, name, rights, needs, known, False, mine | there)
 
         pools = [
@@ -2867,10 +2917,10 @@ class Guests:
     def of_itself(self, guest, sources):
         """Where a backup can come from that goes back over the guest. It stays on its node."""
         node, there = guest.get("node"), self.elsewhere(guest)
-        if not any(source.storage and node in source.nodes for source in sources):
-            # Nobody asks for a right on the backup of the same guest.
-            sources = [*sources, Source(RESTORE, [], KNOWS_BACKUP, {node}, True)]
-        for source in sources:
+        sees = any(source.storage and node in source.nodes for source in sources)
+        # Nobody asks for a right on the backup of the same guest.
+        name = KNOWS_OTHER if sees else KNOWS_BACKUP
+        for source in [*sources, Source(RESTORE, [], name, {node}, True)]:
             yield source._replace(only=also(source.only, there), nodes=source.nodes & {node})
 
     @staticmethod
@@ -2888,7 +2938,7 @@ class Guests:
         kind, number, version = guest["type"], str(guest["vmid"]), self.release(guest["node"])
         if "VM.Migrate" not in mine or config is None or "parent" in config:
             return []
-        if guest.get("template") or guest.get("hastate") or number in self.replicated:
+        if guest.get("template") or guest.get("hastate") or number in (self.replicated or ()):
             return []
         needs, more, only = ["VM.Migrate"], [], None
         for name, value in config.items():
@@ -2921,7 +2971,8 @@ class Guests:
         how = "migrate it to a Proxmox VE that you control"
         if guest.get("status") == "running":
             how += ", which stops it here,"
-        only = also("if the node can connect to that one", only, lock_of(guest))
+        copied = "if it is not replicated to another node" if self.replicated is None else None
+        only = also("if the node can connect to that one", only, copied, lock_of(guest))
         return [way(how + " and open it there", *needs, *more, only=only, copy=True)]
 
     def move_ways(self, guest, config, mine):
@@ -2952,7 +3003,8 @@ class Guests:
                 pool = f"the pool {name}" if name else "a new pool"
                 how = f"move it into {pool} and {step['how']}"
                 copy = step.get("copy", False)
-                moves.append(way(how, *needed, only=also(only, step.get("only")), copy=copy))
+                known = also(only, self.old_pool(name), step.get("only"))
+                moves.append(way(how, *needed, only=known, copy=copy))
                 if "only" not in moves[-1]:
                     break
         return best(moves)
@@ -3063,10 +3115,10 @@ class Guests:
             lambda: self.copy_ways(guest, saved, restores, others, True),
             lambda: self.no_template(guest, config, mine, direct),
         ):
-            least = min(map(trouble, ways), default=4)
-            if moved or not least:
+            least = min(map(rank, ways), default=(4, 0))
+            if moved or least == (0, 0):
                 break
-            ways += [step for step in more() if trouble(step) < least]
+            ways += [step for step in more() if rank(step) < least]
         looks = [name for name in ("Sys.Audit", "Sys.Modify") if name in mine]
         if running and kind == "qemu" and not ways and looks and version >= (9,):
             if "Sys.Modify" in self.rights.ask("/"):
@@ -3172,6 +3224,10 @@ class Guests:
         try:
             self.api.get("/cluster/nextid", vmid=number)
         except Refused as error:
+            if error.status != 400:  # this says nothing about the number
+                self.unclear.add(int(number))
+                note = f"the server did not say which numbers belong to a guest: {error}"
+                self.notes += [note] if note not in self.notes else []
             return error.body or str(error)
         return None
 
@@ -3550,13 +3606,13 @@ class Guests:
                 guest.update(status="deleted")
             entries.append((guest, [], disks))
         for guest, ways, disks in entries:
-            least = min(map(trouble, ways), default=4)
-            if least:
+            least = min(map(rank, ways), default=(4, 0))
+            if least > (0, 0):
                 config = configs.get(guest["vmid"])
                 more = self.nodes.either(
                     lambda: self.disk_ways(guest, disks, machines, config, owners)
                 )
-                ways += [step for step in more if trouble(step) < least]
+                ways += [step for step in more if rank(step) < least]
         self.open_disks(
             [
                 (guest, disks if min(map(trouble, ways), default=4) > 2 else ())
@@ -3696,6 +3752,44 @@ class Guests:
                             ),
                         )
 
+    def unlisted_backups(self):
+        """Say which backups it may not list now, but once it has given itself another right."""
+        every = self.rights.below("/vms")
+        whose, moved = [], []
+        for guest, _ in self.found:
+            number, home, mine = guest["vmid"], guest.get("pool"), guest["mine"]
+            if "VM.Backup" in mine:
+                continue
+            if "Permissions.Modify" in mine:
+                whose.append(str(number))
+            elif held(mine, "VM.Allocate") and (not home or self.may_fill(home)):
+                for name, there in self.pools.items():
+                    if name != home and self.may_fill(name):
+                        if held(self.rights.in_pool(there, name, guest), "VM.Backup"):
+                            moved.append((number, name))
+                            break
+        if "Permissions.Modify" in every and "VM.Backup" not in every:
+            whose = ["any guest"]
+        elif whose:
+            whose = [f"guest{'s' if len(whose) > 1 else ''} {', '.join(whose)}"]
+        sees = "it can give itself the right to see "
+        for name, storage in self.storages.items():
+            mine = storage["rights"]
+            if "backup" not in storage["content"] or "Datastore.Allocate" in mine:
+                continue
+            if "Permissions.Modify" in mine:
+                storage["unknown"].append(f"{sees}all of them")
+            elif "Datastore.AllocateSpace" in mine:
+                storage["unknown"] += [f"{sees}those of {words}" for words in whose]
+                storage["unknown"] += [
+                    f"it sees those of guest {number} once it moves it into the pool {pool}"
+                    for number, pool in moved[:SHOWN]
+                ]
+
+    def may_fill(self, pool):
+        """May it put something into this pool, and take it out again?"""
+        return held(self.rights.ask(f"/pool/{pool}"), "Pool.Allocate")
+
     def look(self):
         """Every guest that it finds, and its settings if it may read them."""
         for guest in self.find():
@@ -3772,6 +3866,10 @@ class Guests:
             ways = self.nodes.either(lambda: self.ways(guest, config, mine))
             found.append((guest, ways))
         self.all_disks(guests, found)
+        for guest, ways in found:
+            if not guest["visible"] and int(guest["vmid"]) in self.unclear:
+                still = STILL.format(f"guest {guest['vmid']}")
+                ways[:] = [{**step, "only": also(still, step.get("only"))} for step in ways]
         self.found = found
         return [
             {
@@ -3954,11 +4052,18 @@ def held_back(rights):
             )
 
 
-def gains(rights, later, storages, guests):
+def gains(rights, later, storages, before):
     """What the account gets rights on after some changes, but cannot list yet, in words.
 
-    guests has the numbers of those that it knows.
+    before is what it has found now.
     """
+    guests = [guest["vmid"] for guest, _ in before.looked]
+
+    def exists(path):
+        """A permission can also be left over from a guest."""
+        found = re.fullmatch(r"/vms/(\d+)", path)
+        return not found or not before.is_free(int(found[1]))
+
     pools = {path for path in later.entries if path.startswith("/pool/")}
     hidden = {path for path in pools if path[len("/pool/") :] not in rights.world.names}
     for path, words, names, listing in (
@@ -3972,6 +4077,14 @@ def gains(rights, later, storages, guests):
         old, new = ask(rights, path), ask(later, path)
         if not old & listing and any(name.startswith(names) for name in new - old):
             yield words
+            continue
+        single = (f"{path}/", "guest" if path == "/vms" else "storage")
+        for path in sorted(later.entries) if path not in hidden else ():
+            name = path[len(single[0]) :] if path.startswith(single[0]) else None
+            # A guest that it knows is looked at in this state.
+            if name and name not in storages and name not in map(str, guests):
+                if later.entries[path] - rights.ask(path) - {"VM.Audit"} and exists(path):
+                    yield f"{single[1]} {name}"
     if any(name.startswith(("VM.", "Permissions.")) for name in later.below("/vms")):
         for name in rights.world.hidden(rights.who):
             was, still = (some.world.is_denied(some.who, name) for some in (rights, later))
@@ -3999,8 +4112,13 @@ def follow(guests, states, nodes, storages, before, notes):
     ways to become root on a node.
     """
     entries, better, missing, chosen = {}, {}, {}, {}
+
+    def key_of(entry):
+        """Backups of both kinds can be left of a number."""
+        return entry["id"], entry["status"] == "deleted" and entry["type"]
+
     for entry in guests:
-        entries[entry["id"], entry["status"] == "deleted"] = entry
+        entries[key_of(entry)] = entry
     known = set(notes)
 
     def add(found, state, into):
@@ -4012,8 +4130,7 @@ def follow(guests, states, nodes, storages, before, notes):
 
     unlisted, roots = {}, []
     for state, now in states:
-        numbers = [guest["vmid"] for guest, _ in before.looked]
-        for words in gains(before.rights, now, storages, numbers):
+        for words in gains(before.rights, now, storages, before):
             unlisted.setdefault(words, Climb.before(state))
         theirs, unsure = {}, []
         for name, storage in storages.items():
@@ -4027,23 +4144,33 @@ def follow(guests, states, nodes, storages, before, notes):
         listed = after.all(before)
         roots += [Climb.told(state, step) for step in after.node_ways()]
         for entry in listed:
-            key = entry["id"], entry["status"] == "deleted"
+            key = key_of(entry)
             mine = [*entries.get(key, {"ways": []})["ways"], *better.get(key, ())]
             only = now.unsure(f"/vms/{entry['id']}")
             for step in best(entry["ways"]):
                 step = Climb.told(state, {**step, "only": also(only, step.get("only"))})
                 if rank(step) < min(map(rank, mine), default=(4, 0)):
                     better[key], chosen[key] = [step], state
-                    missing[key] = {}  # what other changes could do matters less now
                     entries.setdefault(key, {**entry, "ways": [], "unknown": []})
             if key in entries:
                 add(set(entry["unknown"]) - set(entries[key]["unknown"]), state,
                     missing.setdefault(key, {}))
         add(more, state, missing.setdefault(None, {}))
     notes += [text for _, text in missing.pop(None, {}).values()]
+    told, dids = {f"guest {number}" for number, _ in better}, {}
     for words, did in unlisted.items():
+        if words not in told:
+            dids.setdefault(did, []).append(words)
+    for did, words in list(dids.items())[:SHOWN]:
         notes.append(
-            f"it gets rights on {words}, which it may not list now, if it does this first: {did}"
+            f"it gets rights on {' and '.join(words)}, which it may not list now, if it does "
+            f"this first: {did}"
+        )
+    more = sorted({what for words in list(dids.values())[SHOWN:] for what in words})
+    if more:
+        notes.append(
+            f"other changes of this kind give it rights on more that it may not list now: "
+            f"{', '.join(more)}"
         )
     for key, entry in entries.items():
         entry["ways"] += better.get(key, ())
@@ -4071,13 +4198,13 @@ def examine(api, user):
         if old:
             only = f"if you connect to node {old[0]}, which is older"
             found, others = full_control(api, user, rights, nodes.release(old[0]))
-            if found:
-                ways, maybe = [{**w, "only": also(only, w.get("only"))} for w in found], others
+            ways = [{**step, "only": also(only, step.get("only"))} for step in found]
+            maybe = {**others, "only": only}
         elif unsure and version.has(FOREIGN_TOKENS_REFUSED):
             only = f"if you connect to {one_of(unsure)} and it has {OLD_PACKAGE}"
             others = full_control(api, user, rights, nodes.release(unsure[0]))[1]
             if others["tokens"]:
-                maybe.update(tokens=others["tokens"], nodes=unsure)
+                maybe.update(tokens=others["tokens"], only=only)
     if all("only" in step for step in ways):
         found, states, unknown = climb(api, user, rights, version, only)
         if any(maybe.values()) and not (states or held(rights.ask("/access"), "Sys.Modify")):
@@ -4088,9 +4215,17 @@ def examine(api, user):
     hidden_storages(rights, storages, notes)
     finder = Guests(api, nodes, rights, storages, notes)
     guests = finder.all()
+    finder.unlisted_backups()
     seen = {guest["id"] for guest in guests if guest["visible"]}
     states = [(state, rights_in(api, state.world, state.who, rights)) for state in states]
     guests, roots = follow(guests, states, nodes, storages, finder, notes)
+    wrong = sorted(rights.world.wrong) if rights.world else []  # what it could do there is missing
+    if wrong and not is_sure(ways):
+        more = f" and {len(wrong) - SHOWN} more" if len(wrong) > SHOWN else ""
+        unknown.append(
+            "the permissions that it can see do not explain its rights on "
+            f"{', '.join(wrong[:SHOWN])}{more}"
+        )
     for find in (finder.node_ways, lambda: best(roots)):
         least = min(map(rank, ways), default=(4, 0))
         ways += [step for step in find() if rank(step) < least] if least > (0, 0) else []
@@ -4200,14 +4335,11 @@ def show(report):
         lines.append("      but may not see what they are allowed to do")
     if maybe["tokens"]:
         lines.append(f"  - can make an API token for these users: {names(maybe['tokens'])}")
-        only = f"with {OLD_PACKAGE}"
-        if maybe.get("nodes"):
-            only = f"if you connect to {one_of(maybe['nodes'])} and it has {OLD_PACKAGE}"
-        lines.append(f"      but only {only}")
+        lines.append(f"      but only {maybe.get('only') or f'with {OLD_PACKAGE}'}")
     lines += [f"  - {what}" for what in unknown]
     lines.append("")
 
-    guests = report["guests"]
+    guests, least = report["guests"], "at least " if unknown else ""
     if is_sure(control):
         lines.append("Guests and backups: all of them, because of the full control above")
         lines.append("Without it:")
@@ -4215,7 +4347,7 @@ def show(report):
     readable = [g for g in guests if g["ways"] and g not in taken]
     for title, found in (("take over", taken), ("only read from", readable)):
         if title == "take over" or found:
-            lines.append(f"Guests it can {title}: {len(found)} of {len(guests)}")
+            lines.append(f"Guests it can {title}: {least}{len(found)} of {len(guests)}")
         same = {}
         for guest in found:
             same.setdefault(json.dumps(guest["ways"]), []).append(guest)
@@ -4234,7 +4366,7 @@ def show(report):
     lines.append("")
 
     backups = report["backups"]
-    least = "at least " if any(entry["unknown"] for entry in backups) else ""
+    least = "at least " if unknown or any(entry["unknown"] for entry in backups) else ""
     more = sum(entry.get("maybe", 0) for entry in backups)
     lines.append(
         f"Backups it can delete: {least}{sum(b['deletable'] for b in backups)}"
