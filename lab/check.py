@@ -478,10 +478,11 @@ def container_shell():
     same("container: changes the console", c("PUT", base + "/config", cmode="shell")[0], 200)
     same("container: not before the restart", "uid=0" in c.shell(base, [("id; hostname\n", 5)]), False)
     same("container: may not restart it", c("POST", base + "/status/reboot")[0], 403)
-    same("container: still not claimed as open", has(look(*me), 200, "open its console"), False)
+    waits = [(w["how"], w.get("only")) for w in look(*me)["guests"][0]["ways"]]
+    same("container: still not claimed as open", waits, [("open its console, which is a root shell", "after its next restart")])
     role("CtOps", "VM.Audit VM.Console VM.Config.Options VM.PowerMgmt")
     node("pveum acl modify /vms/200 --users ctops@pve --roles CtOps")
-    same("container: with a restart", ways(look(*me), 200), ["switch its console to a root shell and restart it"])
+    same("container: with a restart", ways(look(*me), 200), ["restart it, which applies its waiting changes, and open its console, which is a root shell"])
     same("container: stops", c.task("POST", base + "/status/stop"), "OK")
     same("container: starts", c.task("POST", base + "/status/start"), "OK")
     shown = c.shell(base, [("id; hostname\n", 5)])
@@ -704,7 +705,7 @@ def copier():
     role("Maker3", "VM.Audit VM.Allocate VM.PowerMgmt VM.Console VM.Config.Network VM.Config.Options")
     node("pveum acl modify /vms --users copier@pve --roles Maker3; pveum acl modify /sdn/zones/localnetwork/vmbr9 --users copier@pve --roles PVESDNUser")
     step = next(g["ways"] for g in look(*me)["guests"] if g["id"] == 200)
-    same("copier 2: claims it", [(w["how"], w.get("only")) for w in step], [(COPY, None)])
+    same("copier 2: claims it", [(w["how"], w.get("only")) for w in step], [(COPY, "if the network vmbr9 is still there")])
     again["net0"] = "name=eth0,bridge=vmbr9"
     same("copier 2: restores", c.task("POST", "/nodes/pve/lxc", vmid=900, **again), "OK")
     same("copier 2: switches the console", c("PUT", "/nodes/pve/lxc/900/config", cmode="shell")[0], 200)
@@ -797,12 +798,12 @@ MENU = "restart it and start a root shell from its boot menu"
 KEYS = "press Ctrl+Alt+Del on its console and start a root shell from its boot menu"
 
 
-def menu_shell(what, c, base, restart):
+def menu_shell(what, c, base, restart, keys=30):
     """Restart the guest, stop its boot loader with a key and start a shell."""
     shown = ""
     for attempt in range(4):
         restart()
-        for _ in range(30 + 20 * attempt):  # a key in time stops the boot loader
+        for _ in range(keys + 20 * attempt):  # a key in time stops the boot loader
             c("PUT", base + "/sendkey", key="esc")
             time.sleep(0.2)
         shown = c.shell(base, [("\x15", 1), ("virt init=/bin/sh\r", 90), ("\r", 3), ("id; grep ^root: /etc/shadow\r", 8)])
@@ -839,13 +840,13 @@ def boot_menu():
         shown, end = "", time.time() + 400
         while "login:" not in shown and time.time() < end:
             shown = c.shell(base, [("\n", 10)])
-        up = int(node("cat /var/run/qemu-server/101.pid"))
+        started.append(int(node("cat /var/run/qemu-server/101.pid")))
         same("console alone: presses the keys", c("PUT", base + "/sendkey", key="ctrl-alt-delete")[0], 200)
-        shown = c.shell(base, [("", 12)])
-        print(shown[-600:])
-        same("console alone: the same process still runs", int(node("cat /var/run/qemu-server/101.pid")), up)
 
-    menu_shell("console alone", c, base, press)
+    # Nothing may come between these keys and the next ones: the menu only waits for some seconds.
+    started = []
+    menu_shell("console alone", c, base, press, keys=90)
+    same("console alone: the same process still runs", int(node("cat /var/run/qemu-server/101.pid")), started[-1])
     node("qm stop 101")
 
 
@@ -1894,6 +1895,40 @@ def customer_without_new_guests():
     node("pvesh set /pools --poolid user2 --vms 101 --storage nightly,disks,local --delete 1; pvesh delete /pools --poolid user2", check=False)
 
 
+def hotplug_switched_off():
+    """A guest that runs only sees a new disk at once with hotplug of disks."""
+    node("qm create 353 --memory 64 --scsi0 disks:1; qm set 100 --hotplug 0")
+    settle()
+    disk = node("qm config 353 | awk '/^scsi0:/{print $2}'").strip().split(",")[0]
+    base, how = "/nodes/pve/qemu/100/config", "attach its disk to guest 100{} and open it there"
+    role("Own", "VM.Audit VM.Config.Disk")
+    role("Plug", f"VM.Audit VM.Config.Disk {AGENT}")
+    me = user("plugger", ("/vms/353", "Own"), ("/vms/100", "Plug"), ("/storage", "PVEAuditor"))
+    c = Client(*me)
+
+    def sees():
+        time.sleep(5)
+        return len(re.findall(r"\bsd[a-z]", node("qm guest exec 100 -- ls /sys/block"))) - before
+
+    before = 0
+    before = sees()
+    r = look(*me)
+    same("hotplug: off: claimed", ways(r, 353), [how.format("")])
+    same("hotplug: off: with the next start", "once somebody restarts guest 100" in conditions(r, 353), True)
+    same("hotplug: off: takes the disk", c("PUT", base, scsi5=disk)[0], 200)
+    same("hotplug: off: does not see it", bool(sees()), False)
+    same("hotplug: may not switch it on", c("PUT", base, hotplug="disk")[0], 403)
+    node("qm set 100 --revert scsi5", check=False)
+    role("Plug", f"VM.Audit VM.Config.Disk VM.Config.HWType {AGENT}")
+    r = look(*me)
+    same("hotplug: on again: claimed", ways(r, 353), [how.format(" with hotplug=disk")])
+    same("hotplug: on again: switches it on", c("PUT", base, hotplug="disk")[0], 200)
+    same("hotplug: on again: takes the disk", c("PUT", base, scsi5=disk)[0], 200)
+    same("hotplug: on again: sees it", bool(sees()), True)
+    print(node("qm config 100; qm guest exec 100 -- ls /sys/block", check=False)[-900:])
+    node("pveum user delete plugger@pve; qm set 100 --delete scsi5; sed -i '/^unused/d' /etc/pve/qemu-server/100.conf; qm set 100 --delete hotplug; qm destroy 353", check=False)
+
+
 def commvault():
     """What the manual of a backup product asks for to restore guests."""
     role("Restore", "Datastore.Audit Datastore.Allocate Datastore.AllocateSpace SDN.Use Sys.Audit VM.Allocate VM.Audit VM.Config.CDROM "
@@ -2676,7 +2711,7 @@ def folder_with_a_new_guest():
     role("NewCd", "VM.Allocate VM.PowerMgmt VM.Audit VM.Config.Disk VM.Config.CDROM" + more)
     role("NewDisk", "VM.Allocate VM.PowerMgmt VM.Audit VM.Config.Disk" + more)
     role("NewConsole", "VM.Allocate VM.PowerMgmt VM.Audit VM.Config.Disk VM.Config.CDROM VM.Console" + more)
-    new, hidden = share.format("a new guest" + size), "if no entry on /vms takes its rights away"
+    new, hidden = share.format("a new guest in the pool farm" + size), "if no entry on /vms takes its rights away"
     same("folder: makes the mapping", node("pvesh create /cluster/mapping/dir --id lab4 --map node=pve,path=/etc && echo done").strip().endswith("done"), True)
     for what, rights, files, given, only in (
         ("own CD", "NewCd", "Files", {"ide2": "local:iso/folder.iso,media=cdrom"}, hidden),
@@ -4084,7 +4119,7 @@ def containers_open_disks():
         same(f"containers: {number}: reads a private file", f"secret-of-{number}" in shown, able)
         same(f"containers: {number}: it still runs", "running" in node(f"pct status {number}"), True)
         same(f"containers: {number}: it sees the new file", "by-another" in node(f"pct exec {number} -- cat /root/new", check=False), able)
-        node("pct stop 391; pct set 391 --delete mp0; sed -i '/^unused/d' /etc/pve/lxc/391.conf", check=False)
+        node("pct stop 391; pct set 391 --delete mp0; sed -i '/^unused/d' /etc/pve/lxc/391.conf; pct start 391", check=False)
 
     # The same with a new container of the account
     template = node("pvesm list local --content vztmpl | awk 'NR==2{print $1}'").strip()
@@ -4095,7 +4130,7 @@ def containers_open_disks():
     print("    with a new one:", ways(r, 390), ways(r, 394))
     same("new container: claimed", [how.startswith("attach its disk to a new ") for how in ways(r, 390)], [True])
     volume = node("pct config 390 | sed -n 's/^rootfs: \\([^,]*\\).*/\\1/p'").strip()
-    done = c.task("POST", "/nodes/pve/lxc", vmid=395, pool="farm", ostemplate=template, rootfs="disks:1", password="new-password", memory=128, mp0=f"{volume},mp=/mnt/x")
+    done = c.task("POST", "/nodes/pve/lxc", vmid=395, pool="farm", ostemplate=template, rootfs="disks:1", password="new-password", mp0=f"{volume},mp=/mnt/x")
     same("new container: makes it", done, "OK")
     print(node("pct config 395", check=False))
     same("new container: starts it", c.task("POST", "/nodes/pve/lxc/395/status/start"), "OK")
@@ -4117,7 +4152,7 @@ def new_guest_opens_a_disk():
     role("CdMaker", "Datastore.AllocateTemplate Datastore.Audit")
     me = user("opener2", ("/vms/396", "Look"), ("/pool/farm", "FarmCd"), ("/storage/disks", "PVEDatastoreAdmin"), ("/storage/local", "CdMaker"))
     r, c = look(*me), Client(*me)
-    same("new guest: claimed", ways(r, 396), ["attach its disk to a new guest and open it there"])
+    same("new guest: claimed", ways(r, 396), ["start its disk as a new guest in the pool farm and open that"])
     volume = node("qm config 396 | sed -n 's/^scsi0: \\([^,]*\\).*/\\1/p'").strip()
     memory = {"memory": 512}
     done = c.task("POST", "/nodes/pve/qemu", vmid=397, pool="farm", scsi0=volume, ide2="local:iso/own.iso,media=cdrom", boot="order=ide2", **memory)
@@ -4150,7 +4185,7 @@ def monitor_keys():
     node("pveum acl modify / --users typist@pve --roles OnlyModify --propagate 0")
     r, c, base = look(*me), Client(*me), "/nodes/pve/qemu/101"
     print("   ", ways(r, 101), conditions(r, 101))
-    same("monitor keys: claimed", ways(r, 101)[:1], ["reset it and type a root shell into its boot menu with the monitor of QEMU"])
+    same("monitor keys: claimed", ways(r, 101)[1:], ["reset it and type a root shell into its boot menu with the monitor of QEMU"])
     same("monitor keys: no console", c("POST", base + "/termproxy")[0], 403)
     same("monitor keys: no other keys", c("PUT", base + "/sendkey", key="esc")[0], 403)
     same("monitor keys: may not reset it otherwise", c("POST", base + "/status/reset")[0], 403)
@@ -4195,14 +4230,14 @@ def monitor_keys():
 
 def passing_on():
     """The account gives rights to a user or token of others, as something holds only itself back."""
-    run = "run commands or set a password as root or SYSTEM with the guest agent"
     node("pveum group add team; pveum group add shut; pveum acl modify /vms/100 --groups shut --roles NoAccess", check=False)
     role("GivesAll", "VM.Audit Permissions.Modify")
     user("eve", ("/vms", "PVEVMAdmin"), groups="team")
     me = user("passer", ("/access", "PVEAuditor"), ("/access/groups/team", "PVEUserAdmin"), ("/vms", "GivesAll"), groups="shut")
     r, c = look(*me), Client(*me)
     print("   ", ways(r, 100), conditions(r, 100))
-    want = f"make a limited API token for eve@pve and give it every right on /vms and {run}" if NINE else f"make an API token for eve@pve and {run}"
+    every = "every right on /vms and give itself every right on it"
+    want = f"make a limited API token for eve@pve and give it and eve@pve {every}" if NINE else f"make an API token for eve@pve and give this user {every}"
     same("passing on: claimed", ways(r, 100), [want])
     same("passing on: not itself", "uid=0(root)" in run_in(c, 100), False)
     status, made = c("POST", "/access/users/eve@pve/token/full", privsep=0)
@@ -4227,7 +4262,8 @@ def permissions_of_the_gone():
                               ("user", "ghost@pve", "create the user ghost@pve again, which gives it every right")):
         node(f"echo 'acl:1:/:{entry}:Administrator:' >> /etc/pve/user.cfg; sleep 5")
         found = full(look(*me))
-        same(f"gone {kind}: claimed", found, [want])
+        # Version 8 also lets it make a token of root, which takes fewer steps.
+        same(f"gone {kind}: claimed", found, [want if NINE else "make an API token for root@pam"])
         if kind == "group":
             same("gone group: not yet", admin_now(c), False)
             same("gone group: makes it", c("POST", "/access/groups", groupid="ghosts")[0], 200)
@@ -4241,7 +4277,8 @@ def permissions_of_the_gone():
     # A group that takes rights away can be deleted.
     node("pveum group add shut; pveum acl modify /vms/100 --groups shut --roles NoAccess")
     role("StepAgent", f"VM.Audit {AGENT}")
-    me = user("maker", ("/access", "PVEAuditor"), ("/access/groups/shut", "PVEUserAdmin"), ("/vms", "StepAgent"), groups="shut")
+    role("Deleter", "Group.Allocate")
+    me = user("maker", ("/access", "PVEAuditor"), ("/access/groups", "Deleter"), ("/vms", "StepAgent"), groups="shut")
     r, c = look(*me), Client(*me)
     print("   ", ways(r, 100))
     same("group in the way: claimed", len(ways(r, 100)), 1)
@@ -4270,7 +4307,7 @@ def main():
     same("guest 100 is up", agent_up(100), True)
     same("guest 102 is up", agent_up(102), True)
     only, part = sys.argv[1:], os.environ.get("PART")
-    cases = (withdrawn_change, back_to_a_snapshot, folder_and_memory, folder_with_a_new_guest, copy_opens_all, containers_open_disks, new_guest_opens_a_disk, monitor_keys, passing_on, groups_of_a_provider, permissions_of_the_gone, example, auditor, user_manager, user_manager_seeing, helpdesk, permission_editor, roles_that_can_change, groups_that_change_their_role, groups_on_the_same_path,
+    cases = (withdrawn_change, back_to_a_snapshot, folder_and_memory, folder_with_a_new_guest, copy_opens_all, containers_open_disks, new_guest_opens_a_disk, monitor_keys, passing_on, groups_of_a_provider, permissions_of_the_gone, example, auditor, user_manager, user_manager_seeing, helpdesk, permission_editor, roles_that_can_change, groups_that_change_their_role, groups_on_the_same_path, hotplug_switched_off,
                  terraform,
                  monitoring, tenant, customer_without_new_guests, commvault, pool_and_group, vm_user, vm_admin, cloud_init_by_network, hidden_guest,
                  container_shell, backup_user, store_admin, entries_of_one, backups_of_the_same_time, pool_in_a_pool, backup_token, copier, renewer, container_cloner,
