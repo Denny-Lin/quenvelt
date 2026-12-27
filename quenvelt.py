@@ -1858,7 +1858,7 @@ def main(argv=None):
         parser.error(str(error))
     secret = args.password
     if secret is None:
-        what = "Secret of the token" if token_of(args.user) else "Password"
+        what = "Secret of the token" if token_of(args.user) else "Password of"
         secret = ask(f"{what} {args.user}: ")
     api = Api(host, port, args.insecure, args.fingerprint)
     try:
