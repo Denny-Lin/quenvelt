@@ -1831,7 +1831,8 @@ class Guests(unittest.TestCase):
             ({"unprivileged": 0}, "9.3.1", f" with {own}"),
             ({"unprivileged": 1}, "9.3.1", ""),
             ({}, "8.4.1", ""),
-            ({}, "9.0.3", ""),  # nobody knows how old the package is
+            ({}, "9.0.3", f" with {own}"),  # nobody knows how old the package is, but all take it
+            ({"unprivileged": 1}, "9.0.3", ""),
             ({"mp0": "disks:x,mp=/a"}, "9.3.1", f" without mp0 and with {own}"),
         ):
             config = {"cmode": "shell", **config}
@@ -1847,7 +1848,8 @@ class Guests(unittest.TestCase):
         for kind, version, want in (
             ("qemu", "9.3.1", f" with {other}"),
             ("lxc", "9.3.1", f" with {own} and {other}"),
-            ("qemu", "9.2.32", ""),
+            ("qemu", "9.2.32", f" with {other}, if the server asks for it,"),  # not known as well
+            ("lxc", "9.0.3", f" with {own} and {other}, if the server asks for it,"),
             ("qemu", "8.4.1", ""),
         ):
             config = {"cmode": "shell"} if kind == "lxc" else {"ostype": "l26"}
@@ -1857,6 +1859,15 @@ class Guests(unittest.TestCase):
                               stores=[BACKUPS, DISKS], **listed)
             over = " over guest 101, which is then lost, and open that"
             self.assertEqual(how(found), [start + want + over], (kind, version))
+        for package, want in (("9.2.20", ""), ("9.2.21", f" with {other}")):  # now it is known
+            listed["/nodes/one/apt/versions"] = [
+                {"Package": "qemu-server", "OldVersion": package}]
+            listed["/cluster/resources"] = [guest(100), guest(101, status="stopped")]
+            listed["/nodes/one/qemu/101/config"] = {"ostype": "l26"}
+            sees = {**paths, "/nodes/one": ["Sys.Audit"]}
+            found = self.ways(["VM.Backup"], {"ostype": "l26"}, paths=sees, version="9.2.32",
+                              stores=[BACKUPS, DISKS], **listed)
+            self.assertEqual(how(found), [start + want + over], package)
 
     def test_what_a_restore_over_itself_deletes(self):
         privs = ["VM.Backup", "VM.PowerMgmt", "VM.Console"]
@@ -9226,6 +9237,7 @@ class Details(unittest.TestCase):
         finder = quenvelt.Guests.__new__(quenvelt.Guests)
         finder.copied, finder.places, finder.numbers = (None, {}), [], []
         finder.copies = mock.Mock(return_value=[{"how": "x", "needs": ["a"]}])
+        finder.release = mock.Mock(return_value=(9, 3, 1))
         source, one = ("s", [], None), guest(100)
         for config, calls in (({"a": 1}, 1), ({"a": 2}, 2)):
             for _ in range(3):
@@ -9237,6 +9249,27 @@ class Details(unittest.TestCase):
             self.assertEqual(finder.copies.call_count, calls)
         finder.copies_once(guest(101), (source, config, None), {}, finder.new_guests, False, False)
         self.assertEqual(finder.copies.call_count, 3)
+        finder.release.return_value = (8, 4, 1)  # another guess, see Nodes.either
+        finder.copies_once(guest(101), (source, config, None), {}, finder.new_guests, False, False)
+        self.assertEqual(finder.copies.call_count, 4)
+
+    def test_a_copy_if_the_version_is_unknown(self):
+        """What it takes for one version is not what it takes for the other."""
+        rights = {"/vms": ["VM.Audit", "VM.Backup", "VM.Allocate", "VM.PowerMgmt", "VM.Console"],
+                  "/storage": ["Datastore.AllocateSpace"], "/sdn": ["SDN.Use"]}
+        found = self.ways(rights, {
+            "/nodes": [{"node": "one"}, {"node": "two"}, {"node": "three"}],
+            "/nodes/two/network": [], "/nodes/three/network": [], "/nodes/three/storage": [],
+            "/nodes/two/version": quenvelt.Refused(500, "x"),
+            "/nodes/three/version": quenvelt.Refused(500, "x"),  # this one does not matter
+            "/nodes/two/storage": [DISKS, BACKUPS], "/nodes/two/storage/bk/content?backup": [],
+            "/nodes/two/lxc/200/config": {"cmode": "shell"},
+            "/cluster/resources": [guest(200, "lxc", node="two", status="stopped")]})
+        found = {step.get("only"): step["how"] for step in found if "back it up" in step["how"]}
+        self.assertEqual(found, {
+            "if node two runs Proxmox VE 9":
+                "back it up, restore it with unprivileged=1 as a new guest and open that",
+            "if node two runs Proxmox VE 8": "back it up, restore it as a new guest and open that"})
 
 
 class Report(unittest.TestCase):

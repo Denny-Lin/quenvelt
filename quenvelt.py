@@ -1968,7 +1968,7 @@ class Nodes:
         if not self.used:
             return ways
         names = [f"node {node}" if node else "the server" for node in sorted(self.used, key=str)]
-        only = f"if {' and '.join(names)} runs Proxmox VE "
+        only = f"if {' and '.join(names)} run{'s' if len(names) == 1 else ''} Proxmox VE "
         self.guessed = "8"
         others = find()
         self.guessed = "9"
@@ -3421,7 +3421,9 @@ class Guests:
         if self.copied[0] is not guest:
             self.copied = guest, {}
         (source, config, template), made = candidate, self.copied[1]
-        key = repr((source, template, targets, every)), id(config)
+        used = [guest.get("node"), *sorted(filter(targets.get, targets))]
+        used = [tuple(self.release(node)) for node in used]  # these can be a guess, see versions
+        key = repr((source, template, targets, every, used)), id(config)
         if key not in made:  # config stays here, so that no other one gets its id
             copies = self.copies(guest, candidate, targets, places, replace, every)
             made[key] = config, copies
@@ -3517,11 +3519,14 @@ class Guests:
     def asked_for(config, kind, version, restored, replace):
         """Options without which newer versions refuse a restore, unless they are not needed."""
         if restored and kind == "lxc" and config and not is_on(config.get("unprivileged")):
-            # Without this, it takes Sys.Modify on /. A container may stay as it is.
-            if replace != "itself" and version.has(NEW_ONES_UNPRIVILEGED):
+            # Without this, it takes Sys.Modify on /. A container may stay as it is. All versions
+            # know this option.
+            if replace != "itself" and version.has(NEW_ONES_UNPRIVILEGED) is not False:
                 yield "unprivileged=1"
-        if replace is True and version.has(KNOWS_GUESTS[kind]):
-            yield "allow-identity-mismatch=1"
+        knows = version.has(KNOWS_GUESTS[kind]) if replace is True else False
+        if knows is not False:  # an older version does not know this one, and then refuses it
+            asks = "" if knows else ", if the server asks for it,"
+            yield f"allow-identity-mismatch=1{asks}"
 
     def open_copy(self, place, first, config, node, kind, restored, new=False, asked=None):
         """The privileges on the copy that make and open it, other rights, and a condition.

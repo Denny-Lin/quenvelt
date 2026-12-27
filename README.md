@@ -128,7 +128,8 @@ in the log of the node.
 - **`no`** means that none of the ways below was found, not that the account is harmless. If
   something that matters could not be read, it says `no way found, but there may be one`, and why.
 - **`unprivileged=1`** or **`allow-identity-mismatch=1`** in a way: newer versions refuse the
-  restore without this option.
+  restore without this option. Older ones do not know the second one, so it says `if the server asks
+  for it` where the version of the package cannot be read.
 
 A line can have several steps, such as `take bob@pve out of the group "guests" and run commands
 ...`. The account does them one after the other, and the privileges below belong to all of them.
