@@ -33,7 +33,7 @@ AGENT_DOES = (
     ("run commands or set a password as root or SYSTEM", {"exec", "set-user-password"}),
     ("run commands as root or SYSTEM", {"exec"}),
     ("set a password for root or an administrator", {"set-user-password"}),
-    ("write any file as root or SYSTEM", {"file-open", "file-write"}),
+    ("write any file as root or SYSTEM", {"file-open", "file-write", "file-close"}),
     ("read any file", {"file-open", "file-read"}),
 )
 PATIENCE = 60  # seconds that it waits in total for guest agents
@@ -95,7 +95,6 @@ OLDER = 5  # how many older backups of a guest it reads in every storage, to fin
 OLDER_IN_ALL = 500  # and how many of all guests
 ENCRYPTED = "if its disk is not encrypted"
 SMALL = 4 << 20  # a disk of this size only has settings of the firmware
-LOCKED = {"btrfs", "cephfs", "cifs", "dir", "glusterfs", "nfs"}  # one guest at a time per disk
 UNREAD = "if its settings, which could not be read, need no other right"
 SAME = "if the backup, which could not be read, has the same settings"
 SAME_AS_NOW = "if the snapshot, which could not be read, has the same settings as the guest now"
@@ -1636,10 +1635,13 @@ def with_answer(ways, commands):
             every = does == AGENT_DOES[0][0]
             able = [what for what, needs in AGENT_DOES if needs <= commands]
             able = [what for what in able if every or what == does]
-            if able:
-                only = "if it accepts a login with a password" if "set a" in able[0][:5] else None
-                reads = {"reads": True} if able[0].startswith("read") else {}
-                known.append(way(able[0] + end, *step["needs"], only=only, **reads))
+            if "exec" in commands:
+                able = able[:1]  # who runs commands needs nothing else
+            for what in sorted(able, key=lambda what: what.startswith("set")):
+                only = "if it accepts a login with a password" if what[:3] == "set" else None
+                reads = {"reads": True} if what[:4] == "read" else {}
+                if not reads or not any(text.startswith("write") for text in able):
+                    known.append(way(what + end, *step["needs"], only=only, **reads))
     return known
 
 
@@ -1647,8 +1649,8 @@ def after_restart(direct, config, read_later, runs, power):
     """The ways into a guest that may have settings which wait for its next start.
 
     direct returns the ways for some settings, and read_later the settings after the next start.
-    It is not asked if the account gets in now without a restart. power is what the account needs
-    to restart the guest.
+    It is not asked if the account surely gets in now without a restart. power is what the
+    account needs to restart the guest.
     """
     needs, again = power
 
@@ -1657,7 +1659,7 @@ def after_restart(direct, config, read_later, runs, power):
 
     every = direct(config)
     now = [step for step in every if not waits(step)]
-    if runs and now == every and any(not step.get("reads") for step in now):
+    if runs and now == every and any(rank(step) == (0, 0) for step in now):
         return every
     later = read_later()
     if not runs or later == config:
@@ -2492,25 +2494,36 @@ class Guests:
         return best(moves)
 
     def ask_agent(self, guest, mine, ways):
-        """Ask the agent of a guest what it allows, if one of the ways needs it."""
+        """Ask the agent of a guest what it allows, once, if one of the ways needs it.
+
+        What it says also counts for the ways after a restart, as this does not change it.
+        """
         may = {"VM.Monitor", AGENT + "Audit", AGENT + "Unrestricted"} & mine
-        # The server waits three seconds for an agent that does not answer.
-        if not may or with_answer(ways, None) == ways or self.waited > PATIENCE:
+        if not may or with_answer(ways, None) == ways:
             return ways
+        if "agent" not in guest:
+            guest["agent"] = self.agent_of(guest)
+        return ways if guest["agent"] is False else with_answer(ways, guest["agent"])
+
+    def agent_of(self, guest):
+        """The commands that the agent of a guest allows.
+
+        None if it is not running, and False if nobody knows.
+        """
+        # The server waits three seconds for an agent that does not answer.
+        if self.waited > PATIENCE:
+            return False
         start = time.monotonic()
         try:
             path = f"/qemu/{guest['vmid']}/agent/info"
             listed = self.nodes.get(guest["node"], path)["result"]["supported_commands"]
-            commands = {c["name"].removeprefix("guest-") for c in listed if is_on(c["enabled"])}
+            return {c["name"].removeprefix("guest-") for c in listed if is_on(c["enabled"])}
         except Refused as error:
-            if "agent is not running" not in str(error):
-                return ways
-            commands = None
+            return None if "agent is not running" in str(error) else False
         except (NoAnswer, KeyError, TypeError):
-            return ways
+            return False
         finally:
             self.waited += time.monotonic() - start
-        return with_answer(ways, commands)
 
     def ways(self, guest, config, mine, moved=False):
         ways = []
@@ -2538,12 +2551,17 @@ class Guests:
             if runs and "VM.Backup" in mine:
                 backup = storage_for(self.storages, guest.get("node"), "backup")
 
+            can_ask = guest.get("status") == "running" and (
+                config is None or is_on(config.get("agent"))
+            )
+
             def direct(config):
                 if kind == "lxc":
                     return container_ways(mine, config, version, backup)
                 cd = cd_for(self.storages, guest.get("node"))
                 image = image_for(self.storages, guest.get("node"))
-                return vm_ways(mine, config, cd, version, backup, image)
+                found = vm_ways(mine, config, cd, version, backup, image)
+                return self.ask_agent(guest, mine, found) if can_ask else found
 
             def read_later():
                 # Without any other right, it does not matter what waits.
@@ -2556,8 +2574,6 @@ class Guests:
             )
             if kind == "lxc" and not found:
                 found = self.overwrite_ways(guest, config, mine)
-            if guest.get("status") == "running":
-                found = self.ask_agent(guest, mine, found)
             for step in found if guest.get("status") == "stopped" else ():
                 if "VM.PowerMgmt" not in mine:
                     only = step.get("only", "").removesuffix(LATER).removesuffix(" and ")
@@ -2759,8 +2775,8 @@ class Guests:
         return found
 
     def attach(self, guest, disk):
-        """What it takes to attach a disk of this guest to another one, on which nodes, if only
-        one guest at a time can open it, and a condition.
+        """What it takes to attach a disk of this guest to another one, on which nodes, if this
+        has to be read-only, and a condition.
         """
         name = disk.volume.partition(":")[0]
         storage, path = self.storages.get(name), f"/storage/{name}"
@@ -2768,13 +2784,11 @@ class Guests:
         if storage is None:  # the server does not list it, but the guest has it on its node
             whole = held(self.rights.ask(path), "Datastore.Allocate", path)
             known = self.rights.unsure(path, f"storage {name}")
-            return [whole] if whole and not fixed else None, {disk.node}, True, known
+            return [whole] if whole else None, {disk.node}, fixed, known
         nodes = storage["nodes"] if storage["shared"] else storage["nodes"] & {disk.node}
-        alone, owner = storage["type"] in LOCKED, owner_of(disk.volume)
+        owner = owner_of(disk.volume)
         whole, needs, known = held(storage["rights"], "Datastore.Allocate", path), None, None
-        if fixed:  # nothing can write to the disk of a template
-            pass
-        elif whole:
+        if whole:
             needs = [whole]
         elif owner is not None and "Datastore.Audit" in storage["rights"]:
             other = "" if owner == int(guest["vmid"]) else f" on guest {owner}"
@@ -2782,14 +2796,15 @@ class Guests:
             right = held(mine, "VM.Config.Disk")
             needs = [right + other, f"Datastore.Audit on {path}"] if right else None
             known = self.rights.unsure(f"/vms/{owner}", f"guest {owner}") if other else None
-        return needs, nodes, alone, known
+        return needs, nodes, fixed, known
 
     @staticmethod
-    def takes(kind, disk):
-        """Can a guest of this kind use this disk?"""
+    def takes(kind, disk, fixed=False):
+        """Can a guest of this kind use this disk? fixed is for one that nothing can write to."""
         if kind == "lxc":
-            return disk.kind == "lxc"
-        return not re.search(r"[:/](subvol-[^/]*|[^/]*\.subvol)$", disk.volume)  # a folder
+            return disk.kind == "lxc" and not fixed
+        folder = r"[:/]((subvol|basevol)-[^/]*|[^/]*\.subvol)$"
+        return not re.search(folder, disk.volume)
 
     def machines(self, found):
         """The guests that it controls and whose disks it can change, the surest first."""
@@ -2831,14 +2846,18 @@ class Guests:
             # One that it does not use has nothing to do with whether it runs.
             free, found = off or disk.idle, rest if disk.idle else ways
             first, power = "" if free or not stop else "stop it, ", [stop] if stop else []
-            power, reads = ([], True) if disk.idle else (power, not stop)
-            needs, nodes, alone, denied = self.attach(guest, disk)
+            needs, nodes, fixed, denied = self.attach(guest, disk)
+            power, reads = ([], True) if disk.idle or fixed else (power, not stop)
             for machine in machines:
-                if needs and machine.node in nodes and self.takes(machine.kind, disk):
-                    blocked = (alone or machine.kind == "lxc") and not free and not stop
+                if needs and machine.node in nodes and self.takes(machine.kind, disk, fixed):
+                    # A virtual machine can also open a disk that another guest is using.
+                    used = not free and not stop
+                    blocked = used and machine.kind == "lxc"
+                    only_reads = fixed or used and not blocked
+                    how = f"{first}attach {words}{' read-only' if only_reads else ''}"
                     found.append(
                         way(
-                            f"{first}attach {words} to {machine.name} and open it there",
+                            f"{how} to {machine.name} and open it there",
                             *[*power, *needs, *machine.needs],
                             only=also(
                                 ENCRYPTED, wait if blocked else None, denied, machine.only
@@ -2847,6 +2866,8 @@ class Guests:
                         )
                     )
                     break
+            if fixed:
+                needs = None  # no system starts from that
             # It takes no right on the storage to copy a disk, but its owner has to be there.
             spaces, there, owner = {}, None, owner_of(disk.volume)
             other = owner != int(guest["vmid"])
@@ -2915,11 +2936,11 @@ class Guests:
         found = {}
         for guest, disks in guests:
             for disk in disks:
-                needs, nodes, *_ = self.attach(guest, disk)
+                needs, nodes, fixed, _ = self.attach(guest, disk)
                 others = tuple(
                     number
                     for number, kind, node in ready
-                    if node in nodes and self.takes(kind, disk)
+                    if node in nodes and self.takes(kind, disk, fixed)
                 )
                 if needs and set(others) - {guest["vmid"]}:
                     found.setdefault((needs[-1], others), {})[guest["vmid"]] = True
