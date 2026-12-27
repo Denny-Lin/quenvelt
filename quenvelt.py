@@ -569,6 +569,7 @@ class World:
     So it can also tell what an account may do after a change that was never made.
     """
 
+    # The server always says what the account may do on these.
     TOP = ("/", "/access", "/access/groups", "/nodes", "/pool", "/sdn", "/storage", "/vms")
 
     def __init__(
@@ -706,9 +707,19 @@ class World:
                 path = path.rpartition("/")[0] or "/"
         return found | set(self.pools)
 
+    def tops(self):
+        """The paths with others below them."""
+        above = {path.rpartition("/")[0] or "/" for path in self.paths()}
+        return {*self.TOP, "/access/realm", "/mapping", *above}
+
     def sample(self):
-        """The same, but of all members of a pool without an entry only one of each kind."""
+        """The same, but of all members of a pool without an entry only one of each kind. If an
+        entry is not propagated, others count below it, so this also has a path there.
+        """
         found = {path: path for path in self.paths() - (set(self.pools) - set(self.acl))}
+        for path, entries in self.acl.items():
+            if path != "/" and not all(all(roles.values()) for roles in entries.values()):
+                found[path, None] = f"{path}/{UNUSED}"
         for path, names in self.pools.items():
             if path not in found:
                 found[path.rpartition("/")[0], frozenset(names)] = path
@@ -1300,7 +1311,7 @@ def full_control(api, user, rights, version):
 # Proxmox checks, as with a token, what it did, the privileges for that, a condition, and who it
 # was since it changed the roles.
 State = collections.namedtuple("State", "world who no_password did needs only since")
-TRIES = 600  # how many changes it tries
+TRIES = 2000  # how many changes it tries
 FEW = 4  # of so many groups, it tries every combination
 RESULTS = 200  # and for how many of the results it looks at all guests and backups
 SHOWN = 5  # how many changes it describes that give rights on something it may not list now
@@ -1422,8 +1433,8 @@ class Climb:
         """
         world, who, found = state.world, state.who, []
         paths = world.paths()
-        tops = set(world.TOP) | {path.rpartition("/")[0] for path in paths} - {""}
-        for path in sorted(tops | {path for path in paths if path.startswith("/pool/")}):
+        pools = {path for path in paths if path.startswith("/pool/")}
+        for path in sorted(world.tops() | pools):
             mine, after = world.privs(who, path), world
             right = "Permissions.Modify" if "Permissions.Modify" in mine else None
             if right:
@@ -1500,8 +1511,7 @@ class Climb:
             yield self.next(state, None, editor, since=((who, full),), world=full)
 
         # It can give itself every right on a path, and so on everything below it.
-        paths = world.paths()
-        for path in sorted(set(world.TOP) | {path.rpartition("/")[0] for path in paths} - {""}):
+        for path in sorted(world.tops()):
             if "Permissions.Modify" in rights.ask(path):
                 did, need = f"give itself every right on {path}", f"Permissions.Modify on {path}"
                 yield self.next(state, did, need, world=world.with_entry(who, path))
@@ -3266,15 +3276,16 @@ class Guests:
         """Copy the guest to one of these places, where the account then opens the copy.
 
         With replace, this is not a new guest but one that is there already, maybe the guest
-        "itself".
+        "itself". With every, this returns not only the best way, see older_copies.
         """
         copies = []
         if guest.get("template") or any(left_out(config or {})):
             # To clone a template is easier, and a clone has all disks.
             sources = sorted(sources, key=lambda source: source.restored)
         for source in sources:
-            if source.snapshots and min(map(rank, copies), default=(4, 0)) <= (0, 1):
-                continue  # there is always a condition for these, so they are no better
+            if source.snapshots and not every:
+                if min(map(rank, copies), default=(4, 0)) <= (0, 1):
+                    continue  # there is always a condition for these, so they are no better
             home, kind = guest.get("node"), guest["type"]
             targets = {node: self.target_for(source, node, home, kind) for node in source.nodes}
             if not any(
@@ -3360,11 +3371,12 @@ class Guests:
             elif template and restored:
                 extra, last = ["VM.Clone"], "open a clone of that"
             asked = list(self.asked_for(config, kind, version, restored, replace))
-            settings, users = [*settings, *asked], guest.get("users")
-            if restored and config is not None and kind == "lxc":
-                # Nobody but root restores the lines with users of its own.
-                flag = is_on(config.get("unprivileged")) or "unprivileged=1" in asked
-                users = USERS if flag else ()
+            settings, users = [*settings, *asked], None
+            if config is not None and kind == "lxc":  # these can be older than those of now
+                users = users_of(config)
+                if restored:  # nobody but root restores the lines with users of its own
+                    flag = is_on(config.get("unprivileged")) or "unprivileged=1" in asked
+                    users = USERS if flag else ()
             then = {}
             if replace == "itself":  # see machines
                 then["then"] = config
@@ -4369,11 +4381,12 @@ class Guests:
             # A system in a new guest can open one from which nothing starts, or that nobody knows.
             tries = [self.new_machines, self.copied_machines] if attached or spaces else []
             if attached and disk.kind == "lxc":
-                tries.append(self.restored_machines)
+                tries += [self.restored_machines, self.older_copies]
             for more in tries:
                 if any(rank(step) <= (0, int(bool(secret))) for step in found):
                     break  # nothing can be better
-                kinds = {disk.kind} if more == self.restored_machines else {"qemu", disk.kind}
+                older = more in (self.restored_machines, self.older_copies)
+                kinds = {disk.kind} if older else {"qemu", disk.kind}
                 for kind in kinds:
                     for machine in firsts(more(kind, nodes)):
                         if f" of guest {guest['vmid']} " not in f"{machine.name} ":
@@ -4437,18 +4450,28 @@ class Guests:
         """What it takes for the versions of the nodes, which can be a guess, see Nodes.either."""
         return tuple(tuple(self.release(node)) for node in self.nodes.names)
 
-    def copied_machines(self, kind, nodes):
+    def copied_machines(self, kind, nodes, every=False):
         """The same for copies of guests, for example of a template, that it gets into there."""
         return [
             machine
             for node in sorted(nodes)
-            for machine in self.copies_on(node)
+            for machine in self.copies_on(node, every)
             if machine.kind == kind
         ]
 
-    def copies_on(self, node):
+    def older_copies(self, kind, nodes):
+        """The same, but with all that snapshots and backups can give them.
+
+        The copy that is easiest to get into may have the wrong users to open the disks of others,
+        or not start with a folder of its node.
+        """
+        if kind == "lxc":  # a newer version can say whose files these are
+            nodes = [node for node in nodes if not self.release(node).has(KEEPS_OWNERS)]
+        return self.copied_machines(kind, nodes, True)
+
+    def copies_on(self, node, every):
         """The copies on this node that it gets into, the surest first."""
-        key = node, self.versions()
+        key = node, every, self.versions()
         if key not in self.made:
             places = [
                 place for place in self.new_guests() if held(place.rights, "VM.Config.Disk")
@@ -4456,13 +4479,16 @@ class Guests:
             found, sure = [], set()
             for guest, config, mine in self.guests if places else ():
                 same = guest.get("type"), guest.get("users"), str(no_folder(config, False))
-                if guest["visible"] and config is not None and same not in sure:
+                if guest["visible"] and config is not None and (every or same not in sure):
                     sources = self.sources(guest, config, mine)
                     for step in self.copy_ways(
-                        guest, config, sources, lambda other: places if other == node else []
+                        guest, config, sources, lambda other: places if other == node else [],
+                        every=every,
                     ):
-                        found.append(step["machine"])
-                        sure |= {same} if "only" not in step else set()
+                        one = step["machine"]
+                        found.append(one)
+                        if "only" not in step:
+                            sure.add((one.kind, one.users, str(no_folder(one.config, False))))
             self.made[key] = sorted(found, key=lambda one: rank({"only": one.only or ""}))
         return self.made[key]
 
@@ -4721,6 +4747,7 @@ class Guests:
             yield from self.copied_machines("qemu", self.nodes.names)
             yield from self.new_machines("qemu", self.nodes.names)
             yield from self.restored_machines("qemu")
+            yield from self.older_copies("qemu", self.nodes.names)
 
         for machine in every():
             if machine.kind != "qemu" or self.release(machine.node) < SHARED_FOLDERS:
