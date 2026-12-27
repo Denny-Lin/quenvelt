@@ -1255,8 +1255,6 @@ class Guests:
         opens = ["VM.PowerMgmt", *(need for need in step["needs"] if " on " not in need)]
         if starts and DRIVES not in step["needs"]:
             opens = [need for need in opens if need != "VM.PowerMgmt"]
-        if kind == "lxc" and self.version >= CARD_WITHOUT_BRIDGE[kind]:
-            opens += change  # a container only starts without the card that has no bridge
         more = more + [need for need in step["needs"] if " on " in need]
         if not rights.issuperset(opens) or not (rights | before).issuperset(settings):
             return None
@@ -1593,6 +1591,35 @@ class Guests:
                         )
                         return
 
+    def open_disks(self, guests, taken):
+        """Say which disks it can attach to another virtual machine, except of those it takes."""
+        guests = [g for g in guests if g[0]["type"] == "qemu" and not g[0].get("template")]
+        ready = [(g["vmid"], g["node"]) for g, _, mine in guests if "VM.Config.Disk" in mine]
+        found = {}
+        for guest, config, mine in guests:
+            for name, value in sorted(config.items() if guest["vmid"] not in taken else ()):
+                disk = re.match(r"(?:file=)?([^:/,]+):(?!.*media=cdrom)", str(value))
+                if not re.fullmatch(r"(scsi|sata|ide|virtio)\d+", name) or not disk:
+                    continue
+                storage = self.storages.get(disk[1])
+                if storage is None:
+                    continue
+                path = f"/storage/{disk[1]}"
+                needs = held(storage["rights"], "Datastore.Allocate", path)
+                if "Datastore.Audit" in storage["rights"] and "VM.Config.Disk" in mine:
+                    needs = needs or f"Datastore.Audit on {path}"
+                nodes = storage["nodes"] if storage["shared"] else {guest["node"]}
+                others = tuple(number for number, node in ready if node in nodes)
+                if needs and set(others) - {guest["vmid"]}:
+                    found.setdefault((needs, others), {})[guest["vmid"]] = True
+        for (needs, others), numbers in found.items():
+            others, numbers = (", ".join(map(str, which)) for which in (others, numbers))
+            self.notes.append(
+                f"if you control the system of one of these virtual machines: {others}, you can "
+                f"open the disks of others in it: {numbers}. The account can attach them there "
+                f"with VM.Config.Disk and {needs}"
+            )
+
     def all(self):
         """Every guest with the ways into it."""
         guests, unread, seen, blind = [], {}, {}, []
@@ -1644,6 +1671,8 @@ class Guests:
                 if saved is not None:
                     guest.update(saved=saved, template=is_on(saved.get("template")))
             found.append((guest, self.ways(guest, config, mine)))
+        taken = {g["vmid"] for g, ways in found if any(not step.get("reads") for step in ways)}
+        self.open_disks([entry for entry in guests if entry[1] is not None], taken)
         return [
             {
                 "id": int(guest["vmid"]),

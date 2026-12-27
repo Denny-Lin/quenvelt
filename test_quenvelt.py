@@ -2386,10 +2386,10 @@ class Guests(unittest.TestCase):
             found = ways(["VM.Backup", "VM.Config.Network", "VM.Console"], **given)
             self.assertFalse([step for step in how(found) if "pool lab" in step])
             pool["/pool/lab"] = kept
-        # A container does not start before it takes out the card, and then this right is gone.
+        # The same for a container, where unique=1 puts the old card back in the end.
         box = {"ostype": "debian", "cmode": "shell", "net0": "name=eth0,bridge=vmbr0"}
         given = {"config": box, "kind": "lxc", "guest": {"pool": "prod"}}
-        for version, paths, count in (("9.3.1", {}, 0), ("9.1.1", use, 1), ("8.4.1", use, 1)):
+        for version, paths, count in (("9.3.1", {}, 1), ("9.1.1", {}, 0), ("8.4.1", use, 1)):
             found = ways(["VM.Backup", "VM.Config.Network"], version=version, paths=paths, **given)
             self.assertEqual(len(found), count)
         pool["/pool/lab"] = [*kept, "VM.Config.Network"]
@@ -3020,6 +3020,61 @@ Backups it can delete: 4 of 7
   b: can read the files inside 2 backups
 
 Note: something"""
+
+
+class Disks(unittest.TestCase):
+    """Disks that the account can attach to another virtual machine."""
+
+    def notes(self, storage, machines, shared=1, others=None):
+        disks = {**DISKS, "shared": shared}
+        configs = {
+            100: {"scsi0": "disks:100/vm-100-disk-0.qcow2,size=8G", "net0": "virtio=AA"},
+            101: {"ide2": "disks:101/vm-101-cloudinit.qcow2,media=cdrom", "scsi1": "none"},
+            102: {"virtio1": "file=disks:vm-102-disk-0", "efidisk0": "other:x"},
+        }
+        guests = [guest(n, node="two" if n == 102 else "one") for n in configs]
+        rights = {f"/vms/{n}": ["VM.Audit", *machines] for n in configs}
+        rights.update({f"/vms/{n}": ["VM.Audit", *mine] for n, mine in (others or {}).items()})
+        answers = {
+            "/nodes": [{"node": "one", "status": "online"}, {"node": "two", "status": "online"}],
+            "/cluster/resources": [*guests, guest(103, "lxc"), guest(104, template=1)],
+            "/nodes/one/lxc/103/config": {"rootfs": "disks:vm-103-disk-0"},
+            "/nodes/one/qemu/104/config": {"scsi0": "disks:base-104-disk-0"},
+            **{f"/nodes/{g['node']}/qemu/{g['vmid']}/config": configs[g["vmid"]] for g in guests},
+            **{f"/nodes/{node}/storage": [disks] for node in ("one", "two")},
+            "/nodes/two/network": [],
+        }
+        rights.update({"/storage/disks": storage, "/vms/103": machines, "/vms/104": machines})
+        return quenvelt.examine(Fake(rights, answers=answers), "bob@pve")["notes"]
+
+    def test_which(self):
+        disk, look = ["VM.Config.Disk"], ["Datastore.Audit"]
+        whole = ["Datastore.Allocate", *look]
+        text = (
+            "if you control the system of one of these virtual machines: {}, you can open the "
+            "disks of others in it: {}. The account can attach them there with VM.Config.Disk "
+            "and {} on /storage/disks"
+        )
+        every, right = "100, 101, 102", "Datastore.Audit"
+        self.assertEqual(self.notes(look, disk), [text.format(every, "100, 102", right)])
+        found = self.notes(whole, disk)
+        self.assertEqual(found, [text.format(every, "100, 102", "Datastore.Allocate")])
+        # With all rights on the storage, one on the other guest is enough.
+        found = self.notes(whole, [], others={101: disk})
+        self.assertEqual(found, [text.format("101", "100, 102", "Datastore.Allocate")])
+        self.assertEqual(self.notes(look, [], others={101: disk}), [])
+        self.assertEqual(self.notes(look, [], others={101: [*disk, *look], 100: look}), [])
+        self.assertEqual(self.notes(["Datastore.AllocateSpace"], disk), [])
+        self.assertEqual(self.notes(whole, []), [])
+        # It cannot attach a disk to the guest that has it, nor on another node.
+        self.assertEqual(self.notes(whole, [], others={100: disk}),
+                         [text.format("100", "102", "Datastore.Allocate")])
+        found = self.notes(whole, disk, shared=0)
+        self.assertEqual(found, [text.format("100, 101", "100", "Datastore.Allocate")])
+        # A guest that it takes over anyway is no news, but one of which it only reads files is.
+        agent = ["VM.GuestAgent.Unrestricted"]
+        found = self.notes(whole, disk, others={100: [*disk, *agent]})
+        self.assertIn(": 100, 102.", found[0])
 
 
 class Report(unittest.TestCase):
