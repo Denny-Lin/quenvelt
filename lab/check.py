@@ -73,6 +73,9 @@ class Client:
         while time.time() < end:
             status, now = self("GET", f"/nodes/pve/tasks/{urllib.parse.quote(upid, safe='')}/status")
             if status == 200 and now["status"] == "stopped":
+                if "migrat" in path and now["exitstatus"] != "OK":
+                    lines = self("GET", f"/nodes/pve/tasks/{urllib.parse.quote(upid, safe='')}/log", limit=60)[1]
+                    print("\n".join("      | " + str(line.get("t")) for line in lines))
                 return now["exitstatus"]
             time.sleep(2)
         return "timeout"
@@ -1579,12 +1582,14 @@ def balancer():
     print_ = node("openssl x509 -in /etc/pve/local/pve-ssl.pem -noout -fingerprint -sha256").strip().split("=")[1]
     end = f"apitoken=PVEAPIToken={ROOT[0]}={ROOT[1]},host=127.0.0.1,fingerprint={print_}"
     given = {"target_endpoint": end, "target_storage": "disks", "target_bridge": "vmbr0"}
+    if NINE:  # the guest that stays has the same identity, which would not matter in another cluster
+        given["allow_new_uid"] = 1
     box = {"target_vmid": 930, "restart": 1, "timeout": 20, **given}
     if NINE:
         same("balancer: refused", c("POST", "/nodes/pve/lxc/200/remote_migrate", **box)[0], 403)
         node("pveum role modify Balancer --privs 'Datastore.Audit Sys.Audit VM.Audit VM.Migrate VM.Config.Disk'")
         r = look(*me)
-        same("balancer: claimed with VM.Config.Disk", (ways(r, 200), ways(r, 101)[:1]), ([how], [how]))
+        same("balancer: claimed with VM.Config.Disk", (ways(r, 200), has(r, 101, "migrate it to a Proxmox VE that you control")), ([how], True))
         same("balancer: 100 has a password for cloud-init", ways(r, 100), [])
         same("balancer: 100 refused", c("POST", "/nodes/pve/qemu/100/remote_migrate", target_vmid=931, online=1, **given)[0], 403)
     before = node("pct exec 200 -- grep ^root: /etc/shadow")
