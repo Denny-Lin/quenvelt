@@ -46,11 +46,11 @@ PATIENCE = 60  # seconds that it waits in total for guest agents
 PAUSE = 3  # seconds until it asks again if the server goes away after an answer
 # The package that brought a rule, and the first release of Proxmox VE that needs this version.
 Rule = collections.namedtuple("Rule", "package version release")
-OPENID_GROUPS = Rule("libpve-access-control", "8.2.1", (8, 4))
+OPENID_GROUPS = Rule("libpve-access-control", "8.2.1", (8, 4, 19))
 RESTORE_SETS_PASSWORD = Rule("pve-container", "6.1.16", (9, 2, 31))
 FOREIGN_TOKENS_REFUSED = Rule("libpve-access-control", "9.2.1", (9, 2, 31))
 OLD_PACKAGE = "libpve-access-control older than 9.2.1"
-NETWORK_ENTRIES = Rule("libpve-access-control", "9.2.3", (9, 3, 1))  # see DELEGATES
+NETWORK_ENTRIES = Rule("libpve-access-control", "9.2.3", (9, 2, 34))  # see DELEGATES
 NO_LINUX_PASSWORDS = Rule("libpve-access-control", "9.2.4", (10,))
 CLOUD_INIT_HAS_ITS_OWN_RIGHT = Rule("qemu-server", "9.2.11", (9, 2, 29))
 # From then on, a migration to another cluster needs more, and a restore over a guest needs a right
@@ -123,6 +123,7 @@ COPIES = {"VM.Allocate", "VM.Backup", "VM.Clone", "VM.Migrate"}
 LATER = "after its next restart"
 RESTORE = "restore its backup"
 TOO_MANY = "there are more changes of roles, groups and users than it tried"
+BOOT_SHELL = "start a root shell from its boot menu"
 DRIVES = "VM.Config.CDROM"  # to put in a CD or add a cloud-init drive
 DRIVE = r"(scsi|sata|ide|virtio)\d+"  # the settings of a virtual machine for its disks and CDs
 # All settings with a volume of the guest. In others, such as the notes, it is only text.
@@ -195,6 +196,10 @@ Machine = collections.namedtuple(
 # What a way has only for the program: if it leads into a copy, this copy as a machine, and the
 # settings that the guest has afterwards, None if nobody knows them.
 INSIDE = ("copy", "machine", "then")
+DISK_ELSEWHERE = (
+    "it can start the disk of another guest as a new guest, but whether it can open the disk of "
+    "this one there was not looked into"
+)
 CLONE_ELSEWHERE = (
     "it may restore a template from its backup, but whether it can clone that to a number with "
     "other rights was not looked into"
@@ -494,6 +499,9 @@ class Api:
 class Memory:
     """Asks the server every question only once."""
 
+    # Lists that come in another order every time. The report has to be the same each time.
+    SHUFFLED = {f"/access/{name}" for name in ("acl", "domains", "groups", "users")}
+
     def __init__(self, api):
         self.api, self.host, self.known = api, api.host, {}
 
@@ -501,7 +509,10 @@ class Memory:
         question = (where, *sorted(params.items()))
         if question not in self.known:
             try:
-                self.known[question] = self.api.get(where, **params), None
+                answer = self.api.get(where, **params)
+                if where in self.SHUFFLED and isinstance(answer, list):
+                    answer = sorted(answer, key=lambda item: json.dumps(item, sort_keys=True))
+                self.known[question] = answer, None
             except (Refused, NoAnswer) as error:
                 self.known[question] = None, error
         answer, error = self.known[question]
@@ -958,7 +969,7 @@ def way(how, *needs, only=None, **more):
 
 
 def also(*conditions):
-    return " and ".join(condition for condition in conditions if condition)
+    return " and ".join(dict.fromkeys(condition for condition in conditions if condition))
 
 
 def trouble(step):
@@ -970,6 +981,15 @@ def trouble(step):
     if on_others(only):
         return 2
     return int(any(name in only for name in (KNOWS_BACKUP, KNOWS_OTHER, KNOWS_POOL)))
+
+
+def never(only):
+    """Does a condition ask for a package that is older and newer at once?"""
+    newest = {name: order(end) for name, end in re.findall(r"with (\S+) older than (\S+)", only)}
+    return any(
+        name in newest and order(start) >= newest[name]
+        for name, start in re.findall(r"with (\S+) (\S+) or later", only)
+    )
 
 
 def without(step, condition):
@@ -1736,19 +1756,22 @@ class Climb:
             if not right or (name == me and not token):
                 continue
             off = switched_off(self.accounts.get(name, {}))
-            for before in in_groups(name):
-                if self.refused is not True or self.older:
+            token_too = self.refused is not True or self.older
+            limited_too = gifts and self.refused is not False and name != "root@pam"
+            password = realm in passwords and not state.no_password and name != "root@pam"
+            for before in in_groups(name) if token_too or limited_too or password else ():
+                if token_too:
                     known = self.before if self.refused is not True else None
                     if self.refused is not False and self.older:
                         known = self.older
                     did = f"make an API token for {name}"
                     only = also(off, known)
                     yield self.next(before, did, right, only=only, who=name, no_password=True)
-                if gifts and self.refused is not False and name != "root@pam":
+                if limited_too:
                     limited = f"{name}!new-{random.randrange(10**9)}"  # this one is not refused
                     did = f"make a limited API token for {name}"
                     yield self.next(before, did, right, only=off, who=limited, no_password=True)
-                if realm in passwords and not state.no_password and name != "root@pam":
+                if password:
                     (did, only), needs = self.passwords.new(name, off), [right, passwords[realm]]
                     yield self.next(before, did, *needs, only=only, who=name, no_password=False)
 
@@ -2082,12 +2105,13 @@ def too_late(error):
 
 def read_storages(nodes, rights, notes):
     """All storages the account can see, with the backups and CDs it may read."""
-    storages, unread, down = {}, {}, {}
+    storages, unread, down, unseen = {}, {}, {}, {}
     for node in nodes.names:
         try:
             entries = nodes.get(node, "/storage")
         except (Refused, NoAnswer) as error:
             notes.append(f"the storages of node {node} are missing here: {error}")
+            unseen[node] = str(error)
             continue
         for entry in entries:
             name = entry["storage"]
@@ -2142,6 +2166,9 @@ def read_storages(nodes, rights, notes):
             f"storage {name} does not work on {where} now. What the account can do there once it "
             "works again is missing here"
         )
+    for storage in storages.values():  # each node has its own files in it, if it is not shared
+        if "backup" in storage["content"] and not storage["shared"]:
+            storage["unknown"] += [f"it was not read on {node}: {unseen[node]}" for node in unseen]
     for (name, _, content), error in unread.items():
         if content == "backup":
             storages[name]["unknown"].append(f"it was not read {error}")
@@ -2302,6 +2329,11 @@ def unlocked(guest, step):
     return step
 
 
+def may_run(guest):
+    """True for a guest that runs, and for one whose state the server does not know."""
+    return guest.get("status") in ("running", "unknown")
+
+
 def blocked(guest, need):
     """Does the lock of a guest keep the account from what it needs this privilege for?"""
     if need == "VM.PowerMgmt" and guest.get("lock") in ("suspended", "mounted"):
@@ -2337,7 +2369,7 @@ def vm_ways(rights, config, cd, version, instead=None, image=None):
         full = {"VM.Monitor", AGENT + "Unrestricted"} & rights
         if full:
             how = first + "run commands or set a password as root or SYSTEM with the guest agent"
-            ways.append(way(how, *full, *switch, only=only))
+            ways.append(way(how, *sorted(full), *switch, only=only))
         else:
             if AGENT + "FileWrite" in rights:
                 how = first + "write any file as root or SYSTEM with the guest agent"
@@ -2388,7 +2420,7 @@ def vm_ways(rights, config, cd, version, instead=None, image=None):
         how = "upload a disk image that opens the disk by itself and start it from that"
         needs = ["VM.Config.Disk", *power, *image]
         ways.append(way(how + other, *needs, only=also(ENCRYPTED, later)))
-    only, shell = has_open_menu(config, bool(shows)), "start a root shell from its boot menu"
+    only, shell = has_open_menu(config, bool(shows)), BOOT_SHELL
     if "VM.Console" in rights and only:
         if power and (shows or "VM.Backup" not in power):
             ways.append(way(f"{first}{again} and {shell}", "VM.Console", *power, *shows, only=only))
@@ -2522,6 +2554,10 @@ def after_restart(direct, config, read_later, runs, power, sets=None, unread=lam
                 ways[-1]["only"] = also(step.get("only"), able)
         elif step["how"] not in known:
             ways.append({**step, "only": also(step.get("only"), LATER)})
+    if needs == ["VM.PowerMgmt"] and not any(BOOT_SHELL in step["how"] for step in ways):
+        for step in every:  # a reset does not apply what waits
+            if step["how"] == f"{again} and {BOOT_SHELL}":
+                ways.append({**step, "how": f"reset it and {BOOT_SHELL}"})
     return ways
 
 
@@ -2551,6 +2587,16 @@ def networks(config):
         if re.fullmatch(r"net\d+", name):
             parts = parts_of(value)
             yield parts.get("bridge"), parts.get("tag"), parts.get("trunks")
+
+
+def has_other_networks(guest, config):
+    """Do these older settings of a guest have a network that it does not use now?"""
+    return bool({name for name, *_ in networks(config or {})} - guest.get("networks", set()))
+
+
+def uid_of(config):
+    """What tells a guest from an earlier one with the same number, or None in older versions."""
+    return parts_of((config or {}).get("meta", "")).get("uid")
 
 
 def vlans(text):
@@ -2626,12 +2672,24 @@ def volume_in(value):
     return file if re.match("[^:/]+:.", file) else None
 
 
+def system_disk(config):
+    """The disk that a virtual machine starts from, or None if it has no disk at all."""
+    kinds, disks = ("ide", "scsi", "virtio", "sata"), []  # Proxmox looks in this order
+    for name, value in config.items():
+        found = re.fullmatch(DRIVE, name)
+        if found and parts_of(value).get("media") != "cdrom" and not is_cloud_init(value):
+            disks.append((kinds.index(found[1]), int(name[len(found[1]) :]), name))
+    disks = [name for *_, name in sorted(disks)]
+    order = re.search(r"order=([^,]*)", str(config.get("boot")))
+    order = order[1].split(";") if order else [config.get("bootdisk")]
+    return next((name for name in order if name in disks), disks[0] if disks else None)
+
+
 def disks_in(guest, config):
     """The disks of a guest, the one that it starts from first and those not in use last."""
     kind, node = guest["type"], guest["node"]
     names = r"rootfs|mp\d+" if kind == "lxc" else DRIVE
-    boot = re.search(r"order=([a-z]+\d+)", str(config.get("boot")))
-    first, found = boot[1] if boot else "rootfs", []
+    first, found = "rootfs" if kind == "lxc" else system_disk(config), []
     for name, value in config.items():
         volume, idle = volume_in(value), bool(re.fullmatch(r"unused\d+", name))
         is_disk = parts_of(value).get("media") != "cdrom"
@@ -2719,11 +2777,16 @@ def on_network(config):
     return any(name for name, *_ in networks(config))
 
 
+OPENVZ = "vzdump-openvz-"  # a container of Proxmox VE 3, with settings in another format
+
+
 def backup_kind(item):
     """Is this the backup of a container ("lxc") or of a virtual machine ("qemu")?"""
     if item.get("subtype") in ("lxc", "qemu"):
         return item["subtype"]
-    return "lxc" if re.search(r"vzdump-lxc-|backup/ct/", str(item.get("volid"))) else "qemu"
+    container = OPENVZ in str(item.get("volid")) or item.get("subtype") == "openvz"
+    container = container or re.search(r"vzdump-lxc-|backup/ct/", str(item.get("volid")))
+    return "lxc" if container else "qemu"
 
 
 def settings_of(text):
@@ -2747,6 +2810,7 @@ class Guests:
         self.asker = rights  # those of the account that asks, see look_again
         self.targets = {}
         self.copied = None, {}  # see copies_once
+        self.opened = {}  # see opens
         self.found_media = {}  # see media
         self.slow = set()  # nodes and their storages that did not answer about a backup
         self.waited = 0  # seconds that it spent on questions to guest agents
@@ -2967,8 +3031,9 @@ class Guests:
         needs, unsure = [], []
         for name, tag, trunks in networks(config):
             if not name:  # older versions allow this only for root
-                if not version.has(CARD_WITHOUT_BRIDGE[kind]):
+                if version.has(CARD_WITHOUT_BRIDGE[kind]) is False:
                     return None, None
+                unsure.append(version.since(CARD_WITHOUT_BRIDGE[kind]))
                 continue
             asks, bridge = version.has(NETWORKS_NEED_MORE), BRIDGE.format(name, "is a bridge")
             places = self.sites.get(name, [{self.zones.get(name, "localnetwork"): None}])
@@ -3041,6 +3106,13 @@ class Guests:
             return f"if node {node} has {' and '.join(sorted(names))} too" if names else None
         what = "is a bridge" if len(names) == 1 else "are bridges"
         return BRIDGE.format(" and ".join(sorted(names)), what)
+
+    def lacks(self, guest, config):
+        """The condition if older settings of a guest have networks that it does not use now."""
+        node = guest["node"]
+        names = {name for name, *_ in networks(config) if name} - guest.get("networks", set())
+        names = sorted(names - self.here.get(node, set()))
+        return f"if node {node} still has {' and '.join(names)}" if names else None
 
     def other_network(self, kind, node):
         """What it takes to put a copy on another network than the original, and a condition."""
@@ -3188,7 +3260,7 @@ class Guests:
         only, nodes = also(only, locked), self.clone_nodes(guest, config)
         if clone:
             blocks = guest["type"] == "lxc" or "tpmstate0" in config
-            if status != "running" or template or not blocks:
+            if not may_run(guest) or template or not blocks:
                 yield Source("clone it", clone, only, nodes, False)
             elif "VM.PowerMgmt" in mine:
                 yield Source("stop it, clone it", [*clone, "VM.PowerMgmt"], only, nodes, False)
@@ -3424,6 +3496,7 @@ class Guests:
                 if further is False:
                     continue
                 only = NOTHING_IN_THE_WAY
+            only = also(only, self.lacks(guest, saved)) or None
             memory = saved.get("vmstate")  # then it goes on from there, without a start
             if memory:
                 if not runs and version.has(again) is not False:
@@ -3497,6 +3570,13 @@ class Guests:
                 for place in places(node)
             ):
                 continue  # so it does not have to read the backup
+            storage = self.storages.get(source.storage, {})
+            if storage and storage.get("type") != "pbs" and not any(  # see opened in the report
+                self.opens(kind, node, place)
+                for node, target in targets.items() if target
+                for place in places(node)
+            ):
+                continue
             found = []
             for candidate in self.candidates(guest, source, config):
                 found += self.copies_once(guest, candidate, targets, places, replace, every)
@@ -3504,6 +3584,17 @@ class Guests:
                     return best(found)  # nothing can be better, so it reads no older backups
             copies += found
         return copies if every else best(copies)
+
+    def opens(self, kind, node, place):
+        """Can it get into a restored copy in this place at all, whatever its settings are?"""
+        rights = frozenset(place.rights), frozenset(place.during), *place.needs
+        key = kind, node, rights, self.versions()
+        if key not in self.opened:
+            self.opened[key] = any(
+                self.open_copy(place, place.needs, config, node, kind, True)
+                for config in (None, MOST_OPEN[kind])
+            )
+        return self.opened[key]
 
     def candidates(self, guest, source, config):
         """What a copy from this source can have: the source, the settings, if it is a template.
@@ -3570,15 +3661,18 @@ class Guests:
         less = bool(restored and missing) and not (replace == "itself" and kind == "lxc")
         if template and restored and kind == "lxc" and replace:
             return []
-        # The node where it is has its networks. The others may not have them.
-        new = {node: not guest["visible"] or node != home for node in nodes}
+        # The node where it is has the networks that it uses now. The others may not have them.
+        older = has_other_networks(guest, config)
+        new = {node: not guest["visible"] or node != home or older for node in nodes}
+        if less and kind == "qemu" and system_disk(config) in missing:
+            return []  # nothing starts from what is left
 
         def order_of(node):
             return bool(self.unlisted(config, node if new[node] else None)), node != home, node
 
         for node in sorted(filter(targets.get, nodes), key=order_of):
             target, version = targets[node], self.release(node)
-            runs = guest.get("status") == "running" and node == home and not replace
+            runs = may_run(guest) and node == home and not replace
             found = self.devices(config or {}, node, runs)
             if found is None or (found[1] and not restored):
                 continue
@@ -3591,7 +3685,9 @@ class Guests:
             elif template and restored:
                 extra, last = ["VM.Clone"], "open a clone of that"
             as_now = replace == "itself" and guest.get("privileged")
-            asked = list(self.asked_for(config, kind, version, restored, replace, as_now))
+            other = replace == "itself" and guest.get("uid") and uid_of(config)
+            other = replace is True or bool(other) and other != guest["uid"]
+            asked = list(self.asked_for(config, kind, version, restored, other, as_now))
             settings, users = [*settings, *asked], None
             if config is not None and kind == "lxc":  # these can be older than those of now
                 users = users_of(config)
@@ -3627,12 +3723,16 @@ class Guests:
                 if config is None and UNREAD not in condition:
                     condition = also(condition, UNREAD)
                 known, needed = also(only, condition), [*needs, target, *devices, *more]
+                if never(known if node == home else condition):
+                    continue
                 there = ", ".join(right for right in inside if right != "VM.Clone")
                 also_there = [f"{there} on {second}"] if second else []
                 copies.append(
                     way(
                         f"{how}{changed} {place.words} and {last}{f' as {second}' * bool(second)}",
-                        *[*needed, f"{', '.join(inside)} on {place.name}", *also_there],
+                        *needed,
+                        *([f"{', '.join(inside)} on {place.name}"] if inside else []),
+                        *also_there,
                         only=known,
                         copy=replace != "itself",
                         **then,
@@ -3640,10 +3740,17 @@ class Guests:
                 )
                 if held(place.rights, "VM.Config.Disk") and not replace:
                     name = f"a {'restored copy' if restored else 'clone'} of guest {guest['vmid']}"
+                    name += re.sub("^(a|the) new guest(?= |$)", "", place.name).replace(
+                        " ", " with the number ", place.name.startswith("the ")
+                    )
                     name += f" on node {node}" if node != home else ""
+                    source = [
+                        need if " on " in need else f"{need} on guest {guest['vmid']}"
+                        for need in needed
+                    ]
                     copies[-1]["machine"] = Machine(
                         *(name, kind, node, [*inside, held(place.rights, "VM.Config.Disk")]),
-                        *([*needed, *also_there], known, users, place.rights, config),
+                        *([*source, *also_there], known, users, place.rights, config),
                     )
                 if "only" not in copies[-1] and not every:
                     return copies[-1:]
@@ -3659,16 +3766,17 @@ class Guests:
         return version.either(NO_TEMPLATE_AGAIN, "VM.Config.Options", "VM.Allocate", rights)
 
     @staticmethod
-    def asked_for(config, kind, version, restored, replace, as_now=False):
+    def asked_for(config, kind, version, restored, other, as_now=False):
         """Options without which newer versions refuse a restore, unless they are not needed.
 
-        as_now is True if it replaces a container that is privileged already.
+        other is True if the backup is not of the guest that it replaces, and as_now if this is a
+        container that is privileged already.
         """
         if restored and kind == "lxc" and config and not is_on(config.get("unprivileged")):
             # Without this, it takes Sys.Modify on /. All versions know this option.
             if not as_now and version.has(NEW_ONES_UNPRIVILEGED) is not False:
                 yield "unprivileged=1"
-        knows = version.has(KNOWS_GUESTS[kind]) if replace is True else False
+        knows = version.has(KNOWS_GUESTS[kind]) if other else False
         if knows is not False:  # an older version does not know this one, and then refuses it
             asks = "" if knows else ", if the server asks for it,"
             yield f"allow-identity-mismatch=1{asks}"
@@ -3761,7 +3869,7 @@ class Guests:
             needs = [right, "VM.PowerMgmt", *(["VM.Console"] if console else [])]
             if has_folder(saved):
                 needs.append("VM.Config.Disk")  # to leave out the folders of the node
-            network = self.reach(saved, mine, False, "lxc", node)
+            network = self.reach(saved, mine, False, "lxc", node, has_other_networks(guest, saved))
             if network is None or not takes_password(saved) or not mine.issuperset(needs):
                 continue
             nets, change, unsure = network
@@ -3775,6 +3883,8 @@ class Guests:
             if is_on(config.get("unprivileged")) and not backups and not stays:
                 new = version.has(NEW_ONES_UNPRIVILEGED) is not False
                 how += " and unprivileged=1" * new
+            if guest.get("uid") and uid_of(saved) not in (None, guest["uid"]):
+                how += " and allow-identity-mismatch=1"  # it is of another guest with this number
             if gone:
                 how += f", which deletes {' and '.join(gone)}"
             only = also(unsure, known, version.since(sets), None if console else OVER_SSH)
@@ -3936,7 +4046,7 @@ class Guests:
         if not mine.issuperset([*needs, *more]):
             return []
         how = "migrate it to a Proxmox VE that you control"
-        if guest.get("status") == "running":
+        if may_run(guest):
             how += ", which stops it here,"
         copied = "if it is not replicated to another node" if self.replicated is None else None
         only = also("if the node can connect to that one", only, copied, lock_of(guest))
@@ -4114,10 +4224,12 @@ class Guests:
             )
             if kind == "lxc" and not found:
                 found = self.overwrite_ways(guest, config, mine)
-            for step in found if guest.get("status") == "stopped" else ():
-                if "VM.PowerMgmt" not in mine:
+            for step in found if guest.get("status") in ("stopped", "unknown") else ():
+                if "VM.PowerMgmt" not in mine and stopped:
                     only = step.get("only", "").removesuffix(LATER).removesuffix(" and ")
                     step["only"] = also(only, "once somebody starts it")
+                elif "VM.PowerMgmt" not in mine:
+                    step["only"] = also(step.get("only"), "once it runs")
                 elif "VM.PowerMgmt" not in step["needs"]:
                     step["needs"].append("VM.PowerMgmt")
             ways += [unlocked(guest, step) for step in found]
@@ -4136,9 +4248,12 @@ class Guests:
         restores = [source for source in sources if source.restored]
         def go_back():
             # This loses data, so it is only worth it if nothing else is as good.
-            able = min(map(rank, ways), default=(4, 0)) > (0, int(kind == "qemu"))
-            able = able and direct(MOST_OPEN[kind], None, False)
-            return self.rollback_ways(guest, config, mine, direct) if able else []
+            if not direct(MOST_OPEN[kind], None, False):
+                return []
+            found = self.rollback_ways(guest, config, mine, direct)
+            if min(map(rank, ways), default=(4, 0)) <= (0, int(kind == "qemu")):
+                found = [step for step in found if is_sure([step])]
+            return found
 
         tries = [go_back]
         if not moved:
@@ -4274,7 +4389,8 @@ class Guests:
             for how, needs, unsure in tries:
                 needs = dict.fromkeys([*rights, *needs, "VM.PowerMgmt", *step["needs"]])
                 only = also(*unsure, clones, since, step.get("only"), lock_of(guest))
-                ways.append(way(f"{how}, start it and {step['how']}", *needs, only=only))
+                if not never(only):
+                    ways.append(way(f"{how}, start it and {step['how']}", *needs, only=only))
         return best(ways)
 
     def find(self):
@@ -4314,6 +4430,8 @@ class Guests:
 
     def is_free(self, number):
         """Is there no guest with this number? The cluster may still forbid to use it again."""
+        if int(number) < 100:  # only a backup server has any
+            return True
         why = self.refusal(number)
         return not why or bool(re.search("was used before|boundary", why))
 
@@ -4338,6 +4456,8 @@ class Guests:
         key, place = (item["node"], item["volid"]), (item["node"], name)
         if key not in self.read and place not in self.slow:
             self.read[key] = None
+            if OPENVZ in key[1]:
+                return None
             self.older += older
             try:
                 text = self.nodes.get(key[0], "/vzdump/extractconfig", volume=key[1])
@@ -4501,7 +4621,7 @@ class Guests:
         """
         number, mine = guest["vmid"], guest["mine"]
         config = step["then"] if "then" in step else config
-        if guest["type"] == "lxc" or guest.get("status") != "running":
+        if guest["type"] == "lxc" or not may_run(guest):
             return "", (), None
         if "VM.PowerMgmt" in step["needs"] or "restart it" in step["how"]:  # it does that anyway
             return "", (), None
@@ -4543,10 +4663,19 @@ class Guests:
                 return " and ".join(back), None
         return None, only
 
+    def is_for(self, kind, volume):
+        """Is this storage for disks of this kind of guest, as far as the server says? Otherwise,
+        no virtual machine starts with one of its disks, and a container does not take it.
+        """
+        content = self.storages.get(volume.partition(":")[0], {}).get("content")
+        names = {"images", "vm-vol"} if kind == "qemu" else {"rootdir", "ct-vol"}
+        return content is None or bool(content & names)
+
     def takes(self, kind, disk):
         """Can a guest of this kind use this disk?"""
         if kind == "lxc":
-            return disk.kind == "lxc" and not self.fixed(disk.volume, kind)
+            fits = disk.kind == "lxc" and self.is_for(kind, disk.volume)
+            return fits and not self.fixed(disk.volume, kind)
         folder = r"[:/]((subvol|basevol)-[^/]*|[^/]*\.subvol)$"
         return not re.search(folder, disk.volume)
 
@@ -4658,7 +4787,7 @@ class Guests:
             at = disk.node if guest["visible"] or not shared else None  # where it is in use
             secret = ENCRYPTED if disk.kind == "qemu" else None  # a node has to read the others
             attached = needs
-            if fixed:
+            if fixed or not self.is_for("qemu", disk.volume):
                 needs = None  # no system starts from that
             # It takes no right on the storage to copy a disk, but its owner has to be there.
             spaces, there, owner = {}, None, owner_of(disk.volume)
@@ -4678,6 +4807,8 @@ class Guests:
                 """The ways to open the disk in this guest."""
                 able, mapped, whose = self.owns(machine, guest, disk)
                 plugged, asks, until = machine.plug
+                lost = re.search(r"(loses|deletes) everything newer", machine.how)
+                lost = ", which first loses everything newer," if lost else ""
                 if attached and machine.node in nodes and self.takes(machine.kind, disk) and able:
                     # A virtual machine can also open a disk that another guest is using, but
                     # not safely change it. A container can, as its node has it only once.
@@ -4690,20 +4821,24 @@ class Guests:
                     elif status == "stopped" and not (still or stop):
                         waits = "for more than its files once somebody starts it"
                     how = f"attach {words}{' read-only' if only_reads else ''}"
+                    runs = None
+                    is_there = machine.kind == "qemu" and machine.name.startswith("guest ")
+                    if is_there and not self.is_for("qemu", disk.volume):  # a new one starts first
+                        runs = f"if {machine.name} runs then and sees a new disk without a restart"
                     yield way(
-                        f"{'' if live else first}{how} to {machine.name}{mapped}{plugged} and "
-                        "open it there",
+                        f"{'' if live else first}{how} to {machine.name}{lost}{mapped}{plugged} "
+                        "and open it there",
                         *[*(() if live else power), *attached, *self.through(machine, *asks)],
                         only=also(
                             *(secret, waits, denied, None if live else locked),
-                            *(whose, machine.only, until),
+                            *(whose, machine.only, until, runs),
                         ),
                         **({} if live or power or waits and off else {"reads": True}),
                     )
                 if machine.kind == "qemu" and spaces.get(machine.node):
                     where = there and there.format(machine.node)
                     yield way(
-                        f"copy {words} to {machine.name}{plugged} and open it there",
+                        f"copy {words} to {machine.name}{lost}{plugged} and open it there",
                         *[clone, spaces[machine.node], *self.through(machine, *asks)],
                         only=also(secret, where, hidden, machine.only, until),
                         reads=True,
@@ -4726,15 +4861,14 @@ class Guests:
                     opened = self.open_copy(place, [*place.needs, *extra], new, node, "qemu", True)
                     if opened:
                         inside, more, condition = opened
-                        inside = f"{', '.join(inside)} on {place.name}"
+                        inside = [f"{', '.join(inside)} on {place.name}"] if inside else []
                         found.append(
                             way(
                                 f"{how} {place.words} and open that",
-                                *[*rights, *more, inside],
+                                *[*rights, *more, *inside],
                                 only=also(only, system, place.known, condition),
                                 **({"reads": True} if disk.idle else {}),
-                                # The guest itself stays as it is, see machines.
-                                **({"copy": True} if how.startswith("start a copy") else {}),
+                                copy=True,  # the guest itself stays as it is, see machines
                             )
                         )
             # A system in a new guest can open one from which nothing starts, or that nobody knows.
@@ -4994,6 +5128,16 @@ class Guests:
                         lambda: self.disk_ways(guest, disks, machines, config, owners)
                     )
                     ways += [step for step in more if rank(step) < least]
+        # Known gap: this only says so, see also not_followed.
+        starts = {
+            guest["vmid"]
+            for guest, ways, _ in entries
+            if any(step.get("copy") and "start its disk" in step["how"] for step in ways)
+        }
+        for guest, ways, disks in entries:
+            if starts - {guest["vmid"]} and not ways:
+                if any(self.attach(guest, disk)[0] for disk in disks):
+                    doubt(guest, DISK_ELSEWHERE)
         self.open_disks(
             [
                 (guest, disks if min(map(trouble, ways), default=4) > 2 else ())
@@ -5231,16 +5375,30 @@ class Guests:
         """May it put something into this pool, and take it out again?"""
         return held(self.rights.ask(f"/pool/{pool}"), "Pool.Allocate")
 
+    def ask_state(self, guest):
+        """Ask the node about a guest that the cluster has had no news of for some minutes."""
+        path = f"/{guest['type']}/{guest['vmid']}/status/current"
+        with contextlib.suppress(Refused, NoAnswer):
+            now = self.nodes.get(guest["node"], path)
+            guest["status"] = now.get("status") or "unknown"
+            guest["template"], guest["name"] = is_on(now.get("template")), now.get("name")
+
     def look(self):
         """Every guest that it finds, and its settings if it may read them."""
         for guest in self.find():
             number, config = guest["vmid"], None
             mine = self.rights.of_guest(number, guest["visible"])
             if guest["visible"]:
+                if guest.get("status") == "unknown":
+                    self.ask_state(guest)
                 try:
                     path = f"/{guest['type']}/{number}/config"
                     config = self.nodes.get(guest["node"], path, current=1)
                     guest["privileged"] = not is_on(config.get("unprivileged"))
+                    guest["networks"] = {name for name, *_ in networks(config)}
+                    guest["uid"] = uid_of(config)
+                    guest.setdefault("template", is_on(config.get("template")))
+                    guest.setdefault("name", config.get("name") or config.get("hostname"))
                 except (Refused, NoAnswer) as error:
                     doubt(guest, f"{UNSEEN}: {error}")
             elif "status" in guest or "VM.Audit" in mine or self.is_free(number):  # it is gone
@@ -5286,7 +5444,7 @@ class Guests:
                 # off. Newer versions always ask for the right to start it, which is the one to
                 # stop it as well.
                 old = not self.release(guest["node"]).has(STARTS_WITH_A_RIGHT[guest["type"]])
-                runs = guest.get("status") == "running" and old
+                runs = may_run(guest) and old
                 stop = runs and "VM.PowerMgmt" in mine
                 known = f"once somebody stops {number}" if runs and not stop else None
                 if self.rights.unsure(f"/vms/{number}"):
