@@ -3339,6 +3339,20 @@ class Guests(unittest.TestCase):
         found = self.move(["VM.Allocate"], [*pool, AGENT_RIGHT], **given)
         self.assertEqual(len(found), 1)
 
+    def test_many_pools(self):
+        """It looks at a guest once for all pools where it has the same rights."""
+        some = {"b": ["VM.Allocate", "Pool.Allocate"], "c": ["VM.Allocate", "Pool.Audit"]}
+
+        def place(name, rights, needs=("VM.Allocate",), known=None):
+            rights = frozenset(rights)
+            return quenvelt.Place(f"as {name}", name, rights, list(needs), known, False, rights)
+
+        places = [place("a", ["VM.Allocate"]), place("b1", some["b"]), place("c1", some["c"]),
+                  place("b2", some["b"][::-1]), place("b3", some["b"], known="if x"),
+                  place("c2", some["c"]), place("b4", some["b"], needs=("Pool.Allocate",))]
+        found = [place.name for place in quenvelt.without_repeats(places)]
+        self.assertEqual(found, ["a", "b1", "c1", "b3", "b4"])  # the first ones, in this order
+
     def test_a_pool_that_does_not_help(self):
         self.assertEqual(self.move(["VM.Allocate"], ["Pool.Allocate", "Pool.Audit"]), [])
 
@@ -4746,6 +4760,11 @@ class Random(unittest.TestCase):
     PATHS = ("/", "/vms", "/vms/100", "/storage", "/storage/bk", "/pool/lab", "/access",
              "/access/groups", "/access/groups/a", "/access/groups/b", "/access/realm/pve")
 
+    def setUp(self):
+        fast = mock.patch.object(quenvelt, "TRIES", 600)  # it has to say if that is not enough
+        fast.start()
+        self.addCleanup(fast.stop)
+
     def world(self, chance):
         """An account, and a cluster with a guest and its backups that this account asks."""
         me = chance.choice(("bob@pve", "bob@pve", "bob@pve!t"))
@@ -5834,6 +5853,41 @@ class Roots(unittest.TestCase):
             found = self.folder("VM.Clone", version="8.4.1", config={**config, **size}, **more)
             self.assertEqual(how(found), [] if words is None else [want.format(words)])
 
+    def test_share_it_with_an_older_copy(self):
+        """A clone of now lets it in, but does not start with a folder. An older one does."""
+        config = {"agent": 1, "memory": 512, "numa": 1, "scsi0": "disks:vm-100-disk-0"}
+        bad, off, qemu = {**config, "hotplug": "memory"}, {"agent": 0}, "/nodes/one/qemu/100"
+        new = ["VM.Allocate", "VM.Config.Disk", "VM.PowerMgmt"]
+        for version, agent in (("8.4.1", "VM.Monitor"), ("9.3.1", AGENT_RIGHT)):
+            for now, newer, old, fine in (
+                (bad, bad, config, True), ({**bad, **off}, bad, config, True),
+                ({**bad, **off}, config, bad, True), (config, bad, bad, True),
+                (bad, bad, bad, False), (bad, bad, {**config, **off}, False),
+            ):
+                found = self.folder("VM.Clone", version=version, config=now, stores=[DISKS],
+                                    rights={"/storage/disks": SPACE}, new=[*new, agent], **{
+                    f"{qemu}/snapshot": [{"name": name, "snaptime": when}
+                                         for name, when in (("a", 5), ("b", 6))],
+                    f"{qemu}/snapshot/a/config": old, f"{qemu}/snapshot/b/config": newer})
+                self.assertEqual(how(found), [
+                    "share a folder of node one, such as /etc, with a clone of guest 100 and "
+                    "change it as root in there"] * fine, (now, newer, old))
+                if fine and now is not config:
+                    self.assertIn("if its storage can copy a snapshot", found[0]["only"])
+
+    def test_share_it_with_a_copy_in_a_pool(self):
+        """Any new guest lets it in, but only in the pool may it change what is in the way."""
+        config = {"ostype": "l26", "memory": 512, "numa": 1, "scsi0": "disks:vm-100-disk-0",
+                  "ide2": "disks:vm-100-cloudinit,media=cdrom", "hotplug": "memory"}
+        new = ["VM.Allocate", "VM.Config.Disk", "VM.PowerMgmt", "VM.Config.Cloudinit"]
+        for more, fine in ((["VM.Config.HWType"], True), ([], False)):
+            found = self.folder("VM.Clone", config=config, stores=[DISKS], new=new, rights={
+                "/storage/disks": SPACE, "/pool/lab": [*new, "Pool.Audit", *more],
+            }, **{"/pools": [{"poolid": "lab"}]})
+            self.assertEqual(len(found), int(fine))
+            if fine:
+                self.assertIn("VM.Config.HWType", " ".join(found[0]["needs"]))
+
     def test_which_folders_it_can_change(self):
         """A permission stays when somebody deletes what it is for."""
         share, sure = "/mapping/dir/share", "if it gets into guest 100"
@@ -6381,6 +6435,34 @@ class Disks(unittest.TestCase):
         ):
             self.assertEqual(ask(by, its, now, then, "8.4.1", True), plain * after,
                              (by, its, now, then))
+
+    def test_the_users_of_an_older_copy(self):
+        """A clone of a snapshot has the users of that time."""
+        disk, one = {"rootfs": "disks:subvol-101-disk-0"}, {"unprivileged": 1}
+        low = {"lxc": [["lxc.idmap", f"{kind} 0 200000 65536"] for kind in "ug"]}
+        lxc, new = "/nodes/one/lxc/101", ["VM.Allocate", "VM.Config.Disk", "VM.PowerMgmt",
+                                          "VM.Console"]
+        for its, now, old, fits in (
+            (one, one, low, False), (one, low, one, True), (low, one, low, True),
+            (low, low, one, False), (low, one, {}, True), ({}, {}, one, False), ({}, one, {}, True),
+        ):
+            for shown in ("tty", "shell"):  # the console now
+                report = self.examine(
+                    {"/vms/100": ["VM.Audit"], "/storage/disks": [*WHOLE_STORAGE, *SPACE],
+                     "/vms/101": ["VM.Audit", "VM.Clone"], "/vms": new},
+                    kinds=("lxc", "lxc"), version="8.4.1", new=new,
+                    config={"rootfs": "disks:subvol-100-disk-0", **its}, store={
+                        "type": "lvmthin", "content": "rootdir"},
+                    **{f"{lxc}/config": {**disk, **now, "cmode": shown},
+                       f"{lxc}/snapshot": [{"name": "a", "snaptime": 5}],
+                       f"{lxc}/snapshot/a/config": {**disk, **old, "cmode": "shell"},
+                       "/cluster/resources": [guest(100, "lxc"),
+                                              guest(101, "lxc", status="stopped")],
+                       "/cluster/nextid": "900"})
+                found = [step for entry in report["guests"] if entry["id"] == 100
+                         for step in entry["ways"] if "clone of guest 101" in step["how"]]
+                direct = shown == "shell" and (now == its or now == {})
+                self.assertEqual(len(found), int(fits or direct), (its, now, old, shown))
 
     def test_more_than_one_older_state(self):
         """The newest snapshot that lets it in may have the wrong users, and an older one not."""
@@ -7629,6 +7711,26 @@ class Changes(unittest.TestCase):
                                    for some in (want, found))
                     self.assertEqual(found, want, (acl, who, path))
 
+    def test_a_permission_that_is_not_propagated(self):
+        """It hides those of a group on this path, but not on those below, which have no entry."""
+        mine = [entry("bob@pve", "PVEUserAdmin", "/access/groups")]
+        whole = [entry("bob@pve", "PVEAuditor", "/access", 0), entry("ops", "All", "/access")]
+        for ops in (whole, [*whole, entry("ops", "PVEAuditor", "/")]):
+            report = self.cluster(entry("ann@pve", "Own", "/"), *ops, who=mine, groups={
+                "ops": {"ann@pve"}}, roles={"Own": ["VM.Audit"]}).examine()
+            self.assertEqual(len(report["full_control"]), 1)
+            did = report["full_control"][0]["how"]
+            self.assertTrue(did.startswith('add bob@pve to the group "ops" and '), did)
+            self.assertTrue(did.endswith("which gives it every right"), did)
+        users = [entry("bob@pve", role, path) for role, path in (
+            ("PVEAuditor", "/access"), ("Users", "/access/groups"))]
+        for stays, count in ((0, 1), (1, 0)):
+            found = self.ways(entry("bob@pve", "See", "/vms", stays), entry("ops", "Agent", "/vms"),
+                              who=[entry("bob@pve", "See", "/"), *users], groups={"ops": set()},
+                              roles={"Users": ["User.Modify"]})
+            did = f'add bob@pve to the group "ops" and {self.RUNS}'
+            self.assertEqual(how(found), [did] * count)
+
     def test_join_a_group_with_a_guest(self):
         ops = entry("ops", "Agent", "/vms/100")
         found = self.ways(ops, groups={"ops": set()})
@@ -7904,6 +8006,16 @@ class Changes(unittest.TestCase):
         text = quenvelt.show(report)
         self.assertIn("Guests it can take over: at least 7 of 60", text)
         self.assertIn("Backups it can delete: at least 0 of 0", text)
+
+    def test_groups_that_it_may_remove(self):
+        """One of these can hold it back, but it does not see the permissions of any."""
+        note = "it may add and remove groups, but not see who has which rights"
+        roles = {"Groups": ["Group.Allocate"], "Look": ["Sys.Audit"]}
+        groups = entry("bob@pve", "Groups", "/access/groups")
+        for more, want in (([], [note]), ([entry("bob@pve", "Look", "/access")], [])):
+            report = self.cluster(groups, who=more, roles=roles).examine()
+            self.assertEqual(report["unknown"], want)
+        self.assertEqual(self.cluster(who=[], roles=roles).examine()["unknown"], [])
 
     def test_many_notes(self):
         """Only the first few of those that say the same for another group."""
