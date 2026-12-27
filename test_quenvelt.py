@@ -4,6 +4,7 @@
 
 import argparse
 import contextlib
+import errno
 import http.client
 import http.server
 import io
@@ -30,6 +31,16 @@ AUDIT = "Datastore.Audit"
 WHOLE_STORAGE = ["Datastore.Allocate", AUDIT]
 
 
+ROLES = [  # as every account sees them, but shorter
+    {"roleid": "Administrator", "privs": f"{ADMIN},Sys.Modify,Sys.Audit,VM.Audit", "special": 1},
+    {"roleid": "PVEAuditor", "privs": "Sys.Audit,VM.Audit", "special": 1},
+    {"roleid": "PVEVMUser", "privs": "VM.Audit,VM.Console", "special": 1},
+    {"roleid": "NoAccess", "privs": "", "special": 1},
+    {"roleid": "Deploy", "privs": "Sys.Modify,VM.Audit", "special": 0},
+    {"roleid": "Watch", "privs": "Sys.Audit", "special": 0},
+]
+
+
 class Fake:
     """Answers GET requests from a dictionary. A missing path is refused with 403.
 
@@ -50,6 +61,7 @@ class Fake:
             "/access/groups": [],
             "/access/users": [],
             "/access/domains": [{"realm": "pam", "type": "pam"}, {"realm": "pve", "type": "pve"}],
+            "/access/roles": ROLES,
             "/nodes": [{"node": "one"}],
             "/nodes/one/storage": [],
             "/nodes/one/network": [{"iface": "vmbr0", "type": "bridge"}],
@@ -62,6 +74,8 @@ class Fake:
         if url == "/access/permissions":
             if "userid" in params:
                 privs = self.answers["rights of"][params["userid"]]
+                if isinstance(privs, dict):
+                    privs = privs.get(params["path"])
                 return {params["path"]: dict.fromkeys(privs, 1)} if privs else {}
             if not params:  # paths without any right, as with NoAccess, are left out
                 return {path: privs for path, privs in self.rights.items() if privs}
@@ -142,6 +156,165 @@ class FullControl(unittest.TestCase):
         self.assertEqual(len(self.check(Fake({"/": [ADMIN]}))[0]), 1)
         self.assertEqual(self.check(Fake({"/vms": [ADMIN]})), ([], [], []))
 
+    def test_a_role_that_it_can_change(self):
+        """Who has Sys.Modify on /access can put every right into any role that is not built in."""
+        own, edits = "put every right into its own role on /, which is not built in", "Sys.Modify"
+        for there in ([edits], [edits, "VM.Audit"]):
+            for user in ("bob@pve", "bob@pve!t"):
+                found = self.find(Fake({"/": there, "/access": there}), user)[0]
+                self.assertEqual(how(found), [own])
+                self.assertEqual(found[0]["needs"], ["Sys.Modify on /access"])
+        # A role on / that is not built in, but does not have Sys.Modify itself
+        for right in (edits, ADMIN):
+            for mine, want in ((["Sys.Audit"], [own]), (["VM.Audit", "VM.Console", "x"], [own]),
+                               (["Sys.Audit", "VM.Audit"], []), (["VM.Audit", "VM.Console"], []),
+                               ([], [])):
+                fake = Fake({"/": mine, "/access": [right]})
+                self.assertEqual(self.check(fake)[0], want)
+                self.assertEqual(self.check(fake, "bob@pve!t")[0], [])  # it may have another role
+                free = {"/access/users/bob%40pve/token/t": {"privsep": 0}}
+                fake.answers.update(free)
+                self.assertEqual(self.check(fake, "bob@pve!t")[0], want)
+        self.assertEqual(self.check(Fake({"/": [edits], "/access": ["VM.Audit"]}))[0], [])
+
+    def roles_of_others(self):
+        """What it reads about others, some of them with a role on / that is not built in."""
+        entries = [{"type": "group", "ugid": "ops", "path": "/", "roleid": "Deploy"},
+                   {"type": "group", "ugid": "old", "path": "/", "roleid": "Deleted"},
+                   {"type": "group", "ugid": "off", "path": "/", "roleid": "Watch"},
+                   {"type": "group", "ugid": "off", "path": "/", "roleid": "NoAccess"},
+                   {"type": "group", "ugid": "far", "path": "/vms", "roleid": "Deploy"},
+                   {"type": "user", "ugid": "far", "path": "/", "roleid": "Deploy"},
+                   {"type": "group", "ugid": "weak", "path": "/", "roleid": "PVEAuditor"},
+                   {"type": "group", "ugid": "both", "path": "/", "roleid": "Deploy"},
+                   {"type": "group", "ugid": "both", "path": "/", "roleid": "Administrator"}]
+        groups = [{"groupid": name} for name in ("both", "far", "off", "old", "ops", "weak")]
+        rights = {"eve@pve": ["VM.Audit", "VM.Clone"], "low@pve": ["VM.Audit", "Sys.Audit"]}
+        return {"/access/acl": entries, "/access/groups": groups, "rights of": rights,
+                "/access/users": [{"userid": name} for name in ("bob@pve", *rights)]}
+
+    def test_a_role_of_others_that_it_can_change(self):
+        """Its role on /access can have every right there, but on / it has no such role."""
+        answers = self.roles_of_others()
+        for spread in (True, False):  # an entry that is not propagated is as good
+            mine = ["Sys.Modify", "Sys.Audit"]
+            fake = Fake({"/access": mine}, {"/access": mine} if spread else {}, answers=answers)
+            found, maybe = self.find(fake)
+            self.assertEqual(any(maybe.values()), not spread)  # it does not list all users then
+            put, right = " and put every right into the role ", "Sys.Modify on /access"
+            self.assertEqual(how(found), [
+                'add bob@pve to the group "both", which can do everything',
+                f'add bob@pve to the group "ops"{put}Deploy of this group',
+                f"set a new password for eve@pve{put}of this user on /",
+            ])
+            self.assertEqual([step["needs"] for step in found], [[right]] * 3)
+
+    def test_a_role_of_others_and_its_own_rights_on_users(self):
+        """These do not come from a role that it can change."""
+        users, right = ["User.Modify", "Realm.AllocateUser"], "Sys.Modify on /access"
+        special = {"roleid": "PVEUserAdmin", "privs": ",".join(users), "special": 1}
+        answers = {**self.roles_of_others(), "/access/roles": [*ROLES, special]}
+        rights = {"/access/groups": users, "/access/realm": users}
+        fake = Fake({"/access": ["Sys.Modify", "Sys.Audit"], **rights}, rights, answers=answers)
+        found = self.find(fake)[0]
+        change, realm = "User.Modify on /access/groups", "Realm.AllocateUser on /access/realm/pve"
+        self.assertEqual([step["needs"] for step in found],
+                         [[change], [change, right], [change, realm, right]])
+        # A role on /access/groups that is not built in, one that is, and no right there
+        for there, count in ((["Sys.Audit"], 3), (["VM.Audit", "VM.Console"], 0), ([], 0)):
+            other = {**rights, "/access/groups": there, "/access": ["Sys.Modify", "Sys.Audit"]}
+            fake = Fake(other, other, answers=answers)
+            self.assertEqual(len(self.find(fake)[0]), count)
+        # Without Sys.Modify itself, only users and groups count that can change their own role.
+        fake = Fake({"/access": ["Sys.Audit"], **rights}, rights, answers=answers)
+        both = 'add bob@pve to the group "both", which can do everything'
+        grows = "set a new password for eve@pve and put every right into the role of this user on /"
+        full = "set a new password for eve@pve, who can do everything"
+        own, small, special = ["VM.Audit", "VM.Clone"], ["VM.Audit"], ["VM.Audit", "Sys.Audit"]
+        for top, access, want in ((own, own, []), (own, ["Sys.Modify"], [grows]),
+                                  (own, ["Permissions.Modify"], [grows]), (own, [], []),
+                                  (special, ["Sys.Modify"], []), ([], ["Sys.Modify"], []),
+                                  ([ADMIN], [], [full]), ([ADMIN, *small], small, [full])):
+            answers["rights of"]["eve@pve"] = {"/": top, "/access": access}
+            found = self.find(fake)[0]
+            self.assertEqual(how(found), [both, *want])
+            if want:
+                self.assertEqual(found[1]["needs"], [change, realm])
+
+    def test_a_group_that_can_change_its_own_role(self):
+        """Such as one for a tool that sets up guests, which often has Sys.Modify on /."""
+        put = " and put every right into the role {} of this group"
+        joins = 'add bob@pve to the group "{}"' + put
+        makes = 'create a new user in the group "{}"' + put
+        roles = [*ROLES, {"roleid": "Tool", "privs": "Sys.Modify,VM.Audit"},
+                 {"roleid": "Small", "privs": "VM.Audit"},
+                 {"roleid": "Rights", "privs": "Permissions.Modify"}]
+
+        def entry(name, role, path="/", propagate=1, kind="group"):
+            return {"type": kind, "ugid": name, "path": path, "roleid": role,
+                    "propagate": propagate}
+
+        def look(*entries, member="", more=()):
+            names = [{"groupid": "tools", "users": member}, {"groupid": "keep", "users": "bob@pve"}]
+            fake = self.seeing(**{"/access/roles": roles, "/access/groups": names,
+                                  "/access/users": [], "/access/acl": entries})
+            fake.rights["/access"].update(dict.fromkeys(more, 1))
+            return self.find(fake)[0]
+
+        def answer(*entries, **more):
+            return how(look(*entries, **more))
+
+        tool = entry("tools", "Tool")
+        self.assertEqual(answer(tool), [joins.format("tools", "Tool")])
+        change, realm = "User.Modify on /access/groups", "Realm.AllocateUser on /access/realm/pve"
+        self.assertEqual(look(tool)[0]["needs"], [change])
+        self.assertEqual(answer(entry("tools", "Tool", propagate=0)), [])
+        self.assertEqual(answer(entry("tools", "Small")), [])
+        # The entry of the group on /access beats the one on /.
+        small = entry("tools", "Small")
+        self.assertEqual(answer(tool, entry("tools", "PVEAuditor", "/access")), [])
+        for role in ("Tool", "Rights"):
+            for propagate in (0, 1):
+                there = entry("tools", role, "/access", propagate)
+                self.assertEqual(answer(small, there), [joins.format("tools", "Small")])
+        self.assertEqual(answer(small, entry("tools", "Tool", "/vms")), [])
+        self.assertEqual(answer(small, entry("tools", "Tool", "/access", kind="user")), [])
+        # So do entries of the account and of its groups, but a new user has none of them.
+        for mine in (entry("bob@pve", "PVEUserAdmin", "/access", kind="user"),
+                     entry("keep", "PVEUserAdmin", "/access")):
+            for member in ("", "bob@pve"):
+                self.assertEqual(answer(tool, mine, member=member), [makes.format("tools", "Tool")])
+        self.assertEqual(look(tool, mine)[0]["needs"], [change, realm])
+        # It does not matter if the account can change roles, or if the group can do everything.
+        self.assertEqual(answer(tool, mine, more=["Sys.Modify"]), [joins.format("tools", "Tool")])
+        admins = [entry("tools", "Administrator"), entry("bob@pve", "PVEAuditor", kind="user")]
+        full = 'the group "tools", which can do everything'
+        self.assertEqual(answer(admins[0], mine), [f"add bob@pve to {full}"])
+        # An entry of its own on / beats those of the group, even if it is in it already.
+        for member in ("", "bob@pve"):
+            self.assertEqual(answer(*admins, member=member), [f"create a new user in {full}"])
+        for other in (entry("eve@pve", "PVEUserAdmin", "/access", kind="user"),
+                      entry("ops", "PVEUserAdmin", "/access"),
+                      entry("bob@pve", "PVEUserAdmin", "/access/realm", kind="user")):
+            self.assertEqual(answer(tool, other), [joins.format("tools", "Tool")])
+
+    def test_a_token_and_a_role_that_it_can_change(self):
+        """It does not see the members of a hidden group, and its user may be one of them."""
+        change = {f"/access/groups/{name}": ["User.Modify"] for name in ("ops", "weak", "hidden")}
+        for path in ("/access/groups", "/access/realm"):  # here it can change nothing
+            change[path] = ["VM.Audit", "VM.Console"]
+        answers = {**self.roles_of_others(), "/access/users/bob%40pve/token/t": {"privsep": 0},
+                   "/access/groups": [{"groupid": "ops"}, {"groupid": "weak"}]}
+        for mine, want in ((["Sys.Audit", "Sys.Modify"], ["ops"]), (["Sys.Audit"], [])):
+            fake = Fake({"/access": mine, **change}, change, answers=answers)
+            self.assertEqual(self.find(fake, "bob@pve!t")[1]["groups"], want)
+
+    def test_version_8_and_a_role_that_it_can_change(self):
+        found = self.find(Fake({"/access": ["Sys.Modify"]}, {"/access": ["Sys.Modify"]}),
+                          version=OLD)[0]
+        self.assertEqual(how(found), ["make an API token for root@pam"])
+        self.assertEqual(found[0]["needs"], ["Sys.Modify on /access"])
+
     def blind(self, **more):
         """May change users, but may not see what they are allowed to do."""
         return Fake(
@@ -189,10 +362,6 @@ class FullControl(unittest.TestCase):
             {"/access/groups": privs, "/access/realm": privs},
             answers={
                 "/access/groups": [{"groupid": "admins", "users": "eve@pve"}, {"groupid": "ops"}],
-                "/access/roles": [
-                    {"roleid": "Administrator", "privs": ADMIN + ",VM.Audit"},
-                    {"roleid": "PVEAuditor", "privs": "VM.Audit"},
-                ],
                 "/access/acl": [
                     {"type": "group", "ugid": "admins", "path": "/", "roleid": "Administrator"},
                     {"type": "group", "ugid": "ops", "path": "/", "roleid": "PVEAuditor"},
@@ -274,7 +443,8 @@ class FullControl(unittest.TestCase):
         groups = [{"groupid": "x", "users": "bob@pve"}]
         more = {"/access/users": users, "/access/groups": groups, "rights of": {"bob@pve": [ADMIN]}}
         rights = {"/access": ["Sys.Audit"], "/access/groups/x": ["User.Modify"]}
-        fake = Fake(rights, answers={**self.seeing().answers, **more})
+        entry = {"type": "token", "ugid": "bob@pve!t", "path": "/access", "roleid": "PVEAuditor"}
+        fake = Fake(rights, answers={**self.seeing(acl=[entry]).answers, **more})
         want = ["make an API token for bob@pve, who can do everything"]
         self.assertEqual(self.check(fake, "bob@pve!t", OLD)[0], want)
         self.assertEqual(self.check(fake, "bob@pve!t")[0], [])
@@ -297,7 +467,15 @@ class FullControl(unittest.TestCase):
         self.assertEqual(joins[0], ['add bob@pve to the group "admins", which can do everything'])
         makes = ['create a new user in the group "admins", which can do everything']
         self.assertEqual(self.check(self.seeing(**{path: {}}), "bob@pve!t")[0], makes)
-        self.assertEqual(self.check(self.seeing(), "bob@pve!t")[0], makes)
+        # It may not look at itself. Then only a limited token can have an entry of its own.
+        self.assertEqual(self.check(self.seeing(), "bob@pve!t")[0], joins[0])
+        entry = {"type": "token", "ugid": "bob@pve!t", "path": "/access", "roleid": "PVEUserAdmin"}
+        for other, want in (({}, makes), ({"ugid": "bob@pve!x"}, joins[0]),
+                            ({"type": "user"}, joins[0])):
+            fake = self.seeing(acl=[{**entry, **other}])
+            self.assertEqual(self.check(fake, "bob@pve!t")[0], want)
+        maybe = self.check(self.blind(), "bob@pve!t")  # it does not see any entry
+        self.assertEqual(maybe, ([], ["admins", "ops"], []))
 
     def test_limited_to_some_groups(self):
         groups = [{"groupid": "staff", "users": "bob@pve,amy@pve"}, {"groupid": "admins"}]
@@ -497,6 +675,10 @@ class Guests(unittest.TestCase):
         self.assertTrue(found[0]["only"].endswith(" and once somebody starts it"))
         found = self.ways([AGENT_RIGHT, "VM.PowerMgmt"], {"agent": 1}, **stopped)
         self.assertNotIn("starts it", found[0]["only"])
+        self.assertEqual(found[0]["needs"], [AGENT_RIGHT, "VM.PowerMgmt"])
+        found = self.ways(["VM.Config.Cloudinit", "VM.PowerMgmt"],
+                          {"ide2": "disks:vm-100-cloudinit,media=cdrom"}, **stopped)
+        self.assertEqual(found[0]["needs"], ["VM.Config.Cloudinit", "VM.PowerMgmt"])
         found = self.ways(["VM.Console"], {"cmode": "shell"}, "lxc", **stopped)
         self.assertEqual(found[0]["only"], "once somebody starts it")
         found = self.ways(["VM.Console"], {"cmode": "shell"}, "lxc")
@@ -2542,6 +2724,16 @@ class Login(unittest.TestCase):
                     return str(end.code) + err.getvalue()
         return out.getvalue()
 
+    def test_a_reader_that_stops_early(self):
+        """The error has another name on Windows. Other errors, such as a full disk, are shown."""
+        with mock.patch("os.dup2") as closed:
+            for number, count in ((errno.EPIPE, 1), (errno.EINVAL, 2)):
+                with mock.patch("quenvelt.main", side_effect=OSError(number, "x")):
+                    quenvelt._run()
+                self.assertEqual(closed.call_count, count)
+            with mock.patch("quenvelt.main", side_effect=OSError(errno.ENOSPC, "x")):
+                self.assertRaises(OSError, quenvelt._run)
+
     def test_program(self):
         self.assertIn("Full control of Proxmox: no", self.run_main("-u", "bob@pve", "-p", "x"))
         report = json.loads(self.run_main("-u", "bob@pve", "-p", "x", "--json"))
@@ -2700,6 +2892,27 @@ class Certificate(unittest.TestCase):
     def test_fingerprint(self):
         self.login(pin=self.fingerprint)
         self.assertEqual(len(Server.seen), 1)
+
+    def test_time_to_answer(self):
+        """The node itself waits 30 seconds for others, so it gets more than this."""
+        api = quenvelt.Api("127.0.0.1", self.server.server_port, insecure=True)
+        connection = quenvelt.Connection(api.host, api.port, timeout=30, context=api.context)
+        self.addCleanup(connection.close)
+        connection.connect()
+        self.assertEqual(connection.sock.gettimeout(), 60)
+
+    def test_a_reader_that_stops_early(self):
+        command = [sys.executable, "-B", quenvelt.__file__, "-u", "bob@pve", "-p", "x"]
+        target = [f"127.0.0.1:{self.server.server_port}", "--fingerprint", self.fingerprint]
+        for closed in (False, True):
+            with subprocess.Popen([*command, *target], stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as program:
+                if closed:
+                    program.stdout.close()
+                else:
+                    self.assertIn(b"Full control of Proxmox: no", program.stdout.read())
+                self.assertEqual(program.stderr.read(), b"")
+            self.assertEqual(program.returncode, 0)
 
     def test_another_fingerprint(self):
         with self.assertRaisesRegex(quenvelt.Failure, "another fingerprint"):

@@ -69,13 +69,16 @@ in the log of the node.
 | Way | Privileges |
 |---|---|
 | give itself any role | `Permissions.Modify` on `/` |
+| put every right into its own role | `Sys.Modify` on `/access`, and a role on `/` that is not a built-in one. An account with `Sys.Modify` on `/` has both, if it is propagated |
 | join a group that can do everything | `User.Modify` on this group and on a group that it is in, or on `/access/groups` |
 | create a user in such a group | `User.Modify` on the group and `Realm.AllocateUser` on a realm of the type `pve` |
 | set a new password for a user who can do everything | `User.Modify` on a group of the user or on `/access/groups`, and `Realm.AllocateUser` on a realm of the type `pve`. Not with a token |
 | make an API token for `root@pam` or another user who can do everything | `User.Modify` on a group of the user or on `/access/groups`, on Proxmox VE 8 and on 9 before libpve-access-control 9.2.1 |
 
 An account that has `Permissions.Modify` on one of these paths can give itself the privileges
-that it needs there, so this counts as well.
+that it needs there, so this counts as well. With `Sys.Modify` on `/access`, an account can change
+every role that is not a built-in one. So this counts too, if the account, the group or the other
+user has such a role there. It is enough if the group or the other user has `Sys.Modify`.
 
 An account needs `Sys.Audit` on `/access` to see what groups and other users may do. Without it
 the answer can be `MAYBE`, with the names of the groups and users that it can take over.
@@ -103,12 +106,13 @@ the answer can be `MAYBE`, with the names of the groups and users that it can ta
 
 Proxmox VE asks for no right on a backup that goes back to its old number, so the name of the
 backup is enough. It has the number of the guest and the time of the backup in it, and the log of
-the backup job shows it. This also works for guests that are deleted. A note says so if the
-account can use it.
+the backup job shows it. This also works for guests that are deleted, unless the option `next-id`
+of the datacenter forbids using a number again. A note says so if the account can use it.
 
 Some ways work after the next restart of the guest. An account that can make a backup of it does
 not have to wait for that, because a backup in the mode `stop` restarts a running guest. This
-does not work if the guest is in high availability.
+does not work if the guest is in high availability. A guest that is off has to be started for most
+ways, with `VM.PowerMgmt` or by somebody else.
 
 The last four and a restore of a container over itself also need:
 
@@ -189,20 +193,25 @@ again.
 - What the account may still do with a guest that has an entry of its own in the permissions, or
   that it gives one, after it moved the guest out of its pool. The way through another pool may
   then be missing.
-- All that follows from `Permissions.Modify` on `/vms` or `/access`, if it is not propagated and
-  the account has other rights further down, such as on a guest in a pool. If it has `NoAccess`
-  there, Proxmox VE does not say so, and the answer can be wrong.
+- All that follows from `Permissions.Modify` on `/vms` or `/access`, or from `Sys.Modify` on
+  `/access`, if it is not propagated and the account has other rights further down, such as on a
+  guest in a pool. If it has `NoAccess` there, Proxmox VE does not say so, and the answer can be
+  wrong.
+- What it can do with guests and backups after it changed a role, if it has `Sys.Modify` on
+  `/access` but no role on `/` that it can change.
 - Several of these ways one after the other, such as moving a guest into another pool and then
-  restoring a backup over it.
+  restoring a backup over it, or joining two groups of which one may change the role of the other.
+- That a role has the same privileges as a built-in one, but can be changed.
 - That a `NoAccess` of one of its groups hides what another of its groups may do, if it has no
   `Sys.Audit` on `/access`. It could then leave the first group.
-- What an account can do with rights on nodes, storages and mappings, such as `Sys.Modify`,
-  `Datastore.Allocate` on all of `/storage`, or `Mapping.Modify`, which can open folders of a node
-  to a guest.
+- What an account can do with rights on nodes, storages and mappings, such as `Sys.Modify` on
+  `/nodes`, `Datastore.Allocate` on all of `/storage`, or `Mapping.Modify`, which can open folders
+  of a node to a guest.
 - That a template can be turned back into a normal guest and started. It only looks for copies.
-- Ways over a realm, such as an LDAP server that the account can change, over the disk of one
-  guest in another guest, over the network that a guest starts from, and over devices of the
-  node that a guest uses.
+- Copying the disk of a virtual machine into another one. This only takes `VM.Clone` on the first
+  one, `VM.Config.Disk` on the second one, and `Datastore.AllocateSpace` on a storage.
+- Ways over a realm, such as an LDAP server that the account can change, over the network that a
+  guest starts from, and over devices of the node that a guest uses.
 - That a restore on Proxmox VE 8 can start a guest which the account may not start. It knows this
   for new guests, and for a restore into a pool of the account.
 - What an account could do after it joined a group that is strong, but cannot do everything.
