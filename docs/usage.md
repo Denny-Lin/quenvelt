@@ -101,7 +101,7 @@ Exit code: 0 done, whatever it found, 1 error, 2 wrong usage, 130 stopped with C
 - **Conditions** are in brackets after a way. `if` is something that `quenvelt` could not find out,
   or that you have to do, such as connecting to another node. `with` names the package version that
   is needed. `once` and `after` are things that have not happened yet, such as somebody starting the
-  guest.
+  guest. This can also be your own account, if it has the privilege for that.
 - Two texts in brackets are hints and no conditions. `the account is switched off, but it can switch
   it on` is one. The other is `for more than its files once somebody starts it`: the account can
   open the files on the disk now, but it controls the running guest only after somebody starts it.
