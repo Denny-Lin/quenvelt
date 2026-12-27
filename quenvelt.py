@@ -18,7 +18,6 @@ import copy
 import datetime
 import errno
 import functools
-import functools
 import getpass
 import hashlib
 import http.client
@@ -181,6 +180,7 @@ POOL_LEVELS = 3  # a pool can be in another one, up to this
 OLDER = 5  # how many older backups of a guest it reads in every storage, to find a better way
 OLDER_IN_ALL = 500  # and how many of all guests
 ENCRYPTED = "if its disk is not encrypted"
+OWN_SYSTEM = re.compile(r"start it from (another CD|that)\b")  # an image that it brought
 LOSES = "which loses everything newer"  # of a guest that goes back to an old snapshot
 CLOUD_INIT = "if cloud-init is installed in it"  # which its drive does not say
 CLOUDBASE = "if Cloudbase-Init is installed in it"  # the same for Windows
@@ -318,14 +318,15 @@ class Release(tuple):
     def has(self, rule):
         """True or False, or None if the server does not show how old the package is.
 
-        No version 8 has the rules of version 9.
+        No version 8 has the rules of version 9. But if the version is a guess, the packages count.
         """
-        if self < (min(9, *rule.release[:1]),):
-            return False
         if self.known and self >= rule.release:
             return True
-        if self.seen is None:
+        old = self < (min(9, *rule.release[:1]),)
+        if self.seen is None and not (old and self.known):
             self.seen = self.read()
+        if old and (self.known or newer(self.seen, rule) is None):
+            return False
         if self.near is None and not self.seen:
             self.near = self.others()
         every = {newer(there, rule) for there in (self.near or {"": self.seen}).values()}
@@ -820,7 +821,8 @@ class World:
     TOP = ("/", "/access", "/access/groups", "/nodes", "/pool", "/sdn", "/storage", "/vms")
 
     def __init__(
-        self, acl, roles, groups, limited=None, pools=None, built_in=(), names=(), gone=()
+        self, acl, roles, groups, limited=None, pools=None, built_in=(), names=(), gone=(),
+        absent=()
     ):
         self.acl = {}  # the entries on every path, such as {("user", "bob@pve"): {role: 1}}
         for entry in acl:
@@ -832,6 +834,7 @@ class World:
         self.limited = limited or {}  # tokens, and if they have rights of their own
         self.pools = pools or {}  # the pools of a path such as /vms/100
         self.names = names  # of all pools that it can see
+        self.absent = absent  # those that only have an entry, as it could see them otherwise
         self.maybe_in = {}  # the other pools that a path may be in, None for one without a name
         self.wrong = set()  # paths with less than this says, for a reason that it does not see
         self.open_token = False  # it does not know if the token that asks has limits
@@ -998,7 +1001,7 @@ class World:
         """The pools whose members this account does not see, None for one without a name."""
         names = {path[len("/pool/") :] for path in self.acl if path.startswith("/pool/")}
         blind = "Pool.Audit" not in self.privs(who, f"/pool/{UNUSED}")
-        return sorted(names - set(self.names)) + [None] * blind
+        return sorted(names - {*self.names, *self.absent}) + [None] * blind
 
     def is_denied(self, who, name):
         """Does this pool take all rights away from an account on what is in the pool?"""
@@ -1093,6 +1096,9 @@ def read_world(api, user, rights):
         unseen = {name for name in groups.keys() - listed if ("group", name) not in gone}
     doubtful = {name for name in groups.keys() - listed if ("group", name) not in gone}
     pools, names = read_pools(api)
+    paths = {entry["path"] for entry in acl if entry["path"].startswith("/pool/")}
+    absent = {path[len("/pool/") :] for path in paths if "Pool.Audit" in rights.ask(path)}
+    absent -= set(names)
     token = token_of(user)
     limits = [True]
     if token:
@@ -1102,7 +1108,7 @@ def read_world(api, user, rights):
         except (Refused, NoAnswer):
             limits = [True, False]  # only one of them may fit to what the server says
     worlds = [
-        World(acl, roles, groups, {user: limit}, pools, built_in, names, gone)
+        World(acl, roles, groups, {user: limit}, pools, built_in, names, gone, absent)
         for limit in limits
     ]
     worlds = [world for world in worlds if world.fits(user, rights)]
@@ -1151,8 +1157,19 @@ def way(how, *needs, only=None, **more):
 @functools.lru_cache(maxsize=100_000)
 def also(*conditions):
     """All of these conditions, each of them once. One can consist of several."""
-    parts = (part for some in conditions if some for part in SEVERAL.split(some))
-    return " and ".join(dict.fromkeys(parts))
+    parts = dict.fromkeys(part for some in conditions if some for part in SEVERAL.split(some))
+    if sum(part.startswith("with ") for part in parts) > 1:
+        strictest = {}  # of two versions of one package, only one matters
+        for part in parts:
+            found = re.fullmatch(r"with (\S+) (older than )?(\S+?)( or later)?", part)
+            if found:
+                version = order(found[3])
+                old = strictest.setdefault((found[1], found[2]), (version, part))
+                if version < old[0] if found[2] else version > old[0]:
+                    strictest[found[1], found[2]] = version, part
+                parts[part] = found[1], found[2]
+        parts = [part for part, key in parts.items() if not key or strictest[key][1] == part]
+    return " and ".join(parts)
 
 
 def trouble(step):
@@ -1184,7 +1201,7 @@ def without(step, condition):
 
 def version_in(step):
     """The version of Proxmox VE that a way needs as a node does not say its own, see either."""
-    found = re.match(r"if .*? runs? Proxmox VE ([89])(?= and |$)", step.get("only", ""))
+    found = re.search(r"if .*? runs? Proxmox VE ([89])(?= and |$)", step.get("only", ""))
     return found and found[1]
 
 
@@ -1598,7 +1615,8 @@ def full_control(api, user, rights, version):
 # was since it changed the roles.
 State = collections.namedtuple("State", "world who no_password did needs only since")
 TRIES = 2000  # how many changes it tries
-FEW = 4  # of so many groups, it tries every combination
+FEW = 4  # of so many groups, it tries every combination, and of one more permission
+ALONE = 20  # of so many permissions that hold it back, it tries to remove each one alone
 RESULTS = 200  # and for how many of the results it looks at all guests and backups
 SHOWN = 5  # how many changes it describes that give rights on something it may not list now
 
@@ -1810,7 +1828,12 @@ class Climb:
 
         # It can remove an entry with which it has less than without it.
         without = list(filter(None, (self.without(state, path, rights) for path in world.acl)))
-        for some in [*([one] for one in without if 1 < len(without) < 6), without]:
+        alone = without if len(without) > 1 else []
+        if len(without) > FEW + 1:  # not every combination, but each one, and all of them
+            again = any((did or "").startswith("remove the permissions") for did in state.did)
+            alone = [] if again else without[:ALONE]
+            self.cut = self.cut or not again and len(without) > ALONE
+        for some in [*([one] for one in alone), without]:
             if some:
                 names = " and ".join(sorted({name for *_, names in some for name in names}))
                 paths = ", ".join(path for path, *_ in some)
@@ -2210,7 +2233,7 @@ class Nodes:
     def __init__(self, api, rights=None, release="9"):
         self.api, self.rights = api, rights
         self.names, self.silent, self.off = [], {}, set()
-        self.unsure = {}  # the nodes that did not say their version, and why
+        self.unsure = set()  # the nodes that did not say their version
         self.old = set()  # those that it takes for version 8, and the others for version 9
         self.used = set()  # those of them that somebody asked for
         for node in sorted(api.get("/nodes"), key=lambda node: node["node"]):
@@ -2226,7 +2249,7 @@ class Nodes:
             first = Release(text, lambda: packages_of(self, asked), self.packages)
             self.releases = {None: first, asked: first}
         else:
-            self.releases, self.unsure[None] = {}, "it is missing in the answer"
+            self.releases = {}
 
     def packages(self):
         """The versions of the packages on every node that may be the one that it asks."""
@@ -2248,23 +2271,21 @@ class Nodes:
 
     def release(self, node=None):
         """The version of this node, or of the one that it asks."""
-        if node not in self.releases and node not in self.unsure:
-            try:
-                found = Release(self.get(node, "/version").get("version"))
-                if found.known:
-                    found = Release(".".join(map(str, found)), lambda: packages_of(self, node))
-                    self.releases[node] = found
-                else:
-                    self.unsure[node] = "it is missing in the answer"
-            except (Refused, NoAnswer) as error:
-                self.unsure[node] = str(error)
         if node in self.releases:
             return self.releases[node]
+        name, others = node or self.asked, dict if node else self.packages
+        packages = functools.partial(packages_of, self, name)
+        if node not in self.unsure:
+            text = None
+            with contextlib.suppress(Refused, NoAnswer):
+                text = self.get(name, "/version").get("version")
+            found = Release(text or packages().get("pve-manager"), packages, others)
+            if found.known:
+                self.releases[node] = found
+                return found
+            self.unsure.add(node)
         self.used.add(node)
-        guess = "8" if node in self.old else "9"
-        found = Release(guess)
-        if node is None:
-            found = Release(guess, lambda: packages_of(self, self.asked), self.packages)
+        found = Release("8" if node in self.old else "9", packages, others)
         found.known = False
         return found
 
@@ -3917,16 +3938,25 @@ class Guests:
         runs, power = guest.get("status") == "running", "VM.PowerMgmt" in mine
         asks, again = STARTS_WITH_A_RIGHT[kind], STARTS_AGAIN[kind]
         free = version.has(asks) is False or runs and version.has(again)
-        start, known = [], None
+        start, known, also_before = [], None, None
         if power and not free:
             start = ["VM.PowerMgmt"]
         elif not free and runs and version.has(again) is None:
             known = version.since(again)
+            also_before = version.before(asks) if version.has(asks) is None else None
         elif not free and version.has(asks) is None:
             known = version.before(asks)
         elif not free:
             known = "once somebody starts it"
         ways, locked = [], lock_of(guest)
+
+        def fitting(first, starts, *others):
+            """All these conditions, or None if no version of a package can have them.
+
+            starts are those for the start, of which one is enough.
+            """
+            tries = (also(first, one, *others) for one in starts)
+            return next((only for only in tries if not never(only)), None)
 
         def busy(settings):
             """The condition if it may not start with these, as another guest has a device."""
@@ -3943,13 +3973,13 @@ class Guests:
             by_snapshot = (["VM.Snapshot"], "restart it with a snapshot", None)
             its = mine - {"VM.PowerMgmt"} if runs else mine
             for step in self.direct_ways(guest, its, config, by_snapshot):
-                when = known
+                when = [known, also_before] if also_before else [known]
                 changes = {need for need in step["needs"] if need.startswith("VM.Config.")}
                 if runs and changes and not (kind == "qemu" and changes in CHANGE_AT_ONCE):
                     # The guest has to stop first, or the change is not in the snapshot.
                     if version.has(asks):
                         continue
-                    when = version.before(asks)
+                    when = [version.before(asks)]
                 how, needs = step["how"], [*dict.fromkeys([*step["needs"], *start])]
                 if "VM.Snapshot" not in needs:
                     if runs:
@@ -3957,8 +3987,9 @@ class Guests:
                     needs = [*step["needs"], "VM.Snapshot", *start]
                     how = f"start it with a snapshot and {how}"
                 reads = {"reads": True} if step.get("reads") else {}
-                only = also(able, when, locked, step.get("only"), busy(config))
-                ways.append(way(how, *needs, only=only, **reads))
+                only = fitting(able, when, locked, step.get("only"), busy(config))
+                if only is not None:
+                    ways.append(way(how, *needs, only=only, **reads))
         newer = []
         for name, saved, whole in self.saved_in_snapshots(guest):
             volumes = None
@@ -3976,7 +4007,7 @@ class Guests:
                 if further is False:
                     continue
                 only = NOTHING_IN_THE_WAY
-            only = also(only, self.lacks(guest, saved), busy(saved)) or None
+            only, starts = also(only, self.lacks(guest, saved), busy(saved)) or None, [None]
             memory = saved.get("vmstate")  # then it goes on from there, without a start
             if memory:
                 if not runs and version.has(again) is not False:
@@ -3988,7 +4019,7 @@ class Guests:
                         only = also(only, version.before(again))
                 first = f"{first}, {LOSES},"
             else:
-                needs, only = [*needs, *start], also(only, known)
+                needs, starts = [*needs, *start], [known, also_before] if also_before else [known]
                 first = f"{first} and start it, {LOSES},"
             for step in direct(saved, None, False):
                 how, more = step["how"], step.get("only", "")
@@ -3998,7 +4029,9 @@ class Guests:
                     how, more = how.partition(" and ")[2], has_open_menu(saved)
                 wants = dict.fromkeys([*needs, *step["needs"]])
                 reads = {"reads": True} if step.get("reads") else {}
-                only_if = also(only, locked, more)
+                only_if = fitting(only, starts, locked, more)
+                if only_if is None:
+                    continue
                 ways.append(way(f"{first} and {how}", *wants, only=only_if, then=saved, **reads))
             if is_sure(ways) and not every:
                 break
@@ -4098,7 +4131,7 @@ class Guests:
         storage, unread, seen = self.storages[source.storage], {}, []
         items, read = self.backups_of(guest, storage), 0
         for item in items[: OLDER + 1]:
-            known = (item["node"], item["volid"]) in self.read
+            known = self.readers(item, storage)
             if read and not known and self.older >= OLDER_IN_ALL:
                 break
             read += 1
@@ -4935,12 +4968,12 @@ class Guests:
             return []
         kind, node = guest["type"], guest["node"]
         version = self.release(node)
-        rights, since = self.turns_back(kind, version, mine)
+        (rights, since), one = self.turns_back(kind, version, mine), []
         if rights == ["VM.Allocate"]:  # changing any setting takes one of these as well
-            able = {name for name in mine if name.startswith("VM.Config.")}
-            able = able & {"VM.Config.Disk"} or able or {"VM.Config.Options"}  # may need this one
-            rights = [*rights, min(able)]
-        if not {*rights, "VM.PowerMgmt"} <= mine:
+            some = {name for name in mine if name.startswith("VM.Config.")}
+            some = some & {"VM.Config.Disk"} or some or {"VM.Config.Options"}  # it may need this
+            one = [min(some)]
+        if not {*rights, *one, "VM.PowerMgmt"} <= mine:
             return []
         if kind == "lxc":  # it starts even if the others are read-only
             disks = [volume_in(config.get("rootfs"))]
@@ -4989,7 +5022,9 @@ class Guests:
         ways = []
         for step in best(step for step in direct(config) if not step.get("reads")):
             for how, needs, unsure in tries:
-                needs = dict.fromkeys([*rights, *needs, "VM.PowerMgmt", *step["needs"]])
+                others = [*needs, "VM.PowerMgmt", *step["needs"]]
+                some = [] if any(need.startswith("VM.Config.") for need in others) else one
+                needs = dict.fromkeys([*rights, *some, *others])
                 only = also(*unsure, clones, since, step.get("only"), lock_of(guest), busy)
                 if not never(only):
                     ways.append(way(f"{how}, start it and {step['how']}", *needs, only=only))
@@ -5060,7 +5095,7 @@ class Guests:
         found = {}
         for node in sorted(nodes):
             release = self.release(node)
-            reads = node == item["node"] and self.read.get((node, item["volid"])) is not None
+            reads = self.read.get((node, item["volid"])) is not None
             if reads or not release.has(NO_TAR_FILES):
                 only = None if reads else release.before(NO_TAR_FILES)
                 found.setdefault(only, set()).add(node)
@@ -5089,19 +5124,33 @@ class Guests:
 
         older says if it is not the newest one of a guest. Of these, it reads only so many.
         """
-        key, place = (item["node"], item["volid"]), (item["node"], name)
-        if key not in self.read and place not in self.slow:
-            self.read[key] = None
-            if type_of(item) == OPENVZ:
-                return None
-            self.older += older
+        storage, volume = self.storages[name], item["volid"]
+        asked = self.readers(item, storage)
+        if asked or type_of(item) == OPENVZ:
+            found = (self.read[node, volume] for node in asked)
+            return next((saved for saved in found if saved is not None), None)
+        more = sorted(storage["nodes"] - {item["node"]}) if storage["shared"] else []
+        nodes = [node for node in [item["node"], *more] if (node, name) not in self.slow]
+        # If one node cannot read it, another one may, but not all of them are asked.
+        nodes = [node for node in nodes if node not in self.nodes.silent][:2]
+        self.older += older and bool(nodes)
+        for node in nodes:
+            self.read[node, volume] = None
             try:
-                text = self.nodes.get(key[0], "/vzdump/extractconfig", volume=key[1])
-                self.read[key], item["opened"] = settings_of(text), True
+                text = self.nodes.get(node, "/vzdump/extractconfig", volume=volume)
+                self.read[node, volume], item["opened"] = settings_of(text), True
+                return self.read[node, volume]
             except (Refused, NoAnswer) as error:
                 if too_late(error):
-                    self.slow.add(place)
-        return self.read.get(key)
+                    self.slow.add((node, name))
+                elif error.status == 403:  # it is the same on every node
+                    break
+        return None
+
+    def readers(self, item, storage):
+        """The nodes that it asked for the settings in this backup."""
+        nodes = storage["nodes"] | {item["node"]} if storage["shared"] else {item["node"]}
+        return [node for node in sorted(nodes) if (node, item["volid"]) in self.read]
 
     def later(self, guest, config):
         """The settings of a guest after its next start. config has those that are in force."""
@@ -5129,7 +5178,7 @@ class Guests:
         for name, storage in sorted(self.storages.items()):
             items = self.backups_of(guest, storage)
             for older, item in enumerate(items[: OLDER + 1]):
-                known = (item["node"], item["volid"]) in self.read
+                known = self.readers(item, storage)
                 if older and not known and self.older >= OLDER_IN_ALL:
                     doubt(guest, not_read(len(items) - older, name))
                     break
@@ -5364,6 +5413,8 @@ class Guests:
                 if trouble(step) > 1:
                     continue
                 only = f"if it gets into guest {number}" if "only" in step else None
+                if step.get("only") == ENCRYPTED and OWN_SYSTEM.search(step["how"]):
+                    only = None  # a system of its own does not need the disk of this guest
                 only = also(only, self.rights.unsure(f"/vms/{number}", f"guest {number}"), off)
                 if guest.get("lock"):
                     only = also(only, f"once guest {number} is not locked any more")
@@ -5889,10 +5940,12 @@ class Guests:
                 break
             again, tried = tried is not None, places | (tried or set())
             for guest, ways, disks in entries:
-                least = min(map(rank, ways), default=(4, 0))
-                if again and self.inside(ways + guest.get("spare", [])):
+                least, spare = min(map(rank, ways), default=(4, 0)), guest.setdefault("spare", [])
+                if again and self.inside(ways + spare):
                     continue  # else each of two guests could be the way into the other one
-                if least > (0, 0):
+                # A copy does not help to open the disks of others.
+                inner = min(map(rank, self.stones(ways + spare, guest["mine"])), default=(4, 0))
+                if max(least, inner) > (0, 0):
                     config = configs.get(guest["vmid"])
                     given = guest, disks, machines, config, owners
                     more = self.nodes.either(
@@ -5907,6 +5960,11 @@ class Guests:
                         for version in (None, "8", "9")
                     }
                     ways += [step for step in more if rank(step) < limits[version_in(step)]]
+                    spare += [
+                        {**step, "spare": True}
+                        for step in self.by_tools(more, guest["mine"])
+                        if step not in ways and rank(step) < inner
+                    ]
         # Known gap: this only says so, see also not_followed.
         starts = {
             guest["vmid"]
@@ -6637,7 +6695,8 @@ def gains(rights, later, storages, before):
     ]
     but = f" except what is in {' and '.join(denied)}" if denied else ""
     pools = {path for path in later.entries if path.startswith("/pool/")}
-    hidden = {path for path in pools if path[len("/pool/") :] not in rights.world.names}
+    listed = {*rights.world.names, *rights.world.absent}
+    hidden = {path for path in pools if path[len("/pool/") :] not in listed}
     for path, words, names, listing in (
         ("/vms", "all guests", ("VM.", "Permissions."), {"VM.Audit"}),
         ("/storage", "all storages", ("Datastore.", "Permissions."),
@@ -6719,12 +6778,19 @@ def follow(guests, states, nodes, storages, before, notes, gaps):
         before.older, before.waited = after.older, after.waited  # one limit for all states
         for entry in listed:
             key = key_of(entry)
-            mine = [*entries.get(key, {"ways": []})["ways"], *better.get(key, ())]
-            only = now.unsure(f"/vms/{entry['id']}")
-            for step in best(entry["ways"]):
-                step = Climb.told(state, {**step, "only": also(only, step.get("only"))})
-                if rank(step) < min(map(rank, mine), default=(4, 0)):
-                    better[key], chosen[key] = [step], state
+            ways, only = entries.get(key, {"ways": []})["ways"], now.unsure(f"/vms/{entry['id']}")
+            for release in (None, "8", "9"):  # for each version on its own, as in all_disks
+                for step in best(one for one in entry["ways"] if version_in(one) == release):
+                    step = Climb.told(state, {**step, "only": also(only, step.get("only"))})
+                    had = better.get(key, [])
+                    now_fit = [one for one in had + ways if version_in(one) in (None, release)]
+                    if rank(step) >= min(map(rank, now_fit), default=(4, 0)):
+                        continue
+                    better[key] = [
+                        one for one in had
+                        if version_in(one) != release and (release or rank(one) < rank(step))
+                    ] + [step]
+                    chosen[key] = state
                     entries.setdefault(key, {**entry, "ways": [], "unknown": []})
             if key in entries:
                 add(set(entry["unknown"]) - set(entries[key]["unknown"]), state,
