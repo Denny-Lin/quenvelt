@@ -5,15 +5,15 @@ Bug reports, results from other Proxmox VE versions and pull requests are welcom
 ## Report a problem
 
 Open an issue with your Proxmox VE version, the roles of the account and the paths they are
-set on, and what `quenvelt` said. Take out host names, user names, guest names and secrets
-first. Please send code as a pull request, not in an issue, because only a pull request asks
+set on, and what `quenvelt` said. There is a form for it. Take out addresses, host names, user
+names, guest names and secrets first. Please send code as a pull request, not in an issue, because only a pull request asks
 you to sign the agreement below.
 
 ## Send a change
 
 1. For anything bigger than a small fix, open an issue first, so that no work is wasted.
 2. Keep it small: Python 3.9 or later, standard library only, one file.
-3. It only reads. Apart from the login, it sends nothing but GET requests.
+3. `quenvelt` must only read. Apart from the login, it may send nothing but GET requests.
 4. A new way in needs proof: try it on a Proxmox VE of your own, once with the rights it needs
    and once with one of them missing, and say in the pull request what happened.
 5. Add a test that fails without your change, and run `python3 -m unittest`.

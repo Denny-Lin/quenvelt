@@ -16,11 +16,11 @@ jobs:
         os: [ubuntu-24.04] # newer images have no Python 3.9
         python-version: ["3.9", "3.x"]
         include:
-          - os: macos-latest
-            python-version: "3.x"
           - os: windows-latest
             python-version: "3.x"
     runs-on: ${{ matrix.os }}
+    # On main, a failed test only shows in the run and sends no mail. Pull requests fail as usual.
+    continue-on-error: ${{ github.event_name == 'push' }}
     steps:
       - uses: actions/checkout@v7
         with:

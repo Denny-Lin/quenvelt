@@ -1,7 +1,5 @@
 # quenvelt
 
-[![Test](https://github.com/Denny-Lin/quenvelt/actions/workflows/test.yml/badge.svg)](https://github.com/Denny-Lin/quenvelt/actions/workflows/test.yml)
-
 **Show how far one Proxmox VE account or API token can reach.** For Proxmox VE 8 and 9.
 
 Proxmox shows which privileges an account has, but not what they add up to. `quenvelt` logs in with
@@ -11,16 +9,18 @@ one account and works out whether it can:
 - take over virtual machines and containers: get in as root, or open a copy
 - delete backups, including protected ones
 
-> **Work in progress.** It does not find everything yet, and the tests on real servers are not
-> finished. Use it only on systems that you own or are allowed to test.
+> **Work in progress.** It does not find everything yet (see the
+> [known gaps](https://github.com/Denny-Lin/quenvelt/issues/1), help is welcome), and the tests on
+> real servers are not finished. Use it only on systems that you own or are allowed to test.
 
 ## Features
 
-- Answers for every guest, from its settings, the permissions and the storages
-- Names the way: what to do, which privileges it takes and what else has to be true
+- Answers for every guest that the account can see, has a permission of its own on, or has a
+  backup of
+- Explains each way: what to do, which privileges it takes and what else has to be true
 - Follows several steps, such as joining a group first
 - Only reads: apart from the login, it sends nothing but GET requests
-- Knows that the rules differ between versions, also within 8 and within 9
+- Knows which rules changed between versions, also within 8 and within 9
 - One Python file without dependencies, and JSON output
 
 ## Example
@@ -39,6 +39,7 @@ Guests it can take over: 4 of 5
   100 files, 102 secret
     - write any file as root or SYSTEM with the guest agent
         with VM.GuestAgent.FileWrite
+    ...
     - set a new password or SSH key with cloud-init and restart it
         with VM.Config.Cloudinit, VM.PowerMgmt
     ...
@@ -54,8 +55,8 @@ Backups it can delete: 4 of 5, and maybe 1 more
   ...
 ```
 
-This is part of what it printed on a test node with five guests, after 49 requests and 0.7 seconds.
-See [all of it](https://github.com/Denny-Lin/quenvelt/blob/main/docs/usage.md#example).
+This is part of what it printed on a test node with five guests. See
+[all of it](https://github.com/Denny-Lin/quenvelt/blob/main/docs/usage.md#example).
 
 ## Installation
 
@@ -71,20 +72,20 @@ If you want the command `quenvelt`, run `pipx install .` in this folder.
 
 ## Usage
 
-With an account. It asks for the password:
+With an account (it asks for the password):
 
 ```
 python3 quenvelt.py 10.0.0.5 -u bob@pve
 ```
 
-With an API token. It asks for the secret:
+With an API token (it asks for the secret):
 
 ```
 python3 quenvelt.py 10.0.0.5 -u 'bob@pve!backup'
 ```
 
-If your computer does not trust the certificate of the node, it stops and shows the fingerprint. If
-that is the right one, add it with `--fingerprint`. In a test network, `-k` accepts any certificate.
+If your computer does not trust the certificate of the node, `quenvelt` stops and shows the
+fingerprint. If that is the right one, add it with `--fingerprint`. In a test network, `-k` accepts any certificate.
 
 ## Documentation
 
@@ -96,7 +97,7 @@ If it finds nothing, that is no proof that the account is harmless.
 ## Contributing
 
 Bug reports, results from other Proxmox VE versions and pull requests are welcome, see
-[CONTRIBUTING.md](https://github.com/Denny-Lin/quenvelt/blob/main/CONTRIBUTING.md). Contributors agree to a short
+[CONTRIBUTING.md](https://github.com/Denny-Lin/quenvelt/blob/main/CONTRIBUTING.md). Contributors agree to a
 [license agreement](https://github.com/Denny-Lin/quenvelt/blob/main/CLA.md) before their first pull request can be merged.
 
 ## License
