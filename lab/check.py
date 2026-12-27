@@ -659,6 +659,7 @@ def copier():
     node("pct destroy 900", check=False)
     done = c.task("POST", "/nodes/pve/lxc", vmid=900, net0="name=eth0", **again)
     same("copier: restores without a network on 9 only", done == "OK", NINE)
+    print("  the network of the copy:", node("pct config 900 | grep ^net", check=False).strip())
     if NINE:
         same("copier: is root in the copy", open_copy("copier", c, 900, "copied-password"), True)
     node("pct stop 900; pct destroy 900", check=False)
@@ -2090,6 +2091,73 @@ def balancer():
     print(node("qm stop 931; qm destroy 931; qm unlock 101; qm config 101", check=False))
 
 
+def sent_elsewhere():
+    """What the other cluster refuses, although it gets a token of root@pam."""
+    role("Sender", "Datastore.Audit Sys.Audit VM.Audit VM.Migrate VM.Config.Disk")
+    me = user("sender", ("/", "Sender"))
+    c = Client(*me)
+    node("pct stop 200; pct clone 200 346 --full 1; pct start 200; qm create 347 --memory 64 --scsi0 disks:1; mkdir -p /var/lib/vz/snippets; "
+         "printf '#!/bin/sh\n' > /var/lib/vz/snippets/hook.sh; chmod +x /var/lib/vz/snippets/hook.sh; pvesm set local --content iso,vztmpl,backup,snippets")
+    settle()
+    print_ = node("openssl x509 -in /etc/pve/local/pve-ssl.pem -noout -fingerprint -sha256").strip().split("=")[1]
+    given = {"target_endpoint": f"apitoken=PVEAPIToken={ROOT[0]}={ROOT[1]},host=127.0.0.1,fingerprint={print_}",
+             "target_storage": "disks", "target_bridge": "vmbr0", **({"allow_new_uid": 1} if NINE else {})}
+    how = "migrate it to a Proxmox VE that you control and open it there"
+    for kind, tool, number, settings in (
+        ("lxc", "pct", 346, (("features", "nesting=1,keyctl=1"), ("hookscript", "local:snippets/hook.sh"), ("dev0", "/dev/null"), ("features", "nesting=1"))),
+        ("qemu", "qm", 347, (("args", "-name other"), ("hookscript", "local:snippets/hook.sh"), ("affinity", "0"), ("spice_enhancements", "foldersharing=1"), ("description", "x"))),
+    ):
+        for name, value in settings:
+            fine = value in ("nesting=1", "x")
+            node(f"{tool} set {number} --{name} '{value}'")
+            same(f"sent elsewhere: {number} with {name} {value}: claimed", ways(look(*me), number), [how] if fine else [])
+            done = c.task("POST", f"/nodes/pve/{kind}/{number}/remote_migrate", target_vmid=932, **given)
+            print("   ", done)
+            same(f"sent elsewhere: {number} with {name} {value}: works", done == "OK", fine)
+            same(f"sent elsewhere: {number} with {name} {value}: is there", "932" in node(f"{tool} list"), fine)
+            node(f"{tool} unlock {number}; {tool} unlock 932; {tool} destroy 932; {tool} set {number} --delete {name}", check=False)
+        node(f"{tool} destroy {number}", check=False)
+
+
+def token_of_root():
+    """A limited token of root@pam with a role of its own on / that has little, but all rights on /access."""
+    role("Auto", "VM.Audit Group.Allocate")
+    t = token("root@pam", "auto", 1, ("/", "Auto"), ("/access", "Administrator"))
+    r, c = look(*t), Client(*t)
+    same("token of root: claimed", full(r), [OWN_ROLE])
+    same("token of root: not yet", c("PUT", "/access/acl", path="/", roles="Administrator", tokens=t[0])[0], 403)
+    grows("token of root", c, "Auto", t[0])
+    node("pveum user token remove root@pam auto")
+
+
+def network_of_the_old_pool():
+    """While a backup goes over the guest itself, its old pool still counts. That is enough for its network."""
+    no_pools()
+    node("pvesh create /pools --poolid zoo; pvesh create /pools --poolid lab; ip link add vmbr9 type bridge; ip link set vmbr9 up; "
+         "qm clone 100 348 --full 1 --name again; pvesh set /pools --poolid zoo --vms 348", check=False)
+    settle()
+    role("OldPool", "Pool.Audit VM.Audit VM.Backup VM.Config.Network")
+    role("OldPool2", "Pool.Audit VM.Audit VM.Backup")
+    role("NewPool", f"Pool.Audit VM.Audit VM.PowerMgmt {AGENT}")
+    want = "back it up, restore it over itself in the pool lab and open that"
+    archive = None
+    for name in ("OldPool2", "OldPool"):
+        me = user("netless", ("/pool/zoo", name), ("/pool/lab", "NewPool"), ("/storage", "PVEDatastoreUser"), ("/sdn/zones/localnetwork/vmbr9", "PVESDNUser"))
+        r, c = look(*me), Client(*me)
+        same(f"old pool: {name}: claimed", has(r, 348, want), name == "OldPool")
+        archive = archive or (same("old pool: backup", c.task("POST", "/nodes/pve/vzdump", vmid=348, storage="nightly", mode="stop"), "OK") or newest_backup(c, 348))
+        given = {"archive": archive, "force": 1, "storage": "disks", "pool": "lab"}
+        same(f"old pool: {name}: not with its network", c.task("POST", "/nodes/pve/qemu", vmid=348, **given) == "OK", False)
+        net = "virtio" if NINE else "virtio,bridge=vmbr9"
+        done = c.task("POST", "/nodes/pve/qemu", vmid=348, net0=net, **given)
+        same(f"old pool: {name}: restores it", done == "OK", name == "OldPool")
+    same("old pool: the right is gone", c("PUT", "/nodes/pve/qemu/348/config", net0="virtio")[0], 403)
+    same("old pool: starts it", c.task("POST", "/nodes/pve/qemu/348/status/start"), "OK")
+    same("old pool: agent answers", agent_up(348), True)
+    same("old pool: is root in it", "uid=0(root)" in run_in(c, 348), True)
+    node("qm stop 348; qm destroy 348 --purge 1; ip link delete vmbr9; pvesh delete /pools --poolid zoo; pvesh delete /pools --poolid lab", check=False)
+
+
 def replaced_devices():
     """A USB stick of the node, as home automation uses it, keeps others from the copy, but not from a restore."""
     role("Copier", "VM.Audit VM.Backup VM.Clone")
@@ -2583,7 +2651,7 @@ def main():
                  cloner, agent_switched_off, other_cd, boot_menu, deleted_guest, over_its_own_guest,
                  privileged_container, tpm_and_devices, editor_of_users, hidden_group,
                  mover, pool_by_name, groups_without_access, what_a_restore_deletes, start_with_a_restore, clone_needs_more,
-                 start_command, own_cd, balancer, replaced_devices, target_that_runs, later, snapshots,
+                 start_command, own_cd, balancer, sent_elsewhere, token_of_root, network_of_the_old_pool, replaced_devices, target_that_runs, later, snapshots,
                  known_name, settings_of_deleted_guests, cloud_drive, own_pool, lost_with_the_pool, only_in_the_backup, older_backup,
                  renamed_backup, member_with_less, not_propagated, unseen_pool, back_into_a_pool, names_of_pools,
                  drive_after_a_restore, switched_on_later,
