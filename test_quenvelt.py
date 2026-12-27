@@ -1215,7 +1215,7 @@ class Guests(unittest.TestCase):
         self.assertEqual(found[0]["needs"][:2], ["VM.Clone", "VM.PowerMgmt"])
         self.assertNotIn("only", found[0])
         found = self.copy(["VM.Clone", "VM.Snapshot"], {}, new=new)
-        want = "if its storage can copy a snapshot, which ZFS cannot"
+        want = "if its storage can copy a snapshot"
         self.assertEqual(found[0]["only"], want)
         self.assertEqual(found[0]["needs"][:2], ["VM.Clone", "VM.Snapshot"])
         found = self.copy(["VM.Clone"], {"parent": "before"}, new=new)
@@ -1224,6 +1224,10 @@ class Guests(unittest.TestCase):
         net = {"net0": "name=eth0,bridge=vmbr0"}  # a clone keeps its network
         found = self.copy(["VM.Clone"], net, new=[*new, "VM.Config.Network"])
         self.assertEqual(found, [])
+        chip = {"agent": 1, "tpmstate0": "disks:x", "parent": "before"}  # in a virtual machine
+        for mine in (["VM.Clone"], ["VM.Clone", "VM.Snapshot"]):
+            found = self.copy(mine, chip, "qemu", new=[*new, AGENT_RIGHT])
+            self.assertTrue(found[0]["only"].startswith(f"{want}, which ZFS cannot and if"))
         folder = {"mp0": "volume=/srv,mp=/srv"}
         self.assertEqual(self.copy(["VM.Clone"], folder, new=new), [])
         self.assertEqual(len(self.copy(["VM.Clone"], {"description": "/srv"}, new=new)), 1)
@@ -1616,7 +1620,8 @@ class Guests(unittest.TestCase):
         self.assertEqual(notes(paths={"/storage/bk": WHOLE_STORAGE}), [])  # it sees them all
         self.assertEqual(len(notes(paths={"/storage/bk": SPACE})), 1)
         self.assertEqual(notes(paths={"/storage/bk": SPACE}, new=[*privs, "VM.Backup"]), [])
-        self.assertEqual(len(notes(new=["VM.Backup"])), 1)
+        audit = {"/storage/bk": [AUDIT]}  # which is not enough to see a backup
+        self.assertEqual(len(notes(paths=audit, new=[*privs, "VM.Backup"])), 1)
         self.assertEqual(notes(stores=[BACKUPS]), [])
         self.assertEqual(notes(paths={"/pool/p": privs[:2]}), [])
         self.assertEqual(notes(paths={"/pool/p": [privs[0], *privs[2:]]}), [])

@@ -169,6 +169,7 @@ again.
   changed during version 9, it names the package that has to be older or newer, or it goes by the
   stricter rule.
   It takes the version of the node that you name for all nodes of the cluster.
+- Changes that wait for the next restart of a guest. It goes by the settings that are in force.
 - What the backup server allows. It has permissions of its own.
 - Rights that a `NoAccess` on `/vms` or on a single VLAN takes away again. Proxmox VE does not say
   so in the permissions, and the rights of a pool then do not count.

@@ -50,7 +50,7 @@ GUEST_RIGHTS = {
 }
 COPIES = {"VM.Allocate", "VM.Backup", "VM.Clone", "VM.Migrate"}
 LATER = "after its next restart"
-COPIES_SNAPSHOTS = "if its storage can copy a snapshot, which ZFS cannot"
+COPIES_SNAPSHOTS = "if its storage can copy a snapshot"
 KNOWS_BACKUP = "if it knows the name of a backup"
 OVER_SSH = "if you can reach it with SSH"
 UNREAD = "if its settings, which could not be read, need no other right"
@@ -938,16 +938,18 @@ class Guests:
             if None in clone:
                 return
             blocks = guest["type"] == "lxc" or "tpmstate0" in config
+            # The node mounts the snapshot of a container, which also works on ZFS.
+            copies = COPIES_SNAPSHOTS + ("" if guest["type"] == "lxc" else ", which ZFS cannot")
             if status != "running" or template or not blocks:
                 yield "clone it", clone, None, {node}, False
             elif "VM.PowerMgmt" in mine:
                 yield "stop it, clone it", [*clone, "VM.PowerMgmt"], None, {node}, False
             elif "VM.Snapshot" in mine:
                 needs = [*clone, "VM.Snapshot"]
-                yield "clone a snapshot of it", needs, COPIES_SNAPSHOTS, {node}, False
+                yield "clone a snapshot of it", needs, copies, {node}, False
             elif config.get("parent"):
                 how = f"clone its snapshot {config['parent']}"
-                yield how, clone, COPIES_SNAPSHOTS, {node}, False
+                yield how, clone, copies, {node}, False
             else:
                 yield "clone it", clone, "once somebody stops it", {node}, False
 
