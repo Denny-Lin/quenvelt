@@ -469,7 +469,8 @@ class FullControl(unittest.TestCase):
                        "rights of": {"ann@pve": ["Permissions.Modify"]},
                        "/access/acl": [entry("ann@pve", "Administrator")]}
             if factors is not None:
-                answers["/access/tfa"] = [{"userid": "ann@pve", "entries": factors}]
+                answers["/access/tfa"] = [{"userid": "bob@pve", "entries": [{"id": "y"}]},
+                                          {"userid": "ann@pve", "entries": factors}]
             if realms:
                 answers["/access/domains"] = realms
             rights = {"/access": ["Sys.Audit"], "/access/groups": ["User.Modify"],
@@ -904,6 +905,27 @@ class Guests(unittest.TestCase):
                                "right", only="if")]
         self.assertEqual(quenvelt.with_answer(others, None), others)
         self.assertEqual(quenvelt.with_answer(others, set()), others)
+        # A way that only reads is marked as such, so that it does not count as a takeover.
+        every = [quenvelt.way(f"{quenvelt.AGENT_DOES[0][0]} with the guest agent", "right")]
+        read, = quenvelt.with_answer(every, {"file-open", "file-read"})
+        self.assertIs(read["reads"], True)
+        for commands in ({"exec"}, {"set-user-password"}, {"file-open", "file-write"}):
+            self.assertNotIn("reads", quenvelt.with_answer(every, commands)[0])
+
+    def test_a_slow_agent_does_not_stop_the_node(self):
+        """A question to an agent may take too long, but the node itself works."""
+        rights = {"/vms": ["VM.Audit", "VM.GuestAgent.Unrestricted"]}
+        fake = Fake(rights, rights, answers={
+            "/cluster/resources": [guest(100), guest(101)],
+            **{f"/nodes/one/qemu/{number}/config": {"agent": "1"} for number in (100, 101)},
+            "/nodes/one/qemu/100/agent/info": quenvelt.NoAnswer("timed out"),
+            "/nodes/one/qemu/101/agent/info": {"result": {"supported_commands": [
+                {"name": "guest-exec", "enabled": True}]}}})
+        first, second = quenvelt.examine(fake, "bob@pve")["guests"]
+        self.assertEqual(first["ways"][0]["only"], "if the agent runs in the guest and allows it")
+        self.assertEqual(how(second["ways"]),
+                         ["run commands as root or SYSTEM with the guest agent"])
+        self.assertNotIn("only", second["ways"][0])
 
     def test_many_agents_that_do_not_answer(self):
         """The server waits for each of them, so the program stops asking after a while."""
@@ -1224,6 +1246,31 @@ class Guests(unittest.TestCase):
         # One of the two is enough.
         found = ways(*mine, "VM.Config.CDROM")
         self.assertEqual(how(found), [want.replace("a disk image", "a CD image")])
+
+    def test_the_storages_for_a_disk_image(self):
+        """Both of them have to be on the same node, whichever it is."""
+        def store(content, *nodes, right=AUDIT):
+            rights = {right, "Datastore.AllocateTemplate", *SPACE}
+            return {"content": {content}, "rights": rights, "nodes": set(nodes)}
+
+        both = {"a": store("import", "one", "two"), "b": store("images", "two", "three")}
+        want = ["Datastore.AllocateTemplate on /storage/a", "Datastore.Audit on /storage/a",
+                "Datastore.AllocateSpace on /storage/b"]
+        for node, found in (("one", None), ("two", want), ("three", None), (None, want)):
+            self.assertEqual(quenvelt.image_for(both, node), found)
+        apart = {"a": store("import", "one"), "b": store("images", "two")}
+        self.assertIsNone(quenvelt.image_for(apart, None))
+        self.assertIsNone(quenvelt.image_for({}, None))
+        # Whoever may give itself all rights on a storage needs no other one there.
+        every, own = f"{ADMIN} on /storage/a", "Datastore.AllocateTemplate"
+        for rights, needs in (({ADMIN}, [every, every]), ({own}, None), ({AUDIT}, None),
+                              ({ADMIN, AUDIT}, [every, f"{AUDIT} on /storage/a"]),
+                              ({own, AUDIT}, [f"{own} on /storage/a", f"{AUDIT} on /storage/a"])):
+            here = {"a": {**both["a"], "rights": rights, "cds": set()}, "b": both["b"]}
+            found = quenvelt.image_for(here, "two")
+            self.assertEqual(found, needs and [*needs, want[2]])
+            here["a"]["content"] = {"iso"}
+            self.assertEqual(quenvelt.cd_for(here, "two"), (needs, True) if needs else None)
 
     def test_a_disk_image_for_a_copy(self):
         """A restore that starts the copy cannot give it a new disk as well."""
@@ -4762,12 +4809,15 @@ class Report(unittest.TestCase):
             found = others(rights, ("one", "two"))[0]
             self.assertEqual(found, [(f"open the login prompt of the node {names}",
                                       [f"Sys.Console on {path}" for path in rights])])
-        for path, right in (("/storage", "Datastore.Allocate"), ("/mapping/dir", "Mapping.Modify"),
+        for path, right in (("/", "Sys.Modify"), ("/", "Sys.Console"), ("/nodes/one", "Sys.Modify"),
+                            ("/storage", "Datastore.Allocate"), ("/mapping/dir", "Mapping.Modify"),
                             ("/access/realm", "Realm.Allocate"), ("/sdn", "SDN.Allocate")):
             self.assertEqual([needs for _, needs in others({path: [right]})[0]],
                              [[f"{right} on {path}"]])
-            self.assertEqual(others({path: [right.replace("Modify", "Use").replace(
-                "Allocate", "Audit")]})[0], [])
+            self.assertEqual(others({path: ["Sys.Audit"]})[0], [])
+        # A right on something for all nodes is named once.
+        self.assertEqual(others({"/sdn": ["SDN.Allocate"]}, ("one", "two"))[0],
+                         [("change the networks of the cluster", ["SDN.Allocate on /sdn"])])
         found, text = others({"/": [ADMIN], "/nodes/one": ["Sys.PowerMgmt"]})
         self.assertEqual(found, [])
         self.assertNotIn("may lead further", text)

@@ -1590,7 +1590,7 @@ def with_answer(ways, commands):
     known, end = [], " with the guest agent"
     for step in ways:
         does = step["how"].removesuffix(end)
-        if does not in dict(AGENT_DOES) or not step["how"].endswith(end):
+        if does not in dict(AGENT_DOES):
             known.append(step)
         elif commands is None:
             only = "once the agent runs in the guest, which it does not now, and if it allows it"
@@ -2397,12 +2397,11 @@ class Guests:
                     break
         return best(moves)
 
-    def ask_agent(self, guest, config, mine, ways):
+    def ask_agent(self, guest, mine, ways):
         """Ask the agent of a guest what it allows, if one of the ways needs it."""
         may = {"VM.Monitor", AGENT + "Audit", AGENT + "Unrestricted"} & mine
-        off = config is not None and not is_on(config.get("agent"))
         # The server waits three seconds for an agent that does not answer.
-        if off or not may or with_answer(ways, None) == ways or self.waited > PATIENCE:
+        if not may or with_answer(ways, None) == ways or self.waited > PATIENCE:
             return ways
         start = time.monotonic()
         try:
@@ -2463,8 +2462,8 @@ class Guests:
             )
             if kind == "lxc" and not found:
                 found = self.overwrite_ways(guest, config, mine)
-            if kind == "qemu" and guest.get("status") == "running":
-                found = self.ask_agent(guest, config, mine, found)
+            if guest.get("status") == "running":
+                found = self.ask_agent(guest, mine, found)
             for step in found if guest.get("status") == "stopped" else ():
                 if "VM.PowerMgmt" not in mine:
                     only = step.get("only", "").removesuffix(LATER).removesuffix(" and ")
@@ -3256,7 +3255,7 @@ def other_rights(rights, nodes):
     ways = []
     for privilege, path, does in OTHER_RIGHTS:
         found = {}
-        for node in nodes.names if "{}" in path else [""]:
+        for node in nodes.names:
             right = held(rights.ask(path.format(node)), privilege, path.format(node))
             if right:
                 found[node] = right
