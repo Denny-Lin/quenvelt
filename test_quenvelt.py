@@ -12105,6 +12105,60 @@ class Together(unittest.TestCase):
                 "Pool.Allocate on /pool/lab", "VM.Monitor on /pool/lab",
                 "VM.PowerMgmt on guest 100"])
 
+    def test_the_disk_of_a_guest_with_the_rights_of_the_next_pool(self):
+        disk = "disks:200/vm-200-disk-0.qcow2"
+        secret, space = "if its disk is not encrypted", "Datastore.AllocateSpace on /storage/disks"
+        into = ["VM.Allocate", "Pool.Allocate on /pool/lab"]
+        whole = "Datastore.Allocate on /storage/disks"
+        for status, mine, pool, storage, words, needs, only, reads in (
+            ("stopped", ["VM.Allocate"], ["VM.Clone"], SPACE, "copy its disk",
+             [*into, "VM.Clone on /pool/lab", space], secret, True),
+            ("stopped", [], ["VM.Clone"], SPACE, None, None, None, None),
+            ("stopped", ["VM.Allocate"], ["VM.Audit"], SPACE, None, None, None, None),
+            ("running", ["VM.Allocate"], ["VM.PowerMgmt"], WHOLE_STORAGE,
+             "stop it, attach its disk", [*into, "VM.PowerMgmt on /pool/lab", whole], secret, None),
+            ("stopped", ["VM.Allocate"], ["VM.PowerMgmt"], WHOLE_STORAGE, "attach its disk",
+             [*into, "VM.PowerMgmt on /pool/lab", whole], secret, None),
+            ("stopped", ["VM.Allocate"], ["VM.Config.Disk"], [AUDIT], "attach its disk",
+             [*into, "VM.Config.Disk on /pool/lab", "Datastore.Audit on /storage/disks"],
+             f"{secret} and for more than its files once somebody starts it", None),
+        ):  # fmt: skip
+            # Guest 201 uses the disk of guest 200 too.
+            acl = [entry("bob@pve", "mine", "/vms/200", 0), entry("bob@pve", "see", "/vms/201", 0),
+                   entry("bob@pve", "helper", "/vms/101", 0), entry("bob@pve", "lab", "/pool/lab"),
+                   entry("bob@pve", "disks", "/storage/disks"), entry("bob@pve", "pools", "/pool"),
+                   entry("bob@pve", "acl", "/access")]
+            roles = {"mine": ["VM.Audit", *mine], "see": ["VM.Audit"], "disks": storage,
+                     "pools": ["Pool.Audit"],
+                     "helper": ["VM.Audit", "VM.Config.Disk", "VM.Console", "VM.PowerMgmt"],
+                     "lab": ["Pool.Audit", "Pool.Allocate", *pool], "acl": ["Sys.Audit"]}
+            settings = {"scsi0": disk, "ostype": "win11", "hotplug": "disk"}
+            fake = Cluster("bob@pve", acl, roles, pools={"lab": []}, **{
+                "/pools": [{"poolid": "lab"}], "/nodes/one/storage": [{**DISKS, "type": "dir"}],
+                "/cluster/resources": [{**guest(n), "status": status} for n in (101, 200, 201)],
+                "/nodes/one/qemu/101/config": {"ostype": "l26", "hotplug": "disk"},
+                "/nodes/one/qemu/200/config": settings, "/nodes/one/qemu/201/config": settings})
+            found = {g["id"]: g["ways"] for g in quenvelt.examine(fake, "bob@pve")["guests"]}
+            about = [step for step in found[200] if "move it into the pool lab" in step["how"]]
+            if words is None:
+                self.assertEqual(about, [])
+                self.assertNotIn("move guest 200", str(found[201]))
+                continue
+            self.assertEqual(how(about), [
+                f"move it into the pool lab and {words} to guest 101 and open it there"])
+            self.assertEqual(about[0]["needs"], [
+                *needs, "VM.Config.Disk, VM.Console, VM.PowerMgmt on guest 101"])
+            self.assertEqual(about[0]["only"], f"{only} and if it gets into guest 101")
+            self.assertEqual(about[0].get("reads"), reads)
+            if pool != ["VM.Clone"]:
+                continue
+            # Its owner may also be another guest than the one that uses it.
+            moved = [step for step in found[201] if "move guest 200" in step["how"]]
+            self.assertEqual(how(moved), [
+                f"move guest 200 into the pool lab and {words} to guest 101 and open it there"])
+            self.assertEqual(moved[0]["needs"], [
+                "VM.Allocate on guest 200", *about[0]["needs"][1:]])
+
     def test_the_newest_backup_after_a_move(self):
         """Datastore.Allocate only prunes. The pool adds the right to delete the last one."""
         note = ("it can also delete the newest backup of guest 100 in storage bk once it moves the "

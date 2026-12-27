@@ -5158,7 +5158,7 @@ class Guests:
             number: sorted(disks, key=lambda disk: disk.small) for number, disks in found.items()
         }
 
-    def attach(self, guest, disk):
+    def attach(self, guest, disk, owners=()):
         """What it takes to attach a disk of this guest to another one, on which nodes, and a
         condition.
         """
@@ -5175,7 +5175,9 @@ class Guests:
             needs = [whole]
         elif owner is not None and "Datastore.Audit" in storage["rights"]:
             other = "" if owner == int(guest["vmid"]) else f" on guest {owner}"
-            mine = self.rights.ask(f"/vms/{owner}") if other else guest["mine"]
+            mine = (owners[owner] if other and owner in owners else guest)["mine"]
+            if other and owner not in owners:
+                mine = self.rights.ask(f"/vms/{owner}")
             if str(owner) != owner_in_volume(disk.volume):  # no entry is for this path
                 other = f" on /vms/{owner_in_volume(disk.volume)}"
                 mine = self.rights.below("/vms")
@@ -5412,7 +5414,7 @@ class Guests:
             power = [stop] if stop and not still else []
             locked = lock_of(guest) if power and blocked(guest, stop) else None
             locked = also(locked, self.off(guest) if power and not free else None) or None
-            needs, nodes, denied = self.attach(guest, disk)
+            needs, nodes, denied = self.attach(guest, disk, owners)
             shared = self.storages.get(disk.volume.partition(":")[0], {}).get("shared")
             at = disk.node if guest["visible"] or not shared else None  # where it is in use
             secret = ENCRYPTED if disk.kind == "qemu" else None  # a node has to read the others
@@ -5532,6 +5534,35 @@ class Guests:
                         if f" of guest {guest['vmid']} " not in f"{machine.name} ":
                             found += opened_in(machine)
         return best(ways) + best(rest)
+
+    def moved_disk_ways(self, guest, disks, machines, config, owners):
+        """The same after it has moved the guest, or the owner of a disk, into another pool."""
+        found, whose = [], {int(guest["vmid"]): guest}
+        rights = {"VM.Clone", "VM.Config.Disk", "VM.PowerMgmt", "Permissions.Modify"}
+        for owner in {owner_of(disk.volume) for disk in disks} & owners.keys():
+            whose.setdefault(owner, owners[owner])
+        for number, owner in sorted(whose.items()) if guest["visible"] else ():
+            itself, name = owner is guest, f"guest {number}"
+            for words, needed, only, after, path, there in self.moves(owner, owner["mine"]):
+                if not there & rights:
+                    continue
+                moved = {**owner, "mine": after}
+                given = moved if itself else guest, disks, machines, config
+                before = {need if itself else f"{need} on {name}": need for need in there}
+                if not itself:
+                    needed = [need if " on " in need else f"{need} on {name}" for need in needed]
+                for step in self.disk_ways(*given, {**owners, number: moved}):
+                    needs = [f"{before[n]} on {path}" if n in before else n for n in step["needs"]]
+                    if needs == step["needs"]:
+                        continue  # it takes nothing from the pool
+                    step["how"] = f"move {'it' if itself else name} {words} and {step['how']}"
+                    step["needs"] = list(dict.fromkeys([*needed, *needs]))
+                    if only or "only" in step:
+                        step["only"] = also(only, step.get("only"))
+                    if itself:
+                        step["after"] = after, path, there
+                    found.append(step)
+        return found
 
     def owns(self, machine, guest, disk):
         """If root in this one may open all files on the disk, how, and a condition.
@@ -5774,8 +5805,9 @@ class Guests:
                     continue  # else each of two guests could be the way into the other one
                 if least > (0, 0):
                     config = configs.get(guest["vmid"])
+                    given = guest, disks, machines, config, owners
                     more = self.nodes.either(
-                        lambda: self.disk_ways(guest, disks, machines, config, owners)
+                        lambda: self.disk_ways(*given) + self.moved_disk_ways(*given)
                     )
                     # What only works with one version is no answer for the other one.
                     limits = {
