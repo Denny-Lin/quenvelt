@@ -7046,10 +7046,13 @@ def show(report):
             only = f" ({step['only']})" if step.get("only") else ""
             lines.append(f"{indent}- {step['how']}{only}")
             if step["needs"]:
-                *own, last = step["needs"]
-                if own and re.search(r" on [\w ]*guest\b", last) and " on " not in "".join(own):
-                    own[-1] += " on it"  # else it looks as if these were on the other guest too
-                lines.append(f"{indent}    with {', '.join([*own, last])}")
+                needs = list(step["needs"])
+                for number, need in enumerate(needs[1:]):  # need is the one after needs[number]
+                    before = needs[number]
+                    if re.search(r" on [\w ]*guest\b", need) and " on " not in before:
+                        if not before.startswith("Pool."):
+                            needs[number] += " on it"  # else it looks as if it were on that guest
+                lines.append(f"{indent}    with {', '.join(needs)}")
 
     def names(which):
         return ", ".join("some that it may not list" if name == "*" else name for name in which)
