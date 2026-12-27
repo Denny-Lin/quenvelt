@@ -122,7 +122,7 @@ DRIVE = r"(scsi|sata|ide|virtio)\d+"  # the settings of a virtual machine for it
 VOLUME = rf"{DRIVE}|(efidisk|tpmstate|mp|unused)\d+|rootfs|vmstate"
 COPIES_SNAPSHOTS = "if its storage can copy a snapshot"
 TAKES_SNAPSHOTS = "if its storage can take snapshots"
-GOES_BACK_FURTHER = "if its storage can go back to a snapshot that is not the newest"
+NOTHING_IN_THE_WAY = "if no newer snapshot of its disks is in the way"
 KNOWS_BACKUP = "if it knows the name of a backup"
 KNOWS_OTHER = "if it knows the name of another backup"
 KNOWS_POOL = "if it knows the name of a pool"
@@ -2433,6 +2433,21 @@ def of_disks(kind, config):
             yield value
 
 
+def newest_first(snapshots):
+    """The snapshots of a guest in this order. Each one is newer than its parent, even if both are
+    from the same second or somebody set the clock back.
+    """
+    named = {entry["name"]: entry for entry in snapshots}
+
+    def age(entry):
+        line = [entry]
+        while (before := named.get(line[-1].get("parent"))) and before not in line:
+            line.append(before)
+        return max(int(one.get("snaptime") or 0) for one in line), len(line)
+
+    return sorted(snapshots, key=age, reverse=True)
+
+
 def owner_of(volume):
     """The number of the guest that a volume belongs to, or None.
 
@@ -3061,8 +3076,8 @@ class Guests:
     def saved_in_snapshots(self, guest):
         """The name and the settings of every snapshot of the guest, the newest first.
 
-        The settings are None if it could not read them. Snapshots that are not complete are of
-        no use.
+        The settings are None if it could not read them. The third value is False for a snapshot
+        that is not complete, which nobody can use, but which can be in the way.
         """
         path = f"/{guest['type']}/{guest['vmid']}/snapshot"
         try:
@@ -3070,8 +3085,7 @@ class Guests:
         except (Refused, NoAnswer) as error:
             doubt(guest, f"its snapshots could not be read ({error})")
             return
-        listed = [entry for entry in listed if entry["name"] != "current"]
-        listed.sort(key=lambda entry: -int(entry.get("snaptime") or 0))
+        listed = newest_first([entry for entry in listed if entry["name"] != "current"])
         read = 0
         for entry in listed[: OLDER + 1]:
             name = entry["name"]
@@ -3086,8 +3100,7 @@ class Guests:
             except (Refused, NoAnswer) as error:
                 doubt(guest, f"its snapshot {name} could not be read ({error})")
                 saved = None
-            if not (entry if saved is None else saved).get("snapstate"):
-                yield name, saved
+            yield name, saved, not (entry if saved is None else saved).get("snapstate")
         more = len(listed) - read
         if more:
             one = "an older snapshot of it was"
@@ -3098,7 +3111,9 @@ class Guests:
 
         A copy of a snapshot gets the settings that the guest had then, not those of now.
         """
-        for name, saved in self.saved_in_snapshots(guest):
+        for name, saved, whole in self.saved_in_snapshots(guest):
+            if not whole:
+                continue
             only = also(source.only, SAME_AS_NOW if saved is None else None)
             saved = config if saved is None else saved
             needs, known = self.clone_needs(guest, saved)
@@ -3121,14 +3136,24 @@ class Guests:
                 only = TAKES_SNAPSHOTS
         return only
 
-    def goes_back_further(self, guest, config):
-        """Can it go back to a snapshot that is not the newest? None if nobody knows."""
-        volumes = [str(volume_in(value)) for value in of_disks(guest["type"], config)]
-        types = {self.storages.get(name.partition(":")[0], {}).get("type") for name in volumes}
-        if types & ONLY_THE_NEWEST:
+    def goes_back_further(self, guest, volumes, newer):
+        """Can it go back to a snapshot of these volumes? None if nobody knows.
+
+        newer has the volumes in each snapshot that was made later, None if it could not read it.
+        A snapshot of other volumes, such as before it got a new disk, is never in the way.
+        """
+
+        def types(names):
+            stores = [self.storages.get(name.partition(":")[0], {}) for name in names]
+            return {store.get("type") for store in stores}
+
+        again = volumes & set().union(*filter(None, newer))
+        if types(again) & ONLY_THE_NEWEST:
             return False
-        any_one = SNAPSHOTS if self.release(guest["node"]) >= (9,) else SNAPSHOTS | FOLDERS
-        return True if types <= any_one else None  # newer versions can keep one file for each
+        any_one = SNAPSHOTS - ONLY_THE_NEWEST
+        if self.release(guest["node"]) < (9,):  # newer versions can keep one file for each
+            any_one |= FOLDERS
+        return True if types(volumes if None in newer else again) <= any_one else None
 
     def rollback_ways(self, guest, config, mine, direct):
         """Go back to a snapshot, which brings back the settings of that time.
@@ -3174,18 +3199,23 @@ class Guests:
                 reads = {"reads": True} if step.get("reads") else {}
                 only = also(able, when, locked, step.get("only"))
                 ways.append(way(how, *needs, only=only, **reads))
-        for place, (name, saved) in enumerate(self.saved_in_snapshots(guest)):
-            if saved is None:
+        newer = []
+        for name, saved, whole in self.saved_in_snapshots(guest):
+            volumes = None
+            if saved is not None:
+                volumes = {str(volume_in(value)) for value in of_disks(kind, saved)}
+            newer.append(volumes)
+            if volumes is None or not whole:
                 continue
             needs, only, first = [rights[0]], None, f"go back to its snapshot {name}"
-            further = not place or self.goes_back_further(guest, saved)
+            further = self.goes_back_further(guest, volumes, newer[:-1])
             if not further and "VM.Snapshot" in mine:
                 needs = ["VM.Snapshot"]
                 first = f"delete its snapshots after {name}, go back to this one"
             elif not further:
                 if further is False:
                     continue
-                only = GOES_BACK_FURTHER
+                only = NOTHING_IN_THE_WAY
             memory = saved.get("vmstate")  # then it goes on from there, without a start
             if memory:
                 if not runs and version.has(again) is not False:

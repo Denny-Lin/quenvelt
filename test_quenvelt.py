@@ -3036,7 +3036,7 @@ class Guests(unittest.TestCase):
         """Some storages only go back to the newest snapshot."""
         shell, tty = ({"cmode": name, "rootfs": "disks:x-100"} for name in ("shell", "tty"))
         then, right = {"first": shell, "second": tty}, "VM.Snapshot.Rollback"
-        doubt = "if its storage can go back to a snapshot that is not the newest"
+        doubt = "if no newer snapshot of its disks is in the way"
         for version, store, only in (
             ("9.3.1", "lvmthin", None), ("9.3.1", "rbd", None), ("9.3.1", "btrfs", None),
             ("9.3.1", "zfspool", False), ("9.3.1", "zfs", False), ("9.3.1", "lvm", False),
@@ -3055,6 +3055,47 @@ class Guests(unittest.TestCase):
             self.assertEqual(found[0]["how"].startswith(first), only is not None)
             self.assertNotIn("only", found[0])
             self.assertEqual(found[0]["needs"], ["VM.Snapshot", "VM.Console"])
+
+    def test_go_back_to_the_disks_of_before(self):
+        """Only a snapshot of the same disks can be in the way of an older one."""
+        doubt = "if no newer snapshot of its disks is in the way"
+        moved = {"cmode": "tty", "rootfs": "disks:x-101"}
+        shell = {"cmode": "shell", "rootfs": "disks:x-100"}
+        fails = quenvelt.Refused(500, "x")
+        same, broken = {**moved, "mp0": "disks:x-100,mp=/old"}, {"snapstate": "delete"}
+        for newer, only in (
+            ([moved], None), ([moved, moved], None), ([same], False), ([moved, same], False),
+            ([fails], doubt), ([fails, moved], doubt), ([fails, same], False),
+            ([{**moved, **broken}], None), ([{**same, **broken}], False),
+        ):
+            for store in ("zfspool", "lvm"):
+                then = {"old": shell, **{f"n{place}": new for place, new in enumerate(newer)}}
+                found = self.back(moved, then, ["VM.Console", "VM.Snapshot.Rollback"], store=store)
+                self.assertEqual([step.get("only") for step in found[0]],
+                                 [] if only is False else [only], newer)
+                self.assertEqual("could not be read" in str(found[1]), fails in newer)
+        # Of two disks, one is enough.
+        both = {**shell, "mp0": "disks:x-102,mp=/data"}
+        for data, count in (("disks:x-102,mp=/data", 0), ("disks:x-103,mp=/data", 1)):
+            found = self.back(moved, {"old": both, "new": {**moved, "mp0": data}},
+                              ["VM.Console", "VM.Snapshot.Rollback"], store="zfspool")[0]
+            self.assertEqual(len(found), count, data)
+
+    def test_which_snapshot_is_the_newest(self):
+        """The times can be the same, or wrong."""
+        def names(*snapshots):
+            made = [{"name": name, **({"snaptime": when} if when else {}),
+                     **({"parent": parent} if parent else {})} for name, when, parent in snapshots]
+            return "".join(entry["name"] for entry in quenvelt.newest_first(made))
+
+        for times in ((1, 2, 3), (5, 5, 5), (9, 5, 1), (None, None, None), ("9", "7", "8")):
+            line = [(name, when, parent) for name, when, parent in zip("abc", times, " ab")]
+            for order in itertools.permutations(line):
+                self.assertEqual(names(*order), "cba", times)
+        # Two that come from the same one, and one whose parent is gone
+        self.assertEqual(names(("a", 1, None), ("b", 5, "a"), ("c", 3, "a"), ("d", 4, "x")), "bdca")
+        self.assertEqual(sorted(names(("a", 1, "b"), ("b", 1, "a"))), ["a", "b"])
+        self.assertEqual(names(), "")
 
     def test_restart_it_with_a_snapshot(self):
         """Older versions stop and start a guest for this without another right."""
