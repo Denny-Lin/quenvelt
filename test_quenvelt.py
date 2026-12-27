@@ -10071,6 +10071,29 @@ class WholeAnswers(unittest.TestCase):
             self.assertTrue(found[0]["how"].startswith("move it into the pool lab and"), found)
             self.assertEqual(found[0].get("only"), only, role)
 
+    def test_a_pool_that_cannot_be_read(self):
+        """If the list has it, or if there is no list, the guest can be in it."""
+        there, name = {"lab": [], "old": ["/vms/100"]}, {"poolid": "old"}
+        acl = [entry(self.ME, role, path) for path, role in (
+            ("/vms/100", "Own"), ("/pool/lab", "Lab"), ("/pool/old", "Lab"), ("/pool", "Lab"),
+            ("/access", "PVEAuditor"))]
+        roles = {"Own": ["VM.Audit"], "Lab": ["Pool.Audit"]}
+        for error in (quenvelt.Refused(500, "x"), quenvelt.Refused(403, "x"), quenvelt.NoAnswer()):
+            for asked, pools, want in ((name, there, set()), ({}, there, set()),
+                                       (None, there, set()), (None, {"lab": []}, {"old"})):
+                fake = Cluster(self.ME, acl, roles, pools=pools)
+                get = fake.get
+
+                def answer(url, asked=asked, get=get, error=error, **params):
+                    if url == "/pools" and params == asked:
+                        raise error
+                    return get(url, **params)
+
+                fake.get = answer
+                api = quenvelt.Memory(fake)
+                world = quenvelt.read_world(api, self.ME, quenvelt.Rights(api))
+                self.assertEqual(set(world.absent), want, (asked, error))
+
     def test_a_change_that_only_one_version_needs(self):
         """What works now with version 9 is no answer for version 8."""
         roles = {"All": ["VM.Audit", "VM.Migrate"],
