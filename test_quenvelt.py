@@ -3396,6 +3396,12 @@ class Guests(unittest.TestCase):
                     given["saved"] = "agent: 1\n"
                     self.assertEqual(ways(right, "VM.PowerMgmt", **given), [])
                 self.assertEqual(ways("VM.PowerMgmt", agent, version=version, status=status), [])
+                # A pool that gives it nothing more on the guest is of no use.
+                for privs in (["Datastore.AllocateSpace"], ["VM.PowerMgmt"], ["Pool.Allocate"]):
+                    there = {**paths, "/pool/lab": ["Pool.Audit", *privs]}
+                    found = ways("VM.Backup", "VM.PowerMgmt", agent, paths=there,
+                                 version=version, status=status)
+                    self.assertEqual(how(found), [want])
                 locked = {"agent": 0, "protection": 1}
                 self.assertEqual(ways("VM.Backup", "VM.PowerMgmt", agent, now=locked,
                                       version=version, status=status), [])

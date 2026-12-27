@@ -3032,6 +3032,11 @@ class Guests:
             pools.append(
                 place(title, "it in that pool", self.other_pool, None, inside, KNOWS_POOL)
             )
+        # The others only add conditions to what it can do without them.
+        pools = [
+            pool for pool in pools
+            if any(name.startswith(("VM.", "Permissions.")) for name in pool.during - mine)
+        ]
         found = []
         for source in self.of_itself(guest, sources):
             end = self.lost_by(guest, settings, source)
