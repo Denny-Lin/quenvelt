@@ -1,6 +1,6 @@
 # Using quenvelt
 
-Which ways it looks for, and what it does not tell you, is in [ways.md](ways.md).
+The ways it looks for, and what it does not tell you, are in [ways.md](ways.md).
 
 ## Example
 
@@ -85,16 +85,20 @@ Exit code: 0 done, 1 error, 2 wrong usage, 130 stopped with Ctrl-C.
 
 - **`YES`**, or a way without a condition: the permissions and settings allow it, and `quenvelt`
   knows of nothing else that is needed. It does not try it.
+- The line that starts with **`with`** below a way lists the privileges that it takes.
 - **Conditions** are in brackets after a way. `if` is something that `quenvelt` could not find out,
-  and `with` names the version of a package that it takes. `once` and `after` are things that have
+  or that you have to do, such as connecting to another node. `with` names the version of a package
+  that it takes. `once` and `after` are things that have
   not happened yet, such as somebody starting the guest. Other text in brackets is only a hint.
 - **`MAYBE`**: all ways to full control have a condition, or there are only leads, such as a group
   that the account can join without seeing what it may do.
 - **`Guests where ways may be missing`**: something could not be read, such as the settings of the
-  guest. The line below says what.
+  guest. The line below the guests says what.
+- **`Guests it can only read from`**: it can get at files or memory of these, but not get in.
 - **`What else it can do`**: rights on the cluster, nodes, storages, networks, devices and realms
-  that may lead further. `quenvelt` does not work out what follows from them, and leaves them out if
-  full control is certain.
+  that may lead further. `quenvelt` only follows some of them, such as new realms and shared
+  folders, and only for the ways in [ways.md](ways.md). It leaves this out if full control is
+  certain.
 - **`at least`** before a number: there may be more, and the answer says why.
 - **`no`** means that none of [the ways it looks for](ways.md) was found, not that the account is harmless. If
   it could not find out everything that matters, it says `no way found, but there may be one`, and why.
@@ -119,10 +123,10 @@ change the password of a real user. The text says so.
 | `full_control` | list of ways to full control. Empty if there is none |
 | `maybe` | leads that it could not settle: `groups` that it can put a user into and `users` that it can log in as, if it may not see what they are allowed to do, and users that it can make `tokens` for under the condition in `only`. `*` stands for names that it may not list |
 | `unknown` | why there may be a way to full control, or into more guests, that was not found. An empty `full_control` only means `no` if this and the lists in `maybe` are empty too |
-| `guests` | list with `id`, `name`, `type`, `status`, `template` and `ways`. `visible` is false if the server does not list the guest for this account. `status` is `deleted` if only backups or disks are left. If it is not listed, `name` and `status` are `null`, and the `type` comes from a backup or a disk, or is `null`. `unknown` says why ways may be missing |
-| `backups` | list with one entry for each storage: `storage`, its `type`, how many backups are `seen`, of how many it read the settings (`opened`), how many are `deletable`, `maybe` deletable under a condition, and of these `protected`, the numbers of their `guests`, `ways`, and `unknown`. In a storage of the type `pbs`, it can also read single files out of the `seen` ones, if the server allows it, which is certain for the `opened` ones |
+| `guests` | list with `id`, `name`, `type`, `status`, `template` and `ways`. `visible` is false if the server does not list the guest for this account. Then `name` is `null`, `status` is `deleted` if only backups or disks are left and `null` if not, and `type` comes from a backup or a disk, or is `null`. `template` is also false if it is not known. `unknown` says why ways may be missing |
+| `backups` | list with one entry for each storage that can hold backups: `storage`, its `type`, `ways`, `unknown`, and how many backups are `seen`, `opened` (it read their settings), `deletable`, and `maybe` deletable under a condition. `protected` is how many of the last two are protected, and `guests` has the numbers of their guests. In a storage of the type `pbs`, it can also read single files out of the `seen` ones, if the server allows it, which is certain for the `opened` ones |
 | `others` | rights that may lead further, in the same form as ways. Empty if full control is certain |
 | `notes` | what else you should know, such as what could not be read |
 
-A way has `how`, `needs` (the privileges) and, if something else has to be true, `only`. With
-`"reads": true` it only reads.
+A way has `how` and `needs` (the privileges). `only` has the text in brackets, if there is one: a
+condition or a hint, see above. With `"reads": true` it only reads.

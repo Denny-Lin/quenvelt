@@ -47,6 +47,6 @@ body:
     id: quenvelt
     attributes:
       label: Version of quenvelt
-      description: The output of `git log -1 --format=%h` in the folder, or the version that you installed
+      description: The output of `git log -1 --format=%h` in the folder that you cloned, or the day of the download
     validations:
       required: true

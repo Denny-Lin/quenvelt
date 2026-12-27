@@ -10050,7 +10050,7 @@ class Report(unittest.TestCase):
         found, text = others({"/nodes/one": ["Sys.PowerMgmt", "Sys.Audit"]})
         self.assertEqual(found, [("restart the node one or switch it off",
                                   ["Sys.PowerMgmt on /nodes/one"])])
-        self.assertIn("\n\nWhat else it can do, which may lead further, but was not looked into:\n"
+        self.assertIn("\n\nWhat else it can do, which may lead further. Not all was looked into:\n"
                       "  - restart the node one or switch it off\n"
                       "      with Sys.PowerMgmt on /nodes/one", text)
         # Two nodes give one line, and only those where it has the right count.

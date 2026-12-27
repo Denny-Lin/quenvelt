@@ -1,5 +1,7 @@
 # The ways quenvelt looks for
 
+`Permissions.Modify` on the same path is as good as every privilege in the tables below.
+
 ## Full control
 
 | Way | Privileges |
@@ -7,11 +9,11 @@
 | give itself any role | `Permissions.Modify` on `/` |
 | put every right into its own role | `Sys.Modify` on `/access`, and a role on `/` that is not a built-in one |
 | join or fill a group that can do everything | `User.Modify` on the group, and either the same on a group that it is in already, or `Realm.AllocateUser` on a realm of the type `pve` to create a user for it |
-| make a group or user again that is gone, but whose permissions are still there | the same, and `Group.Allocate` on `/access/groups` for a group |
+| make a group or user again that is gone, but whose permissions are still there | for a group, what the row above says, and `Group.Allocate` on `/access/groups`. For a user, `Realm.AllocateUser` on the realm, of the type `pve`, and `User.Modify` on a group or on `/access/groups` |
 | log in as a user who can do everything, with a new password | `User.Modify` on a group of the user or on `/access/groups`, and `Realm.AllocateUser` on the realm, which has to be of the type `pve`. This is also enough to remove or replace a second factor. Not with a token |
 | the same, with a login server of its own | `Realm.Allocate` on `/access/realm`, for users of LDAP, Active Directory and OpenID Connect |
 | log in as a new user in an existing group, with an OpenID Connect provider of its own | `Realm.Allocate` on `/access/realm`, if the name of the group has the form `name-realm`. Since libpve-access-control 8.2.1 |
-| make an API token for `root@pam` or another user | `User.Modify` on a group of the user or on `/access/groups`, on Proxmox VE 8, and on 9 before libpve-access-control 9.2.1. Later versions only allow a limited token, which has no rights until the account gives it some |
+| make an API token for `root@pam` or another user | `User.Modify` on a group of the user or on `/access/groups`, on Proxmox VE 8, and on 9 before libpve-access-control 9.2.1. Later versions only allow a limited token, which has no rights until the account gives it some, and since 9.2.4 none for `root@pam` |
 | run commands on the node with the monitor of a virtual machine | `Sys.Modify` on `/` and `VM.Monitor`, only on Proxmox VE 8 |
 | share a folder of the node, such as `/etc`, with a virtual machine | `Mapping.Modify` and `Mapping.Use` on `/mapping/dir`, `VM.Config.Disk`, and a way into the virtual machine, which can be a new one or a clone. Since Proxmox VE 8.4 |
 
@@ -37,10 +39,10 @@ Most ways need more than this table says, such as `VM.PowerMgmt` for a restart, 
 | restore a guest over itself, for the old settings in the backup | `VM.Backup` or `VM.Allocate`. Before qemu-server 9.1.10 and pve-container 6.1.12, this also starts it without `VM.PowerMgmt` |
 | go back to a snapshot, for the old settings in it | `VM.Snapshot.Rollback` or `VM.Snapshot`. Before the same versions, this also starts it without `VM.PowerMgmt`. Since qemu-server 9.2.16 and pve-container 6.1.21, it does so again if the guest runs |
 | take back a change to a virtual machine that waits for the next restart, such as the one that switches the guest agent off | any `VM.Config.*`, but not for drives, networks and devices |
-| restart it without `VM.PowerMgmt` | `VM.Backup` and space for a backup, `VM.Snapshot`, or `VM.Migrate` for a container in a cluster |
-| copy it and open the copy: clone, also to another node, snapshot, backup, or a backup job of the cluster | `VM.Clone` or `VM.Backup` on the guest, `Datastore.Allocate` on the storage with its backups, or this and `Sys.Modify` on `/` for a job. And `VM.Allocate` where the copy goes: a pool, a free number, or another guest that the copy replaces |
+| restart it without `VM.PowerMgmt` | `VM.Backup` and space for a backup, `VM.Snapshot` where the row above allows it, or `VM.Migrate` for a container in a cluster |
+| copy it and open the copy: clone, also to another node, snapshot, backup, or a backup job of the cluster | To make it: `VM.Clone` or `VM.Backup` on the guest, or `Datastore.Allocate` on the storage with its backups. A job takes `Datastore.Allocate` on the storage and `Sys.Modify` on `/`. To place it: `VM.Allocate` on a pool or a free number, or `VM.Allocate` or `VM.Backup` on another guest that a restored backup replaces |
 | attach its disk to another guest and open it there, or copy it into that one. This can also be a new guest or a clone | `Datastore.Allocate` on the storage, or `VM.Config.Disk` on both guests, or `VM.Clone` for a copy |
-| move it into a pool where the account may do more, or restore it over itself in there | `VM.Allocate` on the guest, and `Pool.Allocate`. For the restore, `VM.Backup` or `VM.Allocate` |
+| move it into a pool where the account may do more, or restore it over itself in there | To move it: `VM.Allocate` on the guest and `Pool.Allocate` on the pool. To restore it: `VM.Backup` or `VM.Allocate` on the guest, and `Pool.Allocate` only for a new pool |
 | remove a permission with which it has less than without it | `VM.Allocate` on the guest, or `Pool.Allocate` on a pool, `Datastore.Allocate` on a storage, or `SDN.Allocate` on a network since libpve-access-control 9.2.3 |
 | migrate it to a Proxmox VE that you control | `VM.Migrate`. Since qemu-server 9.2.13 and pve-container 6.1.15, also `VM.Audit` and `VM.Config.Disk` |
 | turn a template back into a guest | `VM.Config.Options`, for virtual machines since qemu-server 9.2.25 `VM.Allocate` and any `VM.Config.*`. In most storages the disks of a template are read-only, and it also has to move them, with `VM.Config.Disk` and space in a storage |
@@ -65,7 +67,7 @@ read-only, because two systems that write to one disk destroy it.
 | Way | Privileges |
 |---|---|
 | delete a backup | `VM.Backup` on the guest and `Datastore.AllocateSpace` on the storage |
-| delete all but the newest backup of every guest, and those that belong to no guest | `Datastore.Allocate` on the storage. A file that somebody renamed stays, unless it belongs to no guest |
+| delete all but the newest backup of every guest, and those that belong to no guest | `Datastore.Allocate` on the storage. A renamed file stays if it still belongs to a guest |
 
 Both also allow it to remove the protection of a protected backup, and to read single files out
 of the backups in a Proxmox Backup Server storage. That server has permissions of its own for the
@@ -85,9 +87,8 @@ changes and says so if there are more.
 Many of the ways in the tables were carried out on test nodes with Proxmox VE 8.4.21 and 9.3.1, but
 not all of them. The current version has not been through a complete run yet.
 
-What a single node cannot show has only been tested without a server and follows the source code of
-Proxmox VE: a cluster, a clone to another node, disks on Ceph, and networks of a zone that nobody
-has applied yet.
+These parts have only been tested without a server, and follow the source code of Proxmox VE: a
+cluster, a clone to another node, disks on Ceph, and networks of a zone that nobody has applied yet.
 
 It knows the rules of these versions. Where a rule changed in between, it goes by the version of
 the package on the node, which it sees with `Sys.Audit` on that node, or names it in a condition.
@@ -101,8 +102,8 @@ A later release can change more of them, so trust a `no` less there.
   [known gaps](https://github.com/Denny-Lin/quenvelt/issues/1), so the real reach of an account can
   be larger than the answer says.
 - Known vulnerabilities in old versions of Proxmox VE. It only looks at permissions and settings.
-- What follows from the rights under `What else it can do`, from the network that a guest starts
-  from, and from USB and PCI devices of the node.
+- What follows from most of the rights under `What else it can do`, from network boot, and from USB
+  and PCI devices of the node.
 - What it cannot see. Without `Pool.Audit` an account does not see every pool, and without
   `Sys.Audit` on `/access` not every `NoAccess`. After a change of groups or roles it may see more
   guests and storages than now. The answer has a condition or a note where this matters.

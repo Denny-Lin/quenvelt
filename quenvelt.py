@@ -5894,7 +5894,7 @@ def show(report):
             what = " and ".join(entry["unknown"])
             lines.append(f"  {entry['storage']}: may have more backups, since {what}")
     if report.get("others"):
-        lines += ["", "What else it can do, which may lead further, but was not looked into:"]
+        lines += ["", "What else it can do, which may lead further. Not all was looked into:"]
         add(report["others"])
     for note in report["notes"]:
         lines += ["", "Note: " + note]
