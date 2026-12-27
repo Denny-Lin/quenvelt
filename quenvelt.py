@@ -341,6 +341,12 @@ def token_of(user):
     return user.rpartition("@")[2].partition("!")[2]
 
 
+def user_of(user):
+    """The user of an API token, or this user. The name of a user can have a ! as well."""
+    token = token_of(user)
+    return user[: -len(token) - 1] if token else user
+
+
 def fingerprint(tls):
     """The SHA-256 fingerprint of the server's certificate, as Proxmox shows it."""
     digest = hashlib.sha256(tls.getpeercert(True)).hexdigest().upper()
@@ -831,7 +837,7 @@ class World:
     def with_entry(self, who, path):
         """The same after this account has given itself every right on a path."""
         token = token_of(who)
-        here = {("user", who[: -len(token) - 1] if token else who): {"Administrator": True}}
+        here = {("user", user_of(who)): {"Administrator": True}}
         if token:
             here["token", who] = {"Administrator": True}
         return self.changed(acl={**self.acl, path: {**self.acl.get(path, {}), **here}})
@@ -873,7 +879,7 @@ class World:
             return {}
         token, more = token_of(who), None
         if token:
-            more = self.privs(who[: -len(token) - 1], path, pools)
+            more = self.privs(user_of(who), path, pools)
             if not self.limited.get(who, True):
                 return more
         pools = self.pools_of(path) if pools is None else pools
@@ -908,7 +914,7 @@ class World:
         token = token_of(who)
         owners = set().union(*self.owners(who))
         if token:
-            owners |= set().union(*self.owners(who[: -len(token) - 1]))
+            owners |= set().union(*self.owners(user_of(who)))
         entries = [here[owner] for here in self.acl.values() for owner in owners & set(here)]
         return {role for roles in entries for role in roles} - set(self.built_in)
 
@@ -1062,7 +1068,7 @@ def read_world(api, user, rights):
     limits = [True]
     if token:
         try:
-            path = f"/access/users/{quote(user[: -len(token) - 1])}/token/{quote(token)}"
+            path = f"/access/users/{quote(user_of(user))}/token/{quote(token)}"
             limits = [is_on(api.get(path).get("privsep", 1))]
         except (Refused, NoAnswer):
             limits = [True, False]  # only one of them may fit to what the server says
@@ -1329,7 +1335,7 @@ def full_control(api, user, rights, version):
         return [way("give itself every right", "Permissions.Modify on /")], maybe
 
     token = token_of(user)
-    me = user[: -len(token) - 1] if token else user
+    me = user_of(user)
     sees = "Sys.Audit" in rights.ask("/access")
     acl = api.get("/access/acl") if sees else []
     listed = World(acl, {}, {})
@@ -1708,7 +1714,7 @@ class Climb:
     def with_gifts(self, state, gifts):
         """The states after another account has these roles as well."""
         token = token_of(state.who)
-        user = state.who[: -len(token) - 1] if token else state.who
+        user = user_of(state.who)
 
         def given(owners):
             acl = dict(state.world.acl)
@@ -1739,7 +1745,7 @@ class Climb:
         """What it can do now. With gifts, also what only leads to an account to give them to."""
         world, who = state.world, state.who
         token = token_of(who)
-        me = who[: -len(token) - 1] if token else who
+        me = user_of(who)
         rights = rights_in(self.api, world, who)
 
         def can(path, privilege):
@@ -2016,7 +2022,7 @@ class Climb:
             return None
         if not right or "Permissions.Modify" in mine:
             return None
-        sides = [*world.owners(who), *(world.owners(who.partition("!")[0]) if "!" in who else ())]
+        sides = [*world.owners(who), *(world.owners(user_of(who)) if token_of(who) else ())]
         found = None
         for chosen in some_of(range(len(sides))):
             owners = set().union(*(sides[number] for number in chosen)) & set(here)
@@ -2040,7 +2046,7 @@ class Climb:
         found = {(path, name): stays for path in found for name, stays in found[path].items()}
         for name in self.hidden:  # it may keep its rights on what is in there, or not
             found[f"/pool/{name}", "not denied"] = not world.is_denied(who, name)
-        me = who.partition("!")[0]
+        me = user_of(who)
         top = "/access/groups"
         groups = [name for name, users in world.groups.items() if me in users]
         if any((f"{top}/{name}", "User.Modify") in found for name in groups):

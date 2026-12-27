@@ -9454,9 +9454,15 @@ class Disks(unittest.TestCase):
         self.assertEqual(found, [text.format("100, 101", "100, 104", "Datastore.Allocate")])
 
 
+def parts_of_name(who):
+    """The user and the last part of a token, which is empty for a user."""
+    found = re.fullmatch(r"(.+@[^@!]+)!([^@!]+)", who)
+    return found.groups() if found else (who, "")
+
+
 def entry(who, role, path="/", stays=1):
     """An entry of the permissions. A name without a realm is a group."""
-    kind = "token" if "!" in who else "user" if "@" in who else "group"
+    kind = "token" if parts_of_name(who)[1] else "user" if "@" in who else "group"
     return {"type": kind, "ugid": who, "path": path, "roleid": role, "propagate": stays}
 
 
@@ -9602,9 +9608,10 @@ class Cluster(Fake):
             "/access/groups": [{"groupid": name, "users": ",".join(users)}
                                for name, users in self.groups.items()],
             "/access/users": [{"userid": name} for name in ("bob@pve", "eve@pve", "root@pam")],
-            **{f"/access/users/{name.partition('!')[0].replace('@', '%40')}/token/"
-               f"{name.partition('!')[2]}": {"privsep": limit}
-               for name, limit in self.limited.items() if limit is not None},
+            **{f"/access/users/{quenvelt.quote(owner)}/token/{last}": {"privsep": limit}
+               for (owner, last), limit in (
+                   (parts_of_name(name), limit) for name, limit in self.limited.items())
+               if limit is not None},
             **answers,
         })
 
@@ -9650,8 +9657,8 @@ class Cluster(Fake):
         for role in roles if "NoAccess" not in roles else ():
             for name in {**self.BUILT_IN, **self.own}[role]:
                 privs[name] = max(privs.get(name, 0), roles[role])
-        if "!" in who:
-            theirs = self.rights_of(who.partition("!")[0], path)
+        if parts_of_name(who)[1]:
+            theirs = self.rights_of(parts_of_name(who)[0], path)
             if self.limited.get(who, 1) == 0:
                 return theirs
             privs = {name: min(privs[name], theirs[name]) for name in privs if name in theirs}
@@ -10928,12 +10935,18 @@ class Changes(unittest.TestCase):
         found = ways(whole, entry("bob@pve", "Less", "/vms/100"), *token, user="bob@pve!t")
         self.assertEqual(found, [])  # it has no right on this guest itself
         roles["More"] = ["VM.Audit", "VM.Allocate", AGENT_RIGHT]
-        less = {**entry("bob@pve", "Less", "/vms/100"), "ugid": "bob@pve!t", "type": "token"}
-        whole = entry("bob@pve", "More", "/vms")
-        found = ways(whole, *token, less, user="bob@pve!t")
-        self.assertIn("remove the permissions of bob@pve!t on /vms/100 and", found[0]["how"])
-        found = ways(whole, entry("bob@pve", "Less", "/vms/100"), *token, less, user="bob@pve!t")
-        self.assertIn("of bob@pve and bob@pve!t on /vms/100 and", found[0]["how"])
+        for user in ("bob@pve", "ops!review@pve", "a!!b!@pve"):  # a name can have a ! as well
+            see = ("PVEAuditor", "/access")
+            token = [entry(f"{user}!t", *see), entry(f"{user}!t", "Agent", "/vms")]
+            less = entry(f"{user}!t", "Less", "/vms/100")
+            both = [entry(user, *see), entry(user, "More", "/vms")]
+            found = ways(*both, *token, less, user=f"{user}!t")
+            self.assertIn(f"remove the permissions of {user}!t on /vms/100 and", found[0]["how"])
+            low = entry(user, "Less", "/vms/100")
+            found = ways(*both, low, *token, less, user=f"{user}!t")
+            self.assertIn(f"of {user} and {user}!t on /vms/100 and", found[0]["how"])
+            found = ways(*both, low, user=user)
+            self.assertIn(f"remove the permissions of {user} on /vms/100 and", found[0]["how"])
         whole = entry("bob@pve", "Agent", "/vms")
         # Without the right to see all entries, there is only a note.
         fake = self.cluster(whole, entry("bob@pve", "Less", "/vms/100"), who=(), roles=roles)
