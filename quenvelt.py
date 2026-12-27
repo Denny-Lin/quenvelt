@@ -6751,12 +6751,14 @@ def examine(api, user):
     nodes = Nodes(api, rights, release)
     version, only = nodes.release(), None
     ways, maybe = in_control(api, user, rights, version)
-    if not ways and version.has(FOREIGN_TOKENS_REFUSED) is not False:
+    if not is_sure(ways) and version.has(FOREIGN_TOKENS_REFUSED) is not False:
         old, unsure = older_nodes(nodes)
         if old:
             only = f"if you connect to node {old[0]}, which is older"
             found, others = in_control(api, user, rights, nodes.release(old[0]))
-            ways = [{**step, "only": also(only, step.get("only"))} for step in found]
+            known = {step["how"] for step in ways}
+            found = [step for step in found if step["how"] not in known]
+            ways += [{**step, "only": also(only, step.get("only"))} for step in found]
             # There, it is a token that lets it log in as the users that are not listed yet.
             more = [name for name in others["users"] if name not in maybe["users"]]
             maybe["tokens"] = [*others["tokens"], *more]

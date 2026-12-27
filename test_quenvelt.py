@@ -5958,9 +5958,10 @@ class Versions(unittest.TestCase):
 
     def test_a_token_that_only_an_older_node_makes(self):
         """The node that it asks refuses a token for another user, but node two does not."""
-        def fake(version, two):
+        def fake(version, two, *more, factors=()):
             acl = [entry("bob@pve", "Users", "/access/groups"), entry("bob@pve", "PVEAuditor")]
-            return Cluster("bob@pve", acl, {"Users": ["User.Modify"]}, **{
+            return Cluster("bob@pve", [*acl, *more], {"Users": ["User.Modify"]}, **{
+                "/access/tfa": factors,
                 "/version": {"version": version}, "/nodes": [{"node": "one"}, {"node": "two"}],
                 "/nodes/one/version": {"version": version}, "/nodes/two/version": {"version": two},
                 **{f"/nodes/{node}/{what}": [] for node in ("one", "two")
@@ -5971,6 +5972,18 @@ class Versions(unittest.TestCase):
         self.assertEqual(found["only"], "if you connect to node two, which is older")
         self.assertEqual(fake("9.3.1", "9.3.1").examine()["full_control"], [])
         self.assertNotIn("only", fake("8.4.10", "8.4.10").examine()["full_control"][0])
+        # A way with another condition does not hide that one, but a certain way does.
+        eve = (entry("eve@pve", "Administrator"),
+               entry("bob@pve", "PVEUserAdmin", "/access/realm/pve"))
+        password = ("set a new password for eve@pve, who can do everything",
+                    "if eve@pve has no second factor")
+        token = "make an API token for root@pam", "if you connect to node two, which is older"
+        broken = quenvelt.Refused(500, "broken")
+        for two, factors, want in (("8.4.10", broken, [password, token]),
+                                   ("9.3.1", broken, [password]),
+                                   ("8.4.10", (), [(password[0], None)])):
+            found = fake("9.3.1", two, *eve, factors=factors).examine()["full_control"]
+            self.assertEqual([(step["how"], step.get("only")) for step in found], want)
 
     def test_a_pool_that_denies_a_token(self):
         """NoAccess can be for the token itself. One without limits only has that of its user."""
