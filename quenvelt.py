@@ -2162,14 +2162,23 @@ def blocked(guest, need):
     """Does the lock of a guest keep the account from what it needs this privilege for?"""
     if need == "VM.PowerMgmt" and guest.get("lock") in ("suspended", "mounted"):
         return False  # both can start and stop
-    return bool(guest.get("lock") and re.fullmatch(r"VM\.(Config\.\w+|PowerMgmt|Backup)", need))
+    able = r"VM\.(Config\.\w+|PowerMgmt|Backup|Migrate)"
+    return bool(guest.get("lock") and re.fullmatch(able, need))
 
 
-def restart(rights, backup):
-    """What it takes to restart a guest and what to call it. A backup can do that as well."""
+def restart(rights, backup, other=None):
+    """What it takes to restart a guest, what to call it, and a condition.
+
+    A backup can do that as well, and so can moving a container to another node.
+    """
     if "VM.PowerMgmt" in rights:
-        return ["VM.PowerMgmt"], "restart it"
-    return (["VM.Backup", backup], "restart it with a backup") if backup else ([], None)
+        return ["VM.PowerMgmt"], "restart it", None
+    if backup:
+        return ["VM.Backup", backup], "restart it with a backup", None
+    if other and "VM.Migrate" in rights:
+        how = f"restart it by moving it to node {other}"
+        return ["VM.Migrate"], how, f"if node {other} can run it"
+    return [], None, None
 
 
 def vm_ways(rights, config, cd, version, backup=None, image=None):
@@ -2179,7 +2188,7 @@ def vm_ways(rights, config, cd, version, backup=None, image=None):
     the account make a backup that restarts the guest.
     """
     ways, switch, only = [], [], "if the agent runs in the guest and allows it"
-    power, again = restart(rights, backup)
+    power, again, _ = restart(rights, backup)
     later = None if power else LATER
     if config is not None and not is_on(config.get("agent")):
         switch = ["VM.Config.Options", *power]
@@ -2236,11 +2245,8 @@ def vm_ways(rights, config, cd, version, backup=None, image=None):
         how = "upload a disk image that opens the disk by itself and start it from that"
         needs = ["VM.Config.Disk", *power, *image]
         ways.append(way(how + by_backup, *needs, only=also(ENCRYPTED, later)))
-    if "VM.Console" in rights and re.match("l|other", system):
-        only = "if neither its boot menu nor its disk has a password"
-        if system == "other":
-            only = "if it runs Linux, and neither its boot menu nor its disk has a password"
-        shell = "start a root shell from its boot menu"
+    only, shell = has_open_menu(config), "start a root shell from its boot menu"
+    if "VM.Console" in rights and only:
         if "VM.PowerMgmt" in rights:
             found = way(f"restart it and {shell}", "VM.Console", *power, only=only)
         else:
@@ -2250,6 +2256,14 @@ def vm_ways(rights, config, cd, version, backup=None, image=None):
     if adds_drive and not has_drive:
         ways.append(adds_drive)
     return ways
+
+
+def has_open_menu(config):
+    """The condition to start a root shell from the boot menu of a virtual machine, or None."""
+    system = str((config or {}).get("ostype", "other"))
+    if system == "other":
+        return "if it runs Linux, and neither its boot menu nor its disk has a password"
+    return "if neither its boot menu nor its disk has a password" if system[0] == "l" else None
 
 
 def with_answer(ways, commands):
@@ -2286,7 +2300,7 @@ def after_restart(direct, config, read_later, runs, power):
     It is not asked if the account surely gets in now without a restart. power is what the
     account needs to restart the guest.
     """
-    needs, again = power
+    needs, again, able = power
 
     def waits(step):
         return bool({*needs} & {*step["needs"]}) or LATER in step.get("only", "")
@@ -2305,12 +2319,14 @@ def after_restart(direct, config, read_later, runs, power):
         elif step["how"] not in known and again:
             how = f"{again}, which applies its waiting changes, and {step['how']}"
             ways.append({**step, "how": how, "needs": [*step["needs"], *needs]})
+            if able:
+                ways[-1]["only"] = also(step.get("only"), able)
         elif step["how"] not in known:
             ways.append({**step, "only": also(step.get("only"), LATER)})
     return ways
 
 
-def container_ways(rights, config, version, backup=None):
+def container_ways(rights, config, version, backup=None, other=None):
     """Ways to become root in a container."""
     if "VM.Console" in rights and (config or {}).get("cmode") == "shell":
         return [way("open its console, which is a root shell", "VM.Console")]
@@ -2324,9 +2340,9 @@ def container_ways(rights, config, version, backup=None):
         only = version.since(START_COMMAND)
     else:
         return []
-    power, again = restart(rights, backup)
+    power, again, able = restart(rights, backup, other)
     if power:
-        return [way(f"{how} and {again}", *needs, *power, only=only)]
+        return [way(f"{how} and {again}", *needs, *power, only=also(only, able))]
     return [way(how.rstrip(","), *needs, only=also(only, LATER))]
 
 
@@ -2437,8 +2453,11 @@ def root_of(users, setting):
 
 
 def has_size(config):
-    """If a virtual machine starts with a folder of its node, see SHARES_WITHOUT_SIZE."""
-    return config is None or "memory" in config or is_on(config.get("numa"))
+    """If a virtual machine starts with a folder of its node, see SHARES_WITHOUT_SIZE.
+
+    None if nobody knows.
+    """
+    return None if config is None else "memory" in config or is_on(config.get("numa"))
 
 
 def firsts(machines):
@@ -3424,6 +3443,23 @@ class Guests:
         only = also("if the node can connect to that one", only, copied, lock_of(guest))
         return [way(how + " and open it there", *needs, *more, only=only, copy=True)]
 
+    def other_node(self, guest, config):
+        """Another node for this container, if none is known to lack what it needs, or None."""
+        stores = set()
+        for name, value in (config or {}).items():
+            if re.match(r"rootfs|mp\d", name):
+                if file_of(value)[:1] == "/" and not is_on(parts_of(value).get("shared")):
+                    return None  # this folder is only on this node
+                stores.add(file_of(value).partition(":")[0])
+        used = {name for name, *_ in networks(config or {})}
+        stores, others = stores & set(self.storages), set().union(*self.here.values())
+        for node in self.nodes.names:
+            lacks = used & others - self.here.get(node, others)
+            if node != guest["node"] and not lacks:
+                if all(node in self.storages[name]["nodes"] for name in stores):
+                    return node
+        return None
+
     def move_ways(self, guest, config, mine):
         """Move the guest into a pool where the account may do more."""
         right, home = held(mine, "VM.Allocate"), guest.get("pool")
@@ -3512,11 +3548,12 @@ class Guests:
         running, backup = guest.get("status") == "running", None
         if running and not guest.get("hastate") and "VM.Backup" in mine:
             backup = storage_for(self.storages, guest.get("node"), "backup")
+        other = self.other_node(guest, config) if running and kind == "lxc" else None
         can_ask = running and (config is None or is_on(config.get("agent")))
 
         def direct(config):
             if kind == "lxc":
-                found = container_ways(mine, config, version, backup)
+                found = container_ways(mine, config, version, backup, other)
             else:
                 cd = cd_for(self.storages, guest.get("node"))
                 image = image_for(self.storages, guest.get("node"))
@@ -3534,7 +3571,7 @@ class Guests:
 
             stopped = guest.get("status") == "stopped"
             found = after_restart(
-                direct, config, read_later, not stopped, restart(mine, backup)
+                direct, config, read_later, not stopped, restart(mine, backup, other)
             )
             if kind == "lxc" and not found:
                 found = self.overwrite_ways(guest, config, mine)
@@ -3575,10 +3612,18 @@ class Guests:
                 if rank(step) < least or rank(step) == least and step.get("only") not in known
             ]
         looks = [name for name in ("Sys.Audit", "Sys.Modify") if name in mine]
-        if running and kind == "qemu" and not ways and looks and version >= (9,):
+        if running and kind == "qemu" and looks and version >= (9,):
             if "Sys.Modify" in self.rights.ask("/"):
-                how = "read its memory with the monitor of QEMU"
-                ways.append(way(how, looks[0], "Sys.Modify on /", reads=True))
+                needs, end = [looks[0], "Sys.Modify on /"], "with the monitor of QEMU"
+                if not ways:
+                    ways.append(way(f"read its memory {end}", *needs, reads=True))
+                keys = way(
+                    f"reset it and type a root shell into its boot menu {end}",
+                    *needs,
+                    only=has_open_menu(config),
+                )
+                if "only" in keys and rank(keys) < min(map(rank, ways)):
+                    ways.append(keys)
         return ways
 
     def fixed(self, volume, kind="qemu"):
@@ -3873,7 +3918,6 @@ class Guests:
         It has to get into the guest itself. A copy of that does not have the disk.
         """
         machines = []
-        unsized = {guest["vmid"] for guest, config, _ in self.guests if not has_size(config)}
         for guest, ways in found:
             right, number = held(guest["mine"], "VM.Config.Disk"), guest["vmid"]
             for step in best(self.inside(ways)) if right and guest["visible"] else ():
@@ -3890,7 +3934,7 @@ class Guests:
                 machines.append(
                     Machine(
                         *(f"guest {number}", guest["type"], guest["node"], rights, more, only),
-                        *(guest.get("users"), guest["mine"], number not in unsized),
+                        *(guest.get("users"), guest["mine"], None),
                     )
                 )
         return sorted(machines, key=lambda machine: rank({"only": machine.only or ""}))
@@ -4351,6 +4395,7 @@ class Guests:
             return
         text = "share a folder of node {}, such as /etc, with {} and change it as root in there"
         numbers = {f"guest {guest['vmid']}": guest for guest in guests}
+        configs = {guest["vmid"]: config for guest, config, _ in self.guests}
         machines = [
             *self.machines(self.found),
             *self.copied_machines("qemu", self.nodes.names),
@@ -4364,6 +4409,10 @@ class Guests:
                 off, right = guest.get("status") == "stopped", held(machine.mine, "VM.PowerMgmt")
                 starts, power = f", {'' if off else 're'}start it", [right] if right else []
                 later = None if right else "once somebody starts it" if off else LATER
+                if not self.release(machine.node).has(SHARES_WITHOUT_SIZE):
+                    config = configs.get(guest["vmid"])
+                    sized = has_size(config and self.later(guest, config))
+                    machine = machine._replace(sized=sized)
             for size, setting, since in self.sizes(machine):
                 yield way(
                     text.format(machine.node, f"{machine.name}{setting}{starts}"),
@@ -4374,13 +4423,17 @@ class Guests:
     def sizes(self, machine):
         """How this one can start with a folder: privileges, a setting for it, a condition."""
         version = self.release(machine.node)
-        if machine.sized or version.has(SHARES_WITHOUT_SIZE) is not False:
-            yield [], "", None if machine.sized else version.since(SHARES_WITHOUT_SIZE)
-        if not machine.sized and not version.has(SHARES_WITHOUT_SIZE):
-            for name, setting in ("Memory", "memory=2048"), ("CPU", "numa=1"):
-                right = held(machine.mine, f"VM.Config.{name}")
-                if right:
-                    yield [right], f" with {setting}", None
+        if machine.sized or version.has(SHARES_WITHOUT_SIZE):
+            yield [], "", None
+            return
+        if machine.sized is None:
+            yield [], "", "if its settings have the size of its memory"
+        elif version.has(SHARES_WITHOUT_SIZE) is None:
+            yield [], "", version.since(SHARES_WITHOUT_SIZE)
+        for name, setting in ("Memory", "memory=2048"), ("CPU", "numa=1"):
+            right = held(machine.mine, f"VM.Config.{name}")
+            if right:
+                yield [right], f" with {setting}", None
 
     def unlisted_backups(self):
         """Say which backups it may not list now, but once it has given itself another right."""

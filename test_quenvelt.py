@@ -4845,6 +4845,7 @@ class Waiting(unittest.TestCase):
     """Settings of a guest that runs, which wait for its next start."""
 
     INFO = "/nodes/one/qemu/100/agent/info"
+    storage = ()
 
     def ways(self, mine, now, changes, kind="qemu", agent=None, **given):
         """changes has the new value of settings, or None for one that goes away. agent has the
@@ -4859,15 +4860,16 @@ class Waiting(unittest.TestCase):
                 entry = {"key": name}
                 listed.append(entry)
             entry.update({"delete": 1} if value is None else {"pending": value})
-        stores = given.pop("stores", [])
+        stores, more = given.pop("stores", []), given.pop("more", {})
         answers = {
             "/cluster/resources": [guest(100, kind, **given)],
             f"/nodes/one/{kind}/100/pending": listed, f"/nodes/one/{kind}/100/config": now,
             "/nodes/one/storage": stores, "/nodes/one/storage/bk/content?backup": [],
-            self.INFO: agent or quenvelt.Refused(500, "timeout"),
+            self.INFO: agent or quenvelt.Refused(500, "timeout"), **more,
         }
-        rights = {"/vms/100": ["VM.Audit", *mine], "/storage/bk": SPACE}
-        self.fake = Fake(rights, answers=answers)
+        rights = {"/vms/100": ["VM.Audit", *mine], "/storage/bk": SPACE,
+                  "/storage/disks": self.storage, "/sdn": ["SDN.Audit"]}
+        self.fake = Fake(rights, {"/sdn": rights["/sdn"]}, answers=answers)
         return quenvelt.examine(self.fake, "bob@pve")["guests"][0]["ways"]
 
     AGENT_WAYS = "run commands or set a password as root or SYSTEM with the guest agent"
@@ -4917,6 +4919,50 @@ class Waiting(unittest.TestCase):
             found = self.ways(["VM.Console", *power], {"cmode": "tty"}, changes, "lxc")
             self.assertEqual(how(found), want)
         self.assertEqual(found[0]["only"], "after its next restart")
+
+    def test_move_a_container_to_restart_it(self):
+        """A running one cannot move without that. This takes no right on the other node."""
+        shell = "open its console, which is a root shell"
+        move = "restart it by moving it to node two"
+        two, disk = [{"node": "one"}, {"node": "two"}], {"rootfs": "disks:vm-100-disk-0"}
+
+        def ways(*mine, nodes=two, there=(DISKS,), now=(), changes=(), bridge="vmbr1", **given):
+            more = {"/nodes": nodes, "/nodes/two/storage": list(there)}
+            self.storage = given.pop("storage", SPACE)
+            for node, name in (("one", "vmbr1"), ("two", bridge)):
+                more[f"/nodes/{node}/network"] = [{"iface": name, "type": "bridge"}]
+            return self.ways(mine, {"cmode": "tty", **disk, **dict(now)}, dict(changes), "lxc",
+                             stores=[DISKS], more=more, **given)
+
+        mine, changes = ["VM.Console", "VM.Migrate"], {"cmode": "shell"}
+        found = ways(*mine, changes=changes)
+        self.assertEqual(found, [{
+            "how": f"{move}, which applies its waiting changes, and {shell}",
+            "needs": mine, "only": "if node two can run it"}])
+        found = ways("VM.Config.Options", "VM.Migrate")
+        self.assertEqual(found[0]["how"], "give it another start command, which runs as root, "
+                                          f"and {move}")
+        self.assertEqual(found[0]["only"], "if node two can run it")
+        self.assertIn("(backup)", ways(*mine, changes=changes, lock="backup")[0]["only"])
+        # Without another node that has its storage and its network, somebody else restarts it.
+        for case in ({"nodes": two[:1]}, {"there": ()}, {"now": {"mp0": "/srv/x,mp=/x"}},
+                     {"bridge": "vmbr2", "now": {"net0": "name=eth0,bridge=vmbr1"}}):
+            found = ways(*mine, changes=changes, **case)
+            self.assertEqual(how(found), [shell], case)
+            self.assertEqual(found[0]["only"], "after its next restart")
+        found = ways(*mine, changes=changes, now={"net0": "name=eth0,bridge=vmbr1"})
+        self.assertEqual(how(found), [f"{move}, which applies its waiting changes, and {shell}"])
+        # It may not see its storage or network, so nobody knows.
+        found = ways(*mine, changes=changes, storage=(), there=())
+        self.assertEqual(found[0]["only"], "if node two can run it")
+        found = ways(*mine, changes=changes, now={"mp0": "/srv/x,mp=/x,shared=1"})
+        self.assertEqual(found[0]["only"], "if node two can run it")
+        found = ways(*mine, "VM.PowerMgmt", changes=changes)
+        self.assertTrue(found[0]["how"].startswith("restart it, which"))
+        self.assertEqual(ways("VM.Console", changes=changes)[0]["only"], "after its next restart")
+        # A virtual machine moves without a restart.
+        found = self.ways([AGENT_RIGHT, "VM.Migrate"], {"agent": 0}, {"agent": 1})
+        self.assertTrue(found[0]["only"].endswith("after its next restart"))
 
     def test_a_backup_has_the_settings_of_now(self):
         """Proxmox VE leaves what is waiting out of a backup, and of a clone."""
@@ -5137,8 +5183,9 @@ class Roots(unittest.TestCase):
             self.assertEqual(report["full_control"], [])
             return report["guests"][0]["ways"]
 
+        windows = {"ostype": "win11"}
         for right in ("Sys.Audit", "Sys.Modify"):
-            self.assertEqual(ways(right), [{
+            self.assertEqual(ways(right, config=windows), [{
                 "how": "read its memory with the monitor of QEMU",
                 "needs": [right, "Sys.Modify on /"], "reads": True}])
         self.assertIn("only read from: 1 of 1", self.text)
@@ -5148,7 +5195,32 @@ class Roots(unittest.TestCase):
         self.assertEqual(ways("Sys.Audit", kind="lxc"), [])
         self.assertEqual(ways("Sys.Audit", version="8.4.1"), [])
         # Another way is enough.
-        self.assertEqual(len(ways("Sys.Audit", "VM.GuestAgent.FileRead")), 1)
+        self.assertEqual(len(ways("Sys.Audit", "VM.GuestAgent.FileRead", config={
+            **windows, "agent": 1})), 1)
+
+    def test_press_the_keys_of_a_guest(self):
+        """The monitor of version 9 can also reset it and press its keys."""
+        def ways(*mine, whole=("Sys.Modify",), system="l26", **more):
+            rights = {"/": list(whole), "/vms/100": ["VM.Audit", *mine]}
+            report = self.report(rights, **{"config": {"ostype": system}, **more})
+            return report["guests"][0]["ways"]
+
+        menu = "neither its boot menu nor its disk has a password"
+        want = {"how": "reset it and type a root shell into its boot menu with the monitor of QEMU",
+                "needs": ["Sys.Audit", "Sys.Modify on /"], "only": f"if {menu}"}
+        self.assertEqual(ways("Sys.Audit")[1:], [want])
+        self.assertIn("Guests it can take over: 1 of 1", self.text)
+        self.assertEqual(ways("Sys.Audit", system="other")[1]["only"],
+                         f"if it runs Linux, and {menu}")
+        self.assertEqual(len(ways("Sys.Audit", system="win11")), 1)
+        for case in ({"whole": ()}, {"status": "stopped"}, {"kind": "lxc"}, {"version": "8.4.1"}):
+            self.assertEqual(ways("Sys.Audit", **case), [], case)
+        self.assertEqual(ways(), [])
+        # The console is as good, and the agent is better if it only takes one condition.
+        self.assertEqual(how(ways("Sys.Audit", "VM.Console", "VM.PowerMgmt")),
+                         ["restart it and start a root shell from its boot menu"])
+        found = ways("Sys.Audit", "VM.GuestAgent.FileRead", config={"agent": 1, "ostype": "l26"})
+        self.assertEqual(how(found), ["read any file with the guest agent", want["how"]])
 
     def folder(self, *mine, top=FOLDER, down=None, **more):
         rights = {"/mapping/dir": list(top), "/vms/100": ["VM.Audit", *mine]}
@@ -5237,6 +5309,22 @@ class Roots(unittest.TestCase):
             found = self.folder("VM.Config.Disk", "VM.PowerMgmt", "VM.Monitor", version="8.4.1",
                                 config={**config, **extra})
             self.assertEqual(how(found), [want.format("guest 100, restart it")] * count)
+        # It starts with the changes that wait until then.
+        mine = ["VM.Config.Disk", "VM.PowerMgmt", "VM.Monitor"]
+        for now, waits, count in (
+            ({}, {"memory": 512}, 1), ({"memory": 512}, {"memory": None}, 0),
+            ({}, {"numa": 1}, 1), ({"numa": 1}, {"numa": 0}, 0), ({"numa": 1}, {"numa": None}, 0),
+            ({"numa": 1, "memory": 512}, {"memory": None}, 1), ({"numa": 1}, {"cores": 2}, 1),
+        ):
+            now = {**config, **now}
+            keys = sorted({*now, *waits})
+            listed = [{"key": key, **({"value": now[key]} if key in now else {}),
+                       **({} if key not in waits else {"delete": 1} if waits[key] is None else
+                          {"pending": waits[key]})} for key in keys]
+            for status in ("running", "stopped"):
+                found = self.folder(*mine, version="8.4.1", config=now, status=status,
+                                    **{"/nodes/one/qemu/100/pending": listed})
+                self.assertEqual(len(found), count, (now, waits, status))
         # The same for a new guest, which has no settings yet
         cds, new = {**BACKUPS, "storage": "cds", "content": "iso"}, [
             "VM.Allocate", "VM.Config.Disk", "VM.Config.CDROM", "VM.PowerMgmt"]
@@ -5249,6 +5337,18 @@ class Roots(unittest.TestCase):
                              [since if version == "9.2.10" and which == [2] else None] * len(which))
         found = self.folder(new=[ADMIN], stores=[cds], rights=rights, version="8.4.1")
         self.assertEqual(how(found), [want.format("a new guest with memory=2048")])
+        # Nobody knows its settings, and so this can be missing.
+        unread = {"/nodes/one/qemu/100/config": quenvelt.Refused(500, "broken")}
+        mine = ["VM.Config.Disk", "VM.PowerMgmt", "VM.Monitor"]
+        for version, agent, more, size, only in (
+            ("8.4.1", "VM.Monitor", (), "", True), ("9.3.1", AGENT_RIGHT, (), "", False),
+            ("8.4.1", "VM.Monitor", (memory,), " with memory=2048", False),
+        ):
+            found = self.folder("VM.Config.Disk", "VM.PowerMgmt", agent, *more, version=version,
+                                **unread)
+            self.assertEqual(how(found), [want.format(f"guest 100{size}, restart it")])
+            self.assertEqual("if its settings have the size of its memory" in found[0]["only"],
+                             only)
 
     def test_share_it_with_a_copy(self):
         """It may not change the guest itself, but a clone of it."""
