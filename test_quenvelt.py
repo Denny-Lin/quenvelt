@@ -5998,6 +5998,8 @@ class Versions(unittest.TestCase):
 
     def test_a_condition_is_only_there_once(self):
         self.assertEqual(quenvelt.also("if a", None, "if b", "if a"), "if a and if b")
+        self.assertEqual(quenvelt.also("if a and if c", "once b and c", "if c"),
+                         "if a and if c and once b and c")
 
     def test_a_pool_that_denies_a_storage(self):
         """A storage can be in several pools, a guest in one. So a guest would leave that one."""

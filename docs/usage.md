@@ -136,12 +136,12 @@ These words can also be in the answer:
 
 | Text | Meaning |
 |---|---|
-| `(name not visible)` | the server does not list this guest for the account |
+| `(name not visible)` | the server does not list this guest for the account, or its node is off and the server does not know the name |
 | `(deleted)` | the guest is gone, but a backup or disk of it is left |
 | `prune, which leaves the newest backup of every guest` | the account can delete the older backups, but not the newest one |
 | `delete those without a guest number in their name` | backups that somebody has renamed, for example. Those of a deleted guest still have its number |
 | `1 protected, but it can remove the protection` | one of the backups in the number above is protected |
-| `withdraw its waiting change of agent`, `with revert=agent` | undo a change that waits for the next restart, Revert in the web interface |
+| `withdraw its waiting change of agent`, `with revert=hotplug` | undo a change that waits for the next restart, Revert in the web interface |
 | `which applies its waiting changes` | the restart also puts these changes into effect |
 | `resume it` | start a virtual machine that is suspended to disk |
 | `template=0`, `hotplug=1`, `idmap=...` and others | settings to use in this step |
@@ -169,7 +169,7 @@ of a start or lists `VM.PowerMgmt`.
 |---|---|
 | `host`, `user`, `version` | what was asked, as which account, and the version of Proxmox VE |
 | `full_control` | list of ways to full control. Empty if there is none |
-| `maybe` | leads that it could not settle: `groups` that it can put a user into and `users` that it can log in as, if it may not see what they are allowed to do, and users that it can make `tokens` for under the condition in `only`. This field is only there if `tokens` is not empty. `*` stands for names that it may not list |
+| `maybe` | leads that it could not settle: `groups` that it can put a user into and `users` that it can log in as, if it may not see what they are allowed to do, and users that it can make `tokens` for under the condition in `only`. `only` is only there if `tokens` is not empty. `*` stands for names that it may not list |
 | `unknown` | why there may be a way to full control, or into more guests, that was not found. An empty `full_control` only means `no` if this and the lists in `maybe` are empty too |
 | `guests` | list with one entry for each guest, see below |
 | `backups` | list with one entry for each storage that can hold backups, see below |
@@ -183,7 +183,7 @@ An entry in `guests`:
 
 | Field | Content |
 |---|---|
-| `id`, `name`, `type`, `status`, `template` | what the server says about the guest. `template` is also false if it is not known |
+| `id`, `name`, `type`, `status`, `template` | what the server says about the guest. If its node is off, `name` can be `null` and `status` is `unknown`. `template` is also false if it is not known |
 | `visible` | false if the server does not list the guest for this account. Then `name` is `null`, `status` is `deleted` if only backups or disks are left and `null` if not, and `type` comes from a backup or a disk, or is `null` |
 | `ways` | the ways into the guest. Empty if it found none |
 | `unknown` | why ways may be missing |

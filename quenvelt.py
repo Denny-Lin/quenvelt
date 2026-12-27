@@ -18,6 +18,7 @@ import copy
 import datetime
 import errno
 import functools
+import functools
 import getpass
 import hashlib
 import http.client
@@ -122,6 +123,7 @@ GUEST_RIGHTS = {
 }
 COPIES = {"VM.Allocate", "VM.Backup", "VM.Clone", "VM.Migrate"}
 LATER = "after its next restart"
+SEVERAL = re.compile(" and (?=(?:if|once|after|with) )")  # between two conditions
 RESTORE = "restore its backup"
 TOO_MANY = "there are more changes of roles, groups and users than it tried"
 BOOT_SHELL = "start a root shell from its boot menu"
@@ -1119,8 +1121,11 @@ def way(how, *needs, only=None, **more):
     return step
 
 
+@functools.lru_cache(maxsize=100_000)
 def also(*conditions):
-    return " and ".join(dict.fromkeys(condition for condition in conditions if condition))
+    """All of these conditions, each of them once. One can consist of several."""
+    parts = (part for some in conditions if some for part in SEVERAL.split(some))
+    return " and ".join(dict.fromkeys(parts))
 
 
 def trouble(step):
