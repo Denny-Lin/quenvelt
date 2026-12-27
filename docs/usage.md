@@ -100,10 +100,10 @@ Exit code: 0 done, whatever it found, 1 error, 2 wrong usage, 130 stopped with C
   way logs in as another account, the privileges of your account come first, then those of the other
   account.
 - **Conditions** are in brackets after a way. `if` is something that `quenvelt` could not find out,
-  or that you have to do, such as connecting to another node. `with` names the package version that
-  is needed. `once` and `after` are things that have not happened yet, such as somebody starting the
-  guest. This can also be your own account, if it has the privilege for that.
-- Two texts in brackets are hints and no conditions. `the account is switched off, but it can switch
+  or that you have to do, such as connecting to another node. `with`, in brackets, is the package
+  version that is needed. `once` and `after` are things that have not happened yet, such as somebody
+  starting the guest. `somebody` can also be your own account, if it has the privilege for that.
+- Two texts in brackets are hints, not conditions. `the account is switched off, but it can switch
   it on` is one. The other is `for more than its files once somebody starts it`: the account can
   open the files on the disk now, but it controls the running guest only after somebody starts it.
   The end can also be `once it is not locked any more (backup)`.
@@ -112,7 +112,8 @@ Exit code: 0 done, whatever it found, 1 error, 2 wrong usage, 130 stopped with C
   account or one of its groups. `quenvelt` cannot see that. An administrator can look it up under
   Datacenter, Permissions. It is the same for a storage, such as `/storage/nightly`.
 - **`if no pool takes these rights away`**: the guest, storage or network must not be in a pool
-  where the account has the role `NoAccess`.
+  where the account has the role `NoAccess`. Other texts about an entry or a pool mean the same:
+  look there for something that takes rights away.
 - **`MAYBE`**: all ways to full control have a condition, or there are only leads, such as a group
   that the account can join without seeing what the group may do.
 - **`Guests it can take over`** counts every guest with at least one way in, even if all its ways
@@ -127,12 +128,22 @@ Exit code: 0 done, whatever it found, 1 error, 2 wrong usage, 130 stopped with C
   that may lead further. `quenvelt` only follows some of them, such as new realms and shared
   folders, and only for the ways in [ways.md](ways.md). It leaves this out if full control is
   certain.
-- **`at least`** before a number: there may be more, and the answer says why.
+- **`at least`** before a number: there may be more. The answer says why, maybe in another section.
 - **`no`** means that none of [the ways it looks for](ways.md) was found, not that the account is
   harmless. If it could not find out everything that matters, it says `no way found, but there may
   be one`, and why.
 - **`Note:`** at the end says what could not be read, and what else the account may be able to do
   that is not in the lists and numbers above. Read the notes also after a `no`.
+
+These conditions are common:
+
+| Text | Meaning |
+|---|---|
+| `if its settings, which could not be read, neither prevent it nor need another right` | the account may not read the settings of this guest, for example because it has no `VM.Audit` on it. Ask an administrator for them |
+| `if no waiting change of it prevents it` | the changes that wait for its next restart could not be read |
+| `if it gets into guest 101` | the disk is opened in guest 101, and `quenvelt` found no certain way into that one. You need a login there |
+| `if it knows the name of a backup` | the account can use the backup, but may not list it |
+| `if it has no linked clones` | a template with linked clones cannot be turned back into a guest |
 
 These words can also be in the answer:
 
@@ -143,6 +154,8 @@ These words can also be in the answer:
 | `prune, which leaves the newest backup of every guest` | the account can delete the older backups, but not the newest one |
 | `delete those without a guest number in their name` | backups that somebody has renamed, for example. Those of a deleted guest still have its number |
 | `1 protected, but it can remove the protection` | one of the backups in the number above is protected |
+| `can read the files inside 1 backup` | the account can read single files out of this backup, without restoring it |
+| `This is for what it can do if it does this first` | the gap is only about the ways after that step, not about what the account can do now |
 | `withdraw its waiting change of agent`, `with revert=hotplug` | undo a change that waits for the next restart, Revert in the web interface |
 | `which applies its waiting changes` | the restart also puts these changes into effect |
 | `resume it` | start a virtual machine that is suspended to disk |

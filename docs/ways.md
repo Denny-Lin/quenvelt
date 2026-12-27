@@ -2,7 +2,13 @@
 
 In the tables below, `Permissions.Modify` on a path can replace every other privilege on that path.
 This is also true for the paths below it, unless the account or one of its groups has a permission
-there. On `/pool`, it is also true for the guests, storages and networks in the pools.
+there. On `/pool` or on one pool, it is also true for the guests, storages and networks in it.
+
+Most ways need more than the tables say, such as `VM.PowerMgmt` for a restart, space for a copy, or
+`SDN.Use` for a network. The answer has the full list for every way.
+
+Where a version matters, `qemu-server` is the package for virtual machines and `pve-container` the
+one for containers. Only the one for this kind of guest counts.
 
 ## Full control
 
@@ -24,9 +30,6 @@ the answer has the names of the groups and users that it can take over, or `some
 list`, and you have to look up what they may do.
 
 ## Guests
-
-Most ways need more than this table says, such as `VM.PowerMgmt` for a restart, space for a copy, or
-`SDN.Use` for its network. The answer has the full list for every guest.
 
 | Way | Privileges |
 |---|---|
@@ -60,11 +63,11 @@ Most ways need more than this table says, such as `VM.PowerMgmt` for a restart, 
   needs `VM.PowerMgmt`.
 - A snapshot with the memory of a virtual machine goes on from there, without a start. Before
   qemu-server 9.2.16, going back to it never needs `VM.PowerMgmt`, even if the machine is stopped.
-  Since then, it only needs none if the machine is running.
+  Since then, it needs `VM.PowerMgmt` if the machine is stopped.
 - With `VM.Snapshot`, the account can also take a new snapshot and go back to it at once. Where
-  going back takes no `VM.PowerMgmt`, see the first two points, that is a restart. In the newer
-  versions, it drops the changes that wait for the next restart. All disks of the guest have to be
-  able to have snapshots. In a folder, for example, only qcow2 files can.
+  going back takes no `VM.PowerMgmt`, see the first two points, that is a restart. It drops the
+  changes that wait for the next restart. All disks of the guest have to be able to have snapshots.
+  In a folder, for example, only qcow2 files can.
 
 ### Copies
 
