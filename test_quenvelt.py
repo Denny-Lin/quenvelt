@@ -3436,8 +3436,13 @@ class Backups(unittest.TestCase):
             for when, name in enumerate(names)
         ]
         rights = {"/storage/bk": ["Datastore.Allocate"]}
-        self.assertEqual(self.reach(rights, backups, kind="pbs")["deletable"], 1)
-        self.assertEqual(self.reach(rights, backups)["deletable"], 0)
+        entry = self.reach(rights, backups, kind="pbs")
+        # The backup server has a list of its own of what the node may do there.
+        self.assertEqual((entry["deletable"], entry["maybe"], entry["guests"]), (0, 1, [100]))
+        self.assertEqual([step["only"] for step in entry["ways"]],
+                         ["if the backup server lets the node delete them"])
+        entry = self.reach(rights, backups)
+        self.assertEqual((entry["deletable"], entry["maybe"]), (0, 0))
 
     def test_storage_without_backups(self):
         fake = Fake({"/storage/x": ["Datastore.Allocate"]})
@@ -3507,14 +3512,13 @@ Guests where ways may be missing: 1
   103 (name not visible)
     - it rains
 
-Backups it can delete: at least 4 of 7
+Backups it can delete: at least 3 of 7, and maybe 1 more
   a: 3, of guests 100, 101
     - open it (on Mondays)
         with VM.Console, SDN.Use
     1 protected, but it can remove the protection
   a: may have more backups, since it snows
-  b: 1
-    the Proxmox Backup Server has its own rules and may refuse
+  b: 0 and maybe 1 more
   b: can read the files inside 2 backups
 
 Note: something"""
@@ -5529,8 +5533,8 @@ class Report(unittest.TestCase):
             "backups": [
                 {"storage": "a", "type": "dir", "seen": 5, "deletable": 3, "protected": 1,
                  "guests": [100, 101], "ways": ways, "unknown": ["it snows"]},
-                {"storage": "b", "type": "pbs", "seen": 2, "deletable": 1, "protected": 0,
-                 "guests": [], "ways": [], "unknown": []},
+                {"storage": "b", "type": "pbs", "seen": 2, "deletable": 0, "maybe": 1,
+                 "protected": 0, "guests": [], "ways": [], "unknown": []},
                 {"storage": "c", "type": "pbs", "seen": 0, "deletable": 0, "protected": 0,
                  "guests": [], "ways": [], "unknown": []},
             ],

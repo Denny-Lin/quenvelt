@@ -3330,6 +3330,8 @@ def deletes(rights, mine, name, storage, seen):
     space = held(mine, "Datastore.AllocateSpace", path)
     single, pruned, orphans, kinds, stays = {}, [], [], {}, {}
     denied = rights.unsure(path, f"storage {name}")
+    if storage["type"] == "pbs":  # the node logs in there with a user or token of that server
+        denied = also(denied, "if the backup server lets the node delete them")
 
     def group_of(item):
         """Pruning keeps one backup of each of these groups, the newest."""
@@ -3747,8 +3749,6 @@ def show(report):
                 lines.append(
                     f"    {entry['protected']} protected, but it can remove the protection"
                 )
-            if entry["type"] == "pbs":
-                lines.append("    the Proxmox Backup Server has its own rules and may refuse")
         if entry["type"] == "pbs" and entry["seen"]:
             count = f"{entry['seen']} backup{'s' if entry['seen'] > 1 else ''}"
             lines.append(f"  {entry['storage']}: can read the files inside {count}")
