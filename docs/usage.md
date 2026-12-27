@@ -48,7 +48,8 @@ Backups it can delete: 4 of 5, and maybe 1 more
   vault: can read the files inside 1 backup
 ```
 
-This is what it printed on a test node with five guests.
+This is what it printed on a test node with five guests. `100 files` is guest 100 with the name
+`files`. `nightly` and `vault` are storages, `vault` on a Proxmox Backup Server.
 
 ## Options
 
@@ -58,18 +59,18 @@ quenvelt TARGET -u USER [-p PASSWORD]
 
 Without installing it, write `python3 quenvelt.py` instead of `quenvelt`.
 
-`TARGET` is the name or address of any node of the cluster. `USER` is an account with its realm, such
-as `bob@pve` or `bob@pam`, or the full name of an API token, such as `'bob@pve!backup'`. Keep the
-single quotes, because many shells treat `!` as something special. Only in the Windows Command
-Prompt, leave them out.
+`TARGET` is the name or address of any node of the cluster, or the link to it from your browser.
+`USER` is an account with its realm, such as `bob@pve` or `bob@pam`, or the full name of an API
+token, such as `'bob@pve!backup'`. Keep the single quotes, because many shells treat `!` as
+something special. Only in the Windows Command Prompt, leave them out.
 
 | Option | Meaning |
 |---|---|
 | `-u` | the account or API token, see above |
 | `-p` | password, or secret of the token. If you leave it out, `quenvelt` asks for it. With `-p` it ends up in the history of your shell, and other users of your computer can see it while the program runs |
 | `-P` | port, if it is not 8006 |
-| `--fingerprint` | accept only the certificate with this SHA-256 fingerprint. By default, a node has a certificate that it made itself, which your computer does not trust. The node shows the fingerprint under System, Certificates |
-| `-k` | accept any certificate, only for a test network |
+| `--fingerprint` | accept only the certificate with this SHA-256 fingerprint. By default, a node has a certificate that it made itself, which your computer does not trust. To compare the fingerprint, open the node in the web interface, then System, Certificates. Select `pveproxy-ssl.pem`, or `pve-ssl.pem` if there is no such file, and click View Certificate |
+| `-k` | accept any certificate, only for a test network. Not together with `--fingerprint` |
 | `--json` | print the result as JSON |
 
 Nothing is sent before the certificate is accepted.
@@ -78,41 +79,49 @@ If the account has a second factor, `quenvelt` asks for the code of the authenti
 kinds of second factor do not work yet. An account from an OpenID Connect realm cannot log in with a
 password here. Use one of its API tokens.
 
-The node logs the login and every request.
+The node logs the login and every request. In a large cluster, that can be more than a thousand.
+Nothing is printed until the end.
 
-Exit code: 0 done, 1 error, 2 wrong usage, 130 stopped with Ctrl-C.
+Exit code: 0 done, whatever it found, 1 error, 2 wrong usage, 130 stopped with Ctrl-C.
 
 ## How to read the answer
 
 - **`YES`**, or a way without a condition: the permissions and settings allow it, and `quenvelt`
   knows of nothing else that is needed. It does not try it.
-- The line that starts with **`with`** below a way lists the privileges that it takes.
+- **`Without it:`** comes after certain full control. The account has all guests and backups then,
+  and the lists below only show what it could do without that.
+- The line that starts with **`with`** below a way lists the privileges that this way needs.
 - **Conditions** are in brackets after a way. `if` is something that `quenvelt` could not find out,
-  or that you have to do, such as connecting to another node. `with` names the version of a package
-  that it takes. `once` and `after` are things that have
-  not happened yet, such as somebody starting the guest. Other text in brackets is only a hint.
+  or that you have to do, such as connecting to another node. `with` names the package version that
+  is needed. `once` and `after` are things that have not happened yet, such as somebody starting the
+  guest. Other text in brackets is only a hint.
 - **`MAYBE`**: all ways to full control have a condition, or there are only leads, such as a group
-  that the account can join without seeing what it may do.
+  that the account can join without seeing what the group may do.
+- **`Guests it can take over`** counts every guest with at least one way in, even if all its ways
+  have a condition. Look for a way without brackets to find the certain ones.
 - **`Guests where ways may be missing`**: something could not be read, such as the settings of the
-  guest. The line below the guests says what.
-- **`Guests it can only read from`**: it can get at files or memory of these, but not get in.
+  guest, or was not looked into. The line below the guests says what.
+- **`Guests it can only read from`**: the account can read files or memory of these guests, but not
+  take them over.
 - **`What else it can do`**: rights on the cluster, nodes, storages, networks, devices and realms
   that may lead further. `quenvelt` only follows some of them, such as new realms and shared
   folders, and only for the ways in [ways.md](ways.md). It leaves this out if full control is
   certain.
 - **`at least`** before a number: there may be more, and the answer says why.
-- **`no`** means that none of [the ways it looks for](ways.md) was found, not that the account is harmless. If
-  it could not find out everything that matters, it says `no way found, but there may be one`, and why.
+- **`no`** means that none of [the ways it looks for](ways.md) was found, not that the account is
+  harmless. If it could not find out everything that matters, it says `no way found, but there may
+  be one`, and why.
 - **`unprivileged=1`** or **`allow-identity-mismatch=1`** in a way: newer versions refuse the
-  restore without this option. Older ones do not know the second one, so it says `if the server asks
-  for it` where the version of the package cannot be read.
+  restore without this option. Older versions do not know `allow-identity-mismatch`, so it says `if
+  the server asks for it` where the version of the package cannot be read.
 
 A line can have several steps, such as `take bob@pve out of the group "guests" and run commands
 ...`. The account does them in this order, and the privileges below are for all of them. A privilege
 without a path is one on the guest itself.
 
-Be careful if you use a way in a test: some restart a guest, replace a guest with its backup, or
-change the password of a real user. The text says so.
+Be careful if you use a way in a test. Some restart a guest, replace it with its backup, or change
+the password of a real user. Read the whole line, and expect a stop or restart wherever it lists
+`VM.PowerMgmt`.
 
 ## JSON
 
@@ -124,10 +133,37 @@ change the password of a real user. The text says so.
 | `full_control` | list of ways to full control. Empty if there is none |
 | `maybe` | leads that it could not settle: `groups` that it can put a user into and `users` that it can log in as, if it may not see what they are allowed to do, and users that it can make `tokens` for under the condition in `only`. `*` stands for names that it may not list |
 | `unknown` | why there may be a way to full control, or into more guests, that was not found. An empty `full_control` only means `no` if this and the lists in `maybe` are empty too |
-| `guests` | list with `id`, `name`, `type`, `status`, `template` and `ways`. `visible` is false if the server does not list the guest for this account. Then `name` is `null`, `status` is `deleted` if only backups or disks are left and `null` if not, and `type` comes from a backup or a disk, or is `null`. `template` is also false if it is not known. `unknown` says why ways may be missing. A number can be there twice, if a guest of the other kind had it before and has backups left |
-| `backups` | list with one entry for each storage that can hold backups: `storage`, its `type`, `ways`, `unknown`, and how many backups are `seen`, `opened` (it read their settings), `deletable`, and `maybe` deletable under a condition. `protected` is how many of the last two are protected, and `guests` has the numbers of their guests. In a storage of the type `pbs`, it can also read single files out of the `seen` ones, if the server allows it, which is certain for the `opened` ones |
+| `guests` | list with one entry for each guest, see below |
+| `backups` | list with one entry for each storage that can hold backups, see below |
 | `others` | rights that may lead further, in the same form as ways. Empty if full control is certain |
 | `notes` | what else you should know, such as what could not be read |
+
+If full control is certain, the account has all guests and backups, and the lists show what it could
+do without that.
+
+An entry in `guests`:
+
+| Field | Content |
+|---|---|
+| `id`, `name`, `type`, `status`, `template` | what the server says about the guest. `template` is also false if it is not known |
+| `visible` | false if the server does not list the guest for this account. Then `name` is `null`, `status` is `deleted` if only backups or disks are left and `null` if not, and `type` comes from a backup or a disk, or is `null` |
+| `ways` | the ways into the guest. Empty if it found none |
+| `unknown` | why ways may be missing |
+
+A number can be there twice, if a guest of the other kind had it before and has backups left.
+
+An entry in `backups`:
+
+| Field | Content |
+|---|---|
+| `storage`, `type` | name and type of the storage |
+| `seen` | how many backups the account can see there |
+| `opened` | how many of them `quenvelt` read the settings of. In a storage of the type `pbs`, the account can read single files out of these, and out of the other ones if the server allows it |
+| `deletable`, `maybe` | how many the account can delete, and how many more under a condition |
+| `protected` | how many of the last two are protected |
+| `guests` | the numbers of the guests that these backups are of |
+| `ways` | the ways to delete them |
+| `unknown` | why there may be more backups |
 
 A way has `how` and `needs` (the privileges). `only` has the text in brackets, if there is one: a
 condition or a hint, see above. With `"reads": true` it only reads.
