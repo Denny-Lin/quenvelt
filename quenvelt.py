@@ -551,6 +551,7 @@ class Rights:
         self.entries = {path: set(privs) for path, privs in own.items()}
         self.known, self.unused = {}, {}  # what ask found, and see below
         self.vague = {}  # see beaten
+        self.trusts = None  # a path where it takes for granted that it has no entry of its own
 
     def plain(self, path):
         """The rights on a path as the server says it, without what the account can change."""
@@ -610,12 +611,12 @@ class Rights:
 
         The server lists every path with an entry, also with one of somebody else, and what is in
         a pool. So an entry is its own if it has other rights there than next to it, unless they
-        come from a pool. If it has the same, nobody can tell, except for the groups: they are
-        always listed. Then this says yes, and vague keeps the path.
+        come from a pool. If it has the same, nobody can tell. Then this says yes, and vague
+        keeps the path.
         """
-        mine, others = self.entries[path], self.plain(self.beside(path.rpartition("/")[0]))
-        if mine == others and path == "/access/groups":
+        if path == self.trusts:
             return False
+        mine, others = self.entries[path], self.plain(self.beside(path.rpartition("/")[0]))
         pools = [there for there in self.entries if there.startswith("/pool/")]
         pools = [*pools, self.beside("/pool")] if self.MEMBER.fullmatch(path) else ()
         if mine == others or any(mine == others | self.plain(there) for there in pools):
@@ -6087,6 +6088,24 @@ def follow(guests, states, nodes, storages, before, notes, gaps):
     return sorted(entries.values(), key=lambda entry: entry["id"]), roots
 
 
+def in_control(api, user, rights, version):
+    """What full_control returns, also if the account may have an entry of its own on the groups.
+
+    The server always lists this path, so it probably has none. If so, it can give itself the
+    rights there that it has on the path above.
+    """
+    ways, maybe = full_control(api, user, rights, version)
+    top = "/access/groups"
+    if is_sure(ways) or top not in rights.vague:
+        return ways, maybe
+    guess = Rights(api)
+    guess.who, guess.unused, guess.trusts = rights.who, rights.unused, top
+    found, maybe = full_control(api, user, guess, version)
+    only, known = f"if it has no entry of its own on {top}", {step["how"] for step in ways}
+    found = [step for step in found if step["how"] not in known]
+    return ways + [{**step, "only": also(only, step.get("only"))} for step in found], maybe
+
+
 def examine(api, user):
     notes, states, unknown, api = [], [], [], Memory(api)
     release = str(api.get("/version").get("version") or "unknown")
@@ -6095,19 +6114,19 @@ def examine(api, user):
     rights.known, rights.vague = {}, {}  # now it can tell more
     nodes = Nodes(api, rights, release)
     version, only = nodes.release(), None
-    ways, maybe = full_control(api, user, rights, version)
+    ways, maybe = in_control(api, user, rights, version)
     if not ways and version.has(FOREIGN_TOKENS_REFUSED) is not False:
         old, unsure = older_nodes(nodes)
         if old:
             only = f"if you connect to node {old[0]}, which is older"
-            found, others = full_control(api, user, rights, nodes.release(old[0]))
+            found, others = in_control(api, user, rights, nodes.release(old[0]))
             ways = [{**step, "only": also(only, step.get("only"))} for step in found]
             # There, it is a token that lets it log in as the users that are not listed yet.
             more = [name for name in others["users"] if name not in maybe["users"]]
             maybe["tokens"] = [*others["tokens"], *more]
         elif unsure and version.has(FOREIGN_TOKENS_REFUSED):
             only = f"if you connect to {one_of(unsure)} and it has {OLD_PACKAGE}"
-            maybe["tokens"] = full_control(api, user, rights, nodes.release(unsure[0]))[1]["tokens"]
+            maybe["tokens"] = in_control(api, user, rights, nodes.release(unsure[0]))[1]["tokens"]
     if maybe["tokens"]:
         maybe["only"] = only or f"with {OLD_PACKAGE}"
     if all("only" in step for step in ways):

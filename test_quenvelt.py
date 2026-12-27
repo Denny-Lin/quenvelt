@@ -601,11 +601,29 @@ class FullControl(unittest.TestCase):
                 rights = quenvelt.Rights(Fake(listed, {"/vms": privs}))
                 self.assertIs(rights.goes_down("/vms", "/vms/100"), want, path)
                 self.assertEqual(rights.vague, {} if want or not privs else {path: "/vms"})
-        # The server always lists this one.
-        for mine, want in ((["VM.Audit"], True), (["User.Modify"], False)):
-            rights = quenvelt.Rights(Fake({"/access/groups": mine}, {"/access": ["VM.Audit"]}))
-            self.assertIs(rights.goes_down("/access", "/access/groups/x"), want)
-            self.assertEqual(rights.vague, {})
+
+    def test_an_entry_on_the_groups(self):
+        """The server always lists this path, so this does not say if somebody has an entry."""
+        make, top = "make an API token for root@pam", "/access/groups"
+        only, note = f"if it has no entry of its own on {top}", f"every right on {top} with {ADMIN}"
+        see = ["VM.Audit", "VM.Console"]  # a role that is built in, so it cannot change this one
+        for there, access, version, want in (
+            (see, see, "8.4.1", only),  # it can have one with the same rights
+            ([], [], "8.4.1", None), (see, [], "8.4.1", False),
+            ([ADMIN], see, "8.4.1", None), (see, see, "9.3.1", False),
+        ):
+            fake = Fake({"/access": [ADMIN], top: there}, {"/access": access}, answers={
+                "/version": {"version": version},
+                "/nodes/one/version": {"version": version}})
+            report = quenvelt.examine(fake, "bob@pve")
+            found = report["full_control"]
+            self.assertEqual(how(found), [] if want is False else [make], (there, version))
+            for step in found:
+                self.assertEqual(step.get("only"), want)
+                path = top if ADMIN in there else "/access"
+                self.assertEqual(step["needs"], [f"{ADMIN} on {path}"])
+            told = [text for text in report["notes"] if note in text]
+            self.assertEqual(len(told), int(there == access != []), (there, version))
 
     def test_paths_where_it_may_have_an_entry(self):
         """If nobody can tell, it says so for guests, storages and all others."""
