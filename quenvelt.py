@@ -16,6 +16,7 @@ import hashlib
 import http.client
 import json
 import os
+import random
 import re
 import socket
 import ssl
@@ -23,10 +24,6 @@ import sys
 import time
 import urllib.parse
 
-# No guest has this ID by chance, and no network this VLAN, so their rights are the
-# ones that everything without an entry of its own inherits.
-UNUSED_ID = "999999999"
-UNUSED_VLAN = "4095"
 AGENT = "VM.GuestAgent."
 # From these releases on, Proxmox VE needs packages that are new enough for the rule.
 RESTORE_SETS_PASSWORD = (9, 2, 31)  # pve-container 6.1.16
@@ -272,8 +269,20 @@ class Rights:
         path = f"{kind}/{name}"
         if path in self.entries:
             return self.entries[path]
+        return self.below(kind)
+
+    def below(self, kind):
+        """The rights on everything under this path that has no entry of its own.
+
+        It asks for a name that nobody uses. This is another one every time, because any fixed
+        name could have an entry, and the server does not say so if that takes all rights away.
+        """
         if kind not in self.inherited:
-            unused = {"vms": UNUSED_ID, "sdn": UNUSED_VLAN}.get(kind.split("/")[1], "not-in-use")
+            unused = f"unused-{random.randrange(10**12)}"
+            if kind == "/vms":
+                unused = random.randrange(9 * 10**8, 10**9)
+            elif kind.startswith("/sdn/"):
+                unused = random.randrange(4095, 10**4)  # too high for a VLAN
             self.inherited[kind] = self.ask(f"{kind}/{unused}")
         return self.inherited[kind]
 
@@ -516,7 +525,7 @@ def full_control(api, user, rights, version):
                 maybe["groups"].append(name)
     listing = {"User.Modify", "Sys.Audit"}
     if everyone and not sees:
-        if not (listing | {"Group.Allocate"}) & rights.ask(f"{top}/not-in-use"):
+        if not (listing | {"Group.Allocate"}) & rights.below(top):
             maybe["groups"].append("*")
 
     for name in accounts:
@@ -657,7 +666,7 @@ def hidden_storages(rights, storages, notes):
     paths = {path for path in rights.entries if re.fullmatch("/storage/.+", path)}
     paths = {path for path in paths if path[len("/storage/") :] not in storages}
     paths = {path: rights.entries[path] for path in paths}
-    paths["/storage"] = rights.on("/storage", "not-in-use")
+    paths["/storage"] = rights.below("/storage")
     for path, mine in sorted(paths.items()):
         right = held(mine, "Datastore.Allocate", path)
         if right and not mine & {"Datastore.Audit", "Datastore.AllocateSpace"}:
@@ -905,7 +914,7 @@ class Guests:
         except Refused:
             self.replicated = set()
         # A new guest gets the rights of /vms, and those of the pool that it is made in.
-        others = rights.ask(f"/vms/{UNUSED_ID}")
+        others = rights.below("/vms")
         self.places = [("a new guest", others, ["VM.Allocate"], None)]
         pools = {path for path in rights.entries if path.startswith("/pool/")}
         try:
@@ -919,7 +928,7 @@ class Guests:
             place = f"a new guest in the pool {name}"
             self.places.append((place, mine | others, ["VM.Allocate"], None))
         # What it may do in a pool that it makes, or that the server does not list for it
-        unseen = rights.on("/pool", "not-in-use")
+        unseen = rights.below("/pool")
         self.sees_pools = all("Pool.Audit" in mine for mine in [unseen, *self.pools.values()])
         self.new_pool = unseen if held(unseen, "Pool.Allocate") else None
         self.other_pool = None if "Pool.Audit" in unseen else unseen
@@ -1309,7 +1318,7 @@ class Guests:
             else:
                 known = also(known, "once somebody stops it")
         if home:  # it loses the rights of the pool where it is now
-            mine = mine & self.rights.ask(f"/vms/{UNUSED_ID}")
+            mine = mine & self.rights.below("/vms")
         pools = [
             (f"the pool {name}", f"it in the pool {name}", mine | there, inside, None, False)
             for name, there in self.pools.items()
@@ -1385,7 +1394,7 @@ class Guests:
         if home:  # it loses the rights of the pool where it is now
             needs.append(held(self.rights.ask(f"/pool/{home}"), "Pool.Allocate", f"/pool/{home}"))
             # An entry of the guest itself may give less than the one of all guests.
-            mine = mine & self.rights.ask(f"/vms/{UNUSED_ID}")
+            mine = mine & self.rights.below("/vms")
         elif not self.sees_pools:
             only = "if it is in no other pool"
         pools = [(f"/pool/{name}", name, there) for name, there in self.pools.items()]
@@ -1479,9 +1488,9 @@ class Guests:
                     about = {"vmid": item["vmid"], "type": backup_kind(item), "node": item["node"]}
                     listed.setdefault(str(item["vmid"]), {**about, "visible": False})
         # A right on one guest does not include seeing its name.
-        for path, privileges in self.rights.entries.items():
+        for path in self.rights.entries:
             found = re.fullmatch(r"/vms/(\d+)", path)
-            if found and found[1] != UNUSED_ID and privileges:
+            if found:
                 listed.setdefault(found[1], {"vmid": int(found[1]), "visible": False})
         return listed
 
@@ -1630,17 +1639,18 @@ def backup_reach(rights, storages, seen=()):
         mine, path = storage["rights"], f"/storage/{name}"
         whole = held(mine, "Datastore.Allocate", path)
         space = held(mine, "Datastore.AllocateSpace", path)
-        single, pruned, orphans, kinds, newest = [], [], [], set(), {}
+        single, pruned, orphans, kinds, stays = [], [], [], set(), {}
 
         def group_of(item):
-            """Pruning keeps the newest backup of each of these groups."""
+            """Pruning keeps one backup of each of these groups, the newest."""
             if storage["type"] == "pbs" or REGULAR.search(str(item.get("volid"))):
                 return item.get("node"), item.get("vmid"), backup_kind(item)
             return None
 
         for item in storage["backups"]:
-            group = group_of(item)
-            newest[group] = max(newest.get(group, 0), int(item.get("ctime") or 0))
+            other = stays.setdefault(group_of(item), item)
+            if int(item.get("ctime") or 0) > int(other.get("ctime") or 0):
+                stays[group_of(item)] = item
         for item in storage["backups"]:
             owner, own = item.get("vmid"), None
             if owner and space:
@@ -1650,7 +1660,7 @@ def backup_reach(rights, storages, seen=()):
                 single.append(item)
             elif whole and not owner:
                 orphans.append(item)
-            elif whole and group_of(item) and int(item.get("ctime") or 0) < newest[group_of(item)]:
+            elif whole and group_of(item) and item is not stays[group_of(item)]:
                 pruned.append(item)
         ways = []
         if single:
@@ -1688,7 +1698,7 @@ def examine(api, user):
     hidden_storages(rights, storages, notes)
     guests = Guests(api, nodes, rights, storages, version, notes).all()
     seen = {guest["id"] for guest in guests if guest["visible"]}
-    others = rights.ask(f"/vms/{UNUSED_ID}")
+    others = rights.below("/vms")
     if "VM.Audit" not in others:
         may = "can give itself every right" if "Permissions.Modify" in others else "has rights"
         if any(name.startswith(("VM.", "Permissions.")) for name in others):
