@@ -1383,10 +1383,12 @@ def clone_needs_more():
         into = [] if NINE or what == "card" else ["restore its backup over itself in the pool farm and open that"]
         same(f"clone, {what}: claimed", ways(look(*me), 101), want if free else into)
         if into:
+            same(f"clone, {what}: no console before", c("POST", "/nodes/pve/qemu/101/termproxy")[0], 403)
             node("vzdump 101 --storage nightly --compress zstd --mode stop")
             old = {"archive": newest_backup(Client(*ROOT), 101), "force": 1, "storage": "disks", "pool": "farm"}
             same(f"clone, {what}: restores it into the pool", c.task("POST", "/nodes/pve/qemu", vmid=101, **old), "OK")
-            same(f"clone, {what}: has a console now", c("POST", "/nodes/pve/qemu/101/status/start")[0], 200)
+            same(f"clone, {what}: starts it", c.task("POST", "/nodes/pve/qemu/101/status/start"), "OK")
+            same(f"clone, {what}: has a console now", c("POST", "/nodes/pve/qemu/101/termproxy")[0], 200)
             node("sleep 5; qm stop 101; pvesh set /pools --poolid farm --vms 101 --delete 1", check=False)
             settle()
         if not free:
