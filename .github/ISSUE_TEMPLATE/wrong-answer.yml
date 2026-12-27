@@ -1,0 +1,52 @@
+name: Wrong answer or crash
+description: quenvelt says something that is not true, misses something, or stops with an error
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue is public. Please remove passwords, token secrets, addresses and names before you send it.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What is wrong?
+      options:
+        - It says that something works, but it does not
+        - It misses something that works
+        - It stops with an error
+        - Something else
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Command and output
+      description: The command without the password, and the part of the output that is wrong
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect, and what did you try?
+      description: If you tried it, what did Proxmox VE answer?
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version of Proxmox VE
+      placeholder: "9.3.1"
+    validations:
+      required: true
+  - type: textarea
+    id: privileges
+    attributes:
+      label: Privileges of the account
+      description: Its roles and the paths they are on. If a role is your own, its privileges as well
+  - type: input
+    id: quenvelt
+    attributes:
+      label: Version of quenvelt
+      description: The output of `git log -1 --format=%h` in the folder, or the version that you installed
+    validations:
+      required: true
