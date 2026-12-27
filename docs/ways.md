@@ -35,7 +35,7 @@ list`, and you have to look up what they may do.
 | Way | Privileges |
 |---|---|
 | give itself every right on the guest | `Permissions.Modify` on it or on `/vms` |
-| run commands, set a password, write or read files with the guest agent | `VM.GuestAgent.Unrestricted` for all of it, `VM.GuestAgent.FileWrite` or `VM.GuestAgent.FileRead` for files. On Proxmox VE 8, `VM.Monitor` for all of it. With `VM.GuestAgent.Audit`, `VM.GuestAgent.Unrestricted` or, on Proxmox VE 8, `VM.Monitor`, `quenvelt` asks the agent which commands it allows. Without one of these, the way has a condition |
+| run commands, set a password, write or read files with the guest agent | `VM.GuestAgent.Unrestricted` for all of it, `VM.GuestAgent.FileWrite` or `VM.GuestAgent.FileRead` for files. On Proxmox VE 8, `VM.Monitor` for all of it. With `VM.GuestAgent.Audit`, `VM.GuestAgent.Unrestricted` or, on Proxmox VE 8, `VM.Monitor`, `quenvelt` asks the agent which commands it allows. Without one of these, the way has a condition. If you connect to a node with Proxmox VE 9 and the guest is on one with 8, it takes the privileges of both |
 | set a new password or SSH key with cloud-init | `VM.Config.Cloudinit`, and `VM.Config.CDROM` if there is no cloud-init drive. Before qemu-server 9.2.11, `VM.Config.Network` is enough if there is one. It only works if cloud-init is installed in the guest, or Cloudbase-Init in Windows |
 | start a virtual machine from another CD, or from a CD or disk image that the account uploads | `VM.Config.CDROM` or `VM.Config.Disk`, and a right on a storage with images |
 | get a root shell from the boot menu of a virtual machine | `VM.Console`, and `VM.PowerMgmt` to restart or reset it, unless Ctrl+Alt+Del restarts it |

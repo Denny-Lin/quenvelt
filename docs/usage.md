@@ -160,8 +160,11 @@ These conditions are common:
 | `if it is in no other pool` | the account may not see every pool. If the guest is in another one, a move also takes `Pool.Allocate` there. Restoring it into a pool then leaves it in both, and only the one whose name comes first counts |
 | `if the pool lab is still there` | only a permission names this pool. The account may not see if there is such a pool |
 | `if the network web is in the zone green`, or `in another zone` | `quenvelt` could not see in which zone this network is. An administrator can look it up under Datacenter, SDN, VNets |
-| `if no change of the network web waits to be applied` | somebody may have moved or deleted the network under SDN without applying that yet. The account may not see such a change, and it can need another right then. `is about to be moved` and `is about to be deleted` are about the same |
+| `if the network web is still in the zone green` | only a permission names this network. The account may not see if it is still there |
+| `if no change of the network web waits to be applied` | somebody may have moved or deleted the network under SDN without applying that yet. The account may not see such a change, and it can need another right then. `is about to be moved` and `is about to be deleted` are about the same. With `once the waiting change of the network web is applied`, no node has the network before that |
 | `if it knows the name of a backup` | the account can use the backup, but may not list it |
+| `if node two has local:iso/cd.iso` | the guest has this CD image or script in its settings, and it does not start on a node where the file is missing |
+| `once storage disks works on node one` | a disk, CD image or script of the guest is in a storage that is disabled or does not work on this node |
 | `if it has no linked clones` | since qemu-server 9.2.25, the template of a virtual machine cannot be turned back while it has linked clones |
 
 These words can also be in the answer:
