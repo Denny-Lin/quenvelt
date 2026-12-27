@@ -2777,16 +2777,22 @@ def on_network(config):
     return any(name for name, *_ in networks(config))
 
 
-OPENVZ = "vzdump-openvz-"  # a container of Proxmox VE 3, with settings in another format
+OPENVZ = "openvz"  # a container of Proxmox VE 3, with settings in another format
 
 
 def backup_kind(item):
     """Is this the backup of a container ("lxc") or of a virtual machine ("qemu")?"""
-    if item.get("subtype") in ("lxc", "qemu"):
+    kind = type_of(item)
+    return "lxc" if kind == OPENVZ else kind
+
+
+def type_of(item):
+    """What the server calls the kind of guest in a backup."""
+    if item.get("subtype") in ("lxc", "qemu", OPENVZ):
         return item["subtype"]
-    container = OPENVZ in str(item.get("volid")) or item.get("subtype") == "openvz"
-    container = container or re.search(r"vzdump-lxc-|backup/ct/", str(item.get("volid")))
-    return "lxc" if container else "qemu"
+    # The name of the storage, and words after the number, can look like a type as well.
+    found = re.match(r"[^:/]*:backup/(?:vzdump-(lxc|openvz)-|(ct)/)", str(item.get("volid")))
+    return (found[1] or "lxc") if found else "qemu"
 
 
 def settings_of(text):
@@ -4456,7 +4462,7 @@ class Guests:
         key, place = (item["node"], item["volid"]), (item["node"], name)
         if key not in self.read and place not in self.slow:
             self.read[key] = None
-            if OPENVZ in key[1]:
+            if type_of(item) == OPENVZ:
                 return None
             self.older += older
             try:
