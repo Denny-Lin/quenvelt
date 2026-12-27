@@ -8006,6 +8006,12 @@ class Changes(unittest.TestCase):
         text = quenvelt.show(report)
         self.assertIn("Guests it can take over: at least 7 of 60", text)
         self.assertIn("Backups it can delete: at least 0 of 0", text)
+        few = [entry("bob@pve", "PVEAuditor", "/vms"), *acl[1:5]]  # and it has tried them all
+        for limit, unknown in ((3, [quenvelt.TOO_MANY]), (100, [])):
+            with mock.patch.object(quenvelt, "RESULTS", limit):
+                some = {f"g{number}": set() for number in numbers[:4]}
+                report = self.cluster(*few, groups=some, **answers).examine()
+            self.assertEqual(report["unknown"], unknown)
 
     def test_groups_that_it_may_remove(self):
         """One of these can hold it back, but it does not see the permissions of any."""
@@ -8610,18 +8616,25 @@ class Changes(unittest.TestCase):
         def noted(*acl, listed=("bob@pve",)):
             fake = self.cluster(*acl, who=(), groups={"team": set()}, roles=roles, **{
                 "/access/users": [{"userid": name} for name in listed],
-                "/access/domains": [{"realm": "pve", "type": "pve"},
-                                    {"realm": "corp", "type": "ldap"}]})
+                "/access/domains": [{"realm": name, "type": kind} for name, kind in (
+                    ("pve", "pve"), ("pam", "pam"), ("corp", "ldap"))]})
             report = fake.examine()
             self.assertEqual(report["full_control"], [])
-            return any(text.startswith(note) for text in report["notes"])
+            found = [text for text in report["notes"] if "these users still exist" in text]
+            self.assertEqual([text for text in found if not text.startswith(note)], [])
+            return bool(found)
 
         self.assertTrue(noted(see, realm, team, eve))
         self.assertFalse(noted(see, realm, eve))
         self.assertFalse(noted(see, team, eve))
         self.assertFalse(noted(see, realm, team))
         self.assertFalse(noted(see, realm, team, entry("eve@corp", "Administrator")))
-        self.assertFalse(noted(see, realm, team, entry("eve@pve", "See"), listed=("eve@pve",)))
+        realms = {**realm, "path": "/access/realm"}  # the others have no password here
+        for name in ("eve@corp", "eve@pam"):
+            self.assertFalse(noted(see, realms, team, entry(name, "Administrator")))
+        self.assertTrue(noted(see, realms, team, eve))
+        both = ("bob@pve", "eve@pve")
+        self.assertFalse(noted(see, realm, team, entry("eve@pve", "See"), listed=both))
         # A new user has to be in a group, and this one is gone or may be.
         gone = entry("old", "See", "/vms/100")
         old = entry("bob@pve", "PVEUserAdmin", "/access/groups/old")
@@ -8973,6 +8986,259 @@ class Changes(unittest.TestCase):
         self.assertIn("if this token has limits", report["unknown"][0])
 
 
+class Leads(unittest.TestCase):
+    """What may lead to more, in clusters with nodes of different versions too."""
+
+    OPS = {"/access/groups": ["User.Modify"], "/access/realm/pve": ["Realm.AllocateUser"]}
+
+    def look(self, rights, second=None, first="9.3.1", users=(), **answers):
+        nodes = {"/nodes": [{"node": "one"}, {"node": "two"}], "/nodes/two/version": second,
+                 "/nodes/two/storage": [], "/nodes/two/network": []} if second else {}
+        fake = Fake(rights, rights, answers={
+            "/version": {"version": first}, "/nodes/one/version": {"version": first},
+            "/access/groups": [{"groupid": "ops", "users": "root@pam"}], **nodes,
+            "/access/users": [{"userid": name} for name in ("bob@pve", "root@pam", *users)],
+            "/cluster/resources": [guest(100)], "/nodes/one/qemu/100/config": {}, **answers})
+        report = quenvelt.examine(fake, "bob@pve")
+        return report, quenvelt.show(report)
+
+    def test_no_lead_because_of_an_older_node(self):
+        for version in ("9.3.1", "8.4.1"):
+            report, text = self.look({"/vms": ["VM.Audit"]}, {"version": version})
+            self.assertEqual(report["maybe"], {"groups": [], "users": [], "tokens": []})
+            self.assertIn("Full control of Proxmox: no\n", text)
+            self.assertIn("take over: 0 of 1", text)
+            report, text = self.look({"/access/groups": ["Group.Allocate"]}, {"version": version})
+            self.assertIn("add and remove groups", report["unknown"][0])
+            self.assertIn("no way found, but there may be one", text)
+
+    def test_leads_do_not_hide_what_is_unknown(self):
+        """Then there may also be more guests."""
+        report, text = self.look({**self.OPS, "/vms": ["VM.Audit"]})
+        self.assertEqual(report["maybe"], {"groups": ["ops"], "users": [], "tokens": []})
+        self.assertEqual(report["unknown"],
+                         ["it may change users, but not see who has which rights"])
+        self.assertIn("take over: at least 0 of 1", text)
+
+    def test_the_condition_is_for_the_tokens(self):
+        package = f"with {quenvelt.OLD_PACKAGE}"
+        for second, first, only in (
+            (None, "9.2.10", package),
+            (quenvelt.Refused(500, "x"), "9.3.1",
+             f"if you connect to node two and it has {quenvelt.OLD_PACKAGE}"),
+        ):
+            report, text = self.look(self.OPS, second, first)
+            self.assertEqual(report["maybe"], {"groups": ["ops"], "users": [],
+                                               "tokens": ["root@pam"], "only": only})
+            self.assertIn(f"these users: root@pam\n      but only {only}\n", text)
+
+    def test_an_older_node_adds_to_the_leads(self):
+        report, _ = self.look(self.OPS, {"version": "8.4.1"})
+        self.assertEqual(how(report["full_control"]), ["make an API token for root@pam"])
+        self.assertEqual(report["maybe"], {"groups": ["ops"], "users": [], "tokens": []})
+        # Here, it cannot log in as eve, but the older node gives it a token for her.
+        rights = {"/access/groups/ops": ["User.Modify"]}
+        ops = {"/access/groups": [{"groupid": "ops", "users": "eve@pve"}]}
+        for version, tokens in (("9.3.1", []), ("8.4.1", ["eve@pve"])):
+            report, text = self.look(rights, {"version": version}, users=["eve@pve"], **ops)
+            self.assertEqual(report["maybe"]["tokens"], tokens)
+            self.assertEqual(report["maybe"]["users"], [])
+            self.assertEqual("if you connect to node two, which is older" in text, bool(tokens))
+
+
+class Screens(unittest.TestCase):
+    """A virtual machine without a screen shows nobody its boot menu."""
+
+    def ask(self, vga, *more, **config):
+        rights = {"/vms": ["VM.Audit", "VM.Console", "VM.PowerMgmt", *more],
+                  "/storage/iso": [AUDIT]}
+        config = {"ostype": "l26", "scsi0": "disks:vm-100-disk-0", "agent": 0, **config}
+        fake = Fake(rights, rights, answers={
+            "/cluster/resources": [guest(100)],
+            "/nodes/one/storage": [{"storage": "iso", "type": "dir", "content": "iso"}],
+            "/nodes/one/storage/iso/content?iso": [{"volid": "iso:iso/live.iso"}],
+            "/nodes/one/qemu/100/config": {**config, **({"vga": vga} if vga else {})}})
+        return quenvelt.examine(fake, "bob@pve")["guests"][0]["ways"]
+
+    def test_boot_menu(self):
+        port = "if it shows its boot menu on the serial port"
+        for vga, serial, count, words in (
+            (None, {}, 1, None), ("virtio,memory=64", {}, 1, None), ("memory=64", {}, 1, None),
+            ("none", {}, 0, None), ("type=none", {}, 0, None), ("memory=4,type=none", {}, 0, None),
+            ("none", {"serial0": "socket"}, 1, port), ("serial0", {"serial0": "socket"}, 1, port),
+            ("none", {"serial0": "/dev/ttyS0"}, 0, None),
+            ("serial0", {"serial0": "/dev/ttyS0"}, 0, None),
+            ("serial0", {"serial0": "/dev/ttyS0", "serial1": "socket"}, 1, port),
+        ):
+            found = self.ask(vga, **serial)
+            self.assertEqual(len(found), count, vga)
+            for step in found:
+                self.assertEqual(port in step["only"], bool(words), vga)
+
+    def test_who_restarts_it(self):
+        """A new screen is there after the next start, which a backup can bring as well."""
+        shows, menu = "delete its setting vga, ", "start a root shell from its boot menu"
+        restart = {"VM.PowerMgmt": f"restart it and {menu}",
+                   "VM.Backup": f"restart it with a backup and {menu}",
+                   "VM.Audit": f"press Ctrl+Alt+Del on its console and {menu}"}
+        for right, words in restart.items():
+            rights = {"/vms": ["VM.Audit", "VM.Console", "VM.Config.HWType", right],
+                      "/storage/bk": ["Datastore.AllocateSpace"]}
+            fake = Fake(rights, rights, answers={
+                "/cluster/resources": [guest(100)],
+                "/nodes/one/storage": [{"storage": "bk", "type": "dir", "content": "backup"}],
+                "/nodes/one/storage/bk/content?backup": [],
+                "/nodes/one/qemu/100/config": {"ostype": "l26", "vga": "none"}})
+            step = quenvelt.examine(fake, "bob@pve")["guests"][0]["ways"][0]
+            self.assertEqual(step["how"], shows + words)
+            self.assertLessEqual({right, "VM.Console", "VM.Config.HWType"} - {"VM.Audit"},
+                                 set(step["needs"]))
+            self.assertEqual(quenvelt.LATER in step["only"], right == "VM.Audit")
+
+    def test_another_cd(self):
+        for vga, count in ((None, 2), ("none", 0)):
+            self.assertEqual(len(self.ask(vga, "VM.Config.CDROM")), count)
+        # It takes one more privilege to give it a screen.
+        found = self.ask("none", "VM.Config.CDROM", "VM.Config.HWType")
+        self.assertEqual(len(found), 2)
+        for step in found:
+            self.assertTrue(step["how"].startswith("delete its setting vga, "), step)
+            self.assertIn("VM.Config.HWType", step["needs"])
+        self.assertNotIn("VM.Config.HWType", self.ask(None, "VM.Config.HWType")[0]["needs"])
+
+    def test_no_system(self):
+        self.assertEqual(self.ask(None, ostype=""), self.ask(None, ostype="other"))
+
+
+class Details(unittest.TestCase):
+    def test_every_run_gives_the_same(self):
+        """The order in a set of words is another one each time that Python starts."""
+        rights = {"/vms": ["VM.Audit", "VM.Config.Disk", "VM.Config.CDROM", "VM.Allocate",
+                           "VM.PowerMgmt"], "/sdn": ["SDN.Use"],
+                  "/storage": ["Datastore.AllocateSpace", "Datastore.AllocateTemplate", AUDIT]}
+        code = (
+            "import json, sys, test_quenvelt as t; r = json.loads(sys.argv[1]); "
+            "print(json.dumps(t.quenvelt.examine(t.Fake(r, r, answers=json.loads(sys.argv[2])), "
+            "'bob@pve')))"
+        )
+        answers = {
+            "/nodes/one/storage": [
+                {"storage": "a", "type": "dir", "content": "images,rootdir,iso,vztmpl"}],
+            "/cluster/resources": [guest(200, "lxc")],
+            "/nodes/one/lxc/200/config": {"rootfs": "a:200/vm-200-disk-0.raw"}}
+        found = {
+            subprocess.run([sys.executable, "-B", "-c", code, json.dumps(rights),
+                            json.dumps(answers)], stdout=subprocess.PIPE, check=True,
+                           cwd=os.path.dirname(os.path.abspath(__file__)),
+                           env={**os.environ, "PYTHONHASHSEED": str(seed)}).stdout
+            for seed in range(8)
+        }
+        self.assertEqual(len(found), 1)
+        self.assertIn(b"attach its disk to a new container", found.pop())
+
+    def ways(self, rights, answers):
+        fake = Fake(rights, rights, answers=answers)
+        return quenvelt.examine(fake, "bob@pve")["guests"][0]["ways"]
+
+    def test_the_node_is_off(self):
+        rights = {"/vms": ["VM.Audit", "VM.Console", "VM.PowerMgmt", "VM.Config.Options"]}
+        for status, only in (("online", None), ("offline", "once somebody starts node two again")):
+            found = self.ways(rights, {
+                "/nodes": [{"node": "one"}, {"node": "two", "status": status}],
+                "/nodes/two/storage": [], "/nodes/two/network": [],
+                "/nodes/two/lxc/200/config": {"cmode": "tty"},
+                "/cluster/resources": [guest(200, "lxc", node="two")]})
+            self.assertEqual([step.get("only") for step in found], [only])
+
+    def test_a_node_that_is_off_and_a_backup(self):
+        """Another node can restore the backup, if it gets to the storage."""
+        rights = {"/vms": ["VM.Audit", "VM.Console", "VM.PowerMgmt", "VM.Config.Options",
+                           "VM.Backup", "VM.Allocate"],
+                  "/storage": ["Datastore.AllocateSpace", AUDIT], "/sdn": ["SDN.Use"]}
+        both = [{**DISKS, "shared": 1}, {**BACKUPS, "shared": 1}]
+        file = {"volid": "bk:backup/vzdump-lxc-200-2026_01_01-00_00_00.tar.zst", "vmid": 200,
+                "ctime": 5, "subtype": "lxc", "content": "backup"}
+        found = self.ways(rights, {
+            "/nodes": [{"node": "one"}, {"node": "two", "status": "offline"}],
+            "/nodes/one/storage": both, "/nodes/one/storage/bk/content?backup": [file],
+            "/nodes/one/vzdump/extractconfig": "cmode: shell\nrootfs: disks:x,size=1G\n",
+            "/cluster/resources": [guest(200, "lxc", node="two")]})
+        self.assertTrue(any(step["how"].startswith("restore its backup") for step in found), found)
+        for step in found:
+            self.assertEqual("once somebody starts node two again" in step.get("only", ""),
+                             not step["how"].startswith("restore its backup"), step)
+
+    def test_a_template_on_another_node(self):
+        """A node makes a container only from a template that it has."""
+        rights = {"/vms": ["VM.Audit", "VM.Config.Disk", "VM.Allocate", "VM.PowerMgmt"],
+                  "/storage": ["Datastore.AllocateSpace", "Datastore.AllocateTemplate", AUDIT],
+                  "/sdn": ["SDN.Use"]}
+        templates = {"storage": "t", "type": "dir", "content": "vztmpl"}
+        for there, count in (([], 0), ([templates], 1)):
+            found = self.ways(rights, {
+                "/nodes": [{"node": "one"}, {"node": "two"}], "/nodes/two/network": [],
+                "/nodes/one/storage": [templates], "/nodes/two/storage": [DISKS, *there],
+                "/cluster/resources": [guest(200, "lxc", node="two")],
+                "/nodes/two/lxc/200/config": {"rootfs": "disks:200/vm-200-disk-0.raw"}})
+            self.assertEqual(sum("to a new container" in text for text in how(found)), count)
+
+    def test_a_cloud_init_file_of_its_own(self):
+        """The node then ignores the password and the keys in the settings."""
+        rights = {"/vms": ["VM.Audit", "VM.Config.Cloudinit", "VM.PowerMgmt"]}
+        drive = {"ostype": "l26", "ide2": "disks:vm-100-cloudinit,media=cdrom"}
+        for own, before in (({}, ""), ({"cicustom": "network=local:snippets/n.yaml"}, ""),
+                            ({"cicustom": "user=local:snippets/u.yaml"},
+                             "delete its setting cicustom, ")):
+            found = self.ways(rights, {"/cluster/resources": [guest(100)],
+                                       "/nodes/one/qemu/100/config": {**drive, **own}})
+            self.assertEqual(how(found), [
+                f"{before}set a new password or SSH key with cloud-init and restart it"])
+
+    def test_a_lock_counts_once(self):
+        locked = guest(200, "lxc", status="stopped", lock="backup")
+        step = {"how": "x", "needs": ["VM.PowerMgmt"], "only": quenvelt.lock_of(locked)}
+        self.assertEqual(quenvelt.unlocked(locked, dict(step)), step)
+
+    def test_a_pool_that_is_not_the_first(self):
+        """Two pools that give nothing do not end the search."""
+        less = ["Pool.Audit", "Pool.Allocate"]
+        rights = {"/vms": ["VM.Audit", "VM.Allocate"], "/pool/a": less, "/pool/b": less,
+                  "/pool/c": [*less, "VM.Console", "VM.PowerMgmt"]}
+        fake = Fake(rights, {"/vms": rights["/vms"]}, answers={
+            "/pools": [{"poolid": name} for name in "abc"], "/cluster/resources": [guest(100)],
+            "/nodes/one/qemu/100/config": {"ostype": "l26"}})
+        found = quenvelt.examine(fake, "bob@pve")["guests"][0]["ways"]
+        self.assertTrue(how(found)[0].startswith("move it into the pool c and "), found)
+
+    def test_the_monitor_of_a_guest_on_a_newer_node(self):
+        rights = {"/": ["Sys.Modify"], "/vms": ["VM.Audit", "VM.Monitor", "VM.PowerMgmt"]}
+        for node, count in (("one", 0), ("two", 1)):
+            fake = Fake(rights, rights, answers={
+                "/nodes": [{"node": "one"}, {"node": "two"}],
+                "/nodes/two/version": {"version": "8.4.1"}, "/nodes/two/storage": [],
+                "/nodes/two/network": [], "/cluster/resources": [guest(100, node=node)],
+                f"/nodes/{node}/qemu/100/config": {}})
+            found = quenvelt.examine(fake, "bob@pve")["full_control"]
+            self.assertEqual(sum("with the monitor of guest 100" in h for h in how(found)), count)
+
+    def test_what_is_kept_is_not_changed(self):
+        """Every pool gets the same copies, and one of these may be changed later."""
+        finder = quenvelt.Guests.__new__(quenvelt.Guests)
+        finder.copied, finder.places, finder.numbers = (None, {}), [], []
+        finder.copies = mock.Mock(return_value=[{"how": "x", "needs": ["a"]}])
+        source, one = ("s", [], None), guest(100)
+        for config, calls in (({"a": 1}, 1), ({"a": 2}, 2)):
+            for _ in range(3):
+                found = finder.copies_once(one, (source, config, None), {}, finder.new_guests,
+                                           False, False)
+                self.assertEqual(found, [{"how": "x", "needs": ["a"]}])
+                found[0]["needs"].append("b")
+                found[0]["only"] = "c"
+            self.assertEqual(finder.copies.call_count, calls)
+        finder.copies_once(guest(101), (source, config, None), {}, finder.new_guests, False, False)
+        self.assertEqual(finder.copies.call_count, 3)
+
+
 class Report(unittest.TestCase):
     def test_text(self):
         fake = Fake(
@@ -8999,7 +9265,8 @@ class Report(unittest.TestCase):
             "user": "bob@pve",
             "version": "9.3.1",
             "full_control": [],
-            "maybe": {"groups": ["ops"], "users": ["eve@pve"], "tokens": ["amy@ldap"]},
+            "maybe": {"groups": ["ops"], "users": ["eve@pve"], "tokens": ["amy@ldap"],
+                      "only": f"with {quenvelt.OLD_PACKAGE}"},
             "guests": [
                 {**entry, "id": 100, "name": "web", "ways": ways},
                 {**entry, "id": 101, "status": "deleted", "ways": ways},
@@ -9029,7 +9296,8 @@ class Report(unittest.TestCase):
             ("groups", "*", "can put a user into these groups: some that it may not list"),
             ("tokens", "amy@ldap", "can make an API token for these users: amy@ldap"),
         ):
-            report["maybe"] = {"groups": [], "users": [], "tokens": [], kind: [name]}
+            report["maybe"] = {"groups": [], "users": [], "tokens": [], "only": "today"}
+            report["maybe"][kind] = [name]
             text = quenvelt.show(report)
             self.assertIn(f"MAYBE\n  - {want}\n      but ", text)
             self.assertEqual(text.count("\n      but "), 1)
@@ -9152,6 +9420,9 @@ class Target(unittest.TestCase):
                      "my pve", "10.0.0.1 10.0.0.2", "pve\t1"):
             with self.assertRaises(ValueError):
                 quenvelt.parse_target(text, None)
+        for port in (0, 65536, 70000):
+            with self.assertRaisesRegex(ValueError, f"not a port: {port}"):
+                quenvelt.parse_target("pve", port)
 
     def test_fingerprint(self):
         want = ":".join(["AB"] * 32)
@@ -9259,7 +9530,7 @@ class Login(unittest.TestCase):
 
     def test_answers_that_are_too_deep(self):
         with mock.patch.object(quenvelt.json, "loads", side_effect=RecursionError):
-            with self.assertRaisesRegex(quenvelt.Failure, "did not answer like Proxmox"):
+            with self.assertRaisesRegex(quenvelt.Failure, "like Proxmox VE when asked for /"):
                 self.api.get("/version")
 
     def test_a_name_that_the_output_cannot_show(self):
@@ -9355,6 +9626,8 @@ class Login(unittest.TestCase):
     def test_password_in_any_language(self):
         self.api.login("bob@pve", "p\u00e4ss", None)
         self.assertTrue(Server.seen[0][3].endswith("password=p%C3%A4ss"))
+        with self.assertRaisesRegex(quenvelt.Failure, "a character that is not text"):
+            self.api.login("bob@pve", "p\udce4ss", None)
 
     def test_answers_that_make_no_sense(self):
         for text in ("null", "[]", "3", '{"data": null}', "<html>", ""):

@@ -336,7 +336,11 @@ class Api:
             raise self._no_answer(error) from None
 
     def _request(self, method, path, params=None):
-        query = urllib.parse.urlencode(params or {})
+        try:
+            query = urllib.parse.urlencode(params or {})
+        except UnicodeEncodeError:
+            what = "the user name or the password has a character that is not text"
+            raise Failure(what) from None
         url, body, headers = "/api2/json" + path, None, dict(self.headers)
         if method == "GET":
             url += "?" + query if query else ""
@@ -378,7 +382,8 @@ class Api:
         except (ValueError, KeyError, TypeError, RecursionError):
             data = None
         if data is None:
-            raise Failure(f"{self.host} port {self.port} did not answer like Proxmox VE")
+            asked = f" when asked for {path}" if method == "GET" else ""
+            raise Failure(f"{self.host} port {self.port} did not answer like Proxmox VE{asked}")
         return data
 
     def get(self, where, **params):
@@ -1904,13 +1909,14 @@ class Nodes:
 
     def __init__(self, api, rights=None, release="9"):
         self.api, self.rights = api, rights
-        self.names, self.silent = [], {}
+        self.names, self.silent, self.off = [], {}, set()
         self.unsure = {}  # the nodes that did not say their version, and why
         self.guessed = "9"  # the version that it takes for them
         self.used = set()  # those of them that somebody asked for
         for node in sorted(api.get("/nodes"), key=lambda node: node["node"]):
             self.names.append(node["node"])
             if node.get("status") == "offline":
+                self.off.add(node["node"])
                 self.silent[node["node"]] = NoAnswer(f"node {node['node']} is offline")
         # The first one is the node that it asks. Rights on packages are those of its real name.
         first = Release(release)
@@ -2201,7 +2207,8 @@ def lock_of(guest):
 
 def unlocked(guest, step):
     """A way into a guest itself, with the condition for a guest that is locked."""
-    if any(blocked(guest, need) for need in step["needs"]):
+    known = lock_of(guest) and lock_of(guest) in step.get("only", "")
+    if not known and any(blocked(guest, need) for need in step["needs"]):
         step["only"] = also(step.get("only"), lock_of(guest))
     return step
 
@@ -2249,11 +2256,13 @@ def vm_ways(rights, config, cd, version, instead=None, image=None):
             if AGENT + "FileRead" in rights:
                 how = first + "read any file with the guest agent"
                 ways.append(way(how, AGENT + "FileRead", *switch, only=only, reads=True))
-    system = str((config or {}).get("ostype", "other"))
+    system = str((config or {}).get("ostype") or "other")
     has_drive = any(
         re.fullmatch(DRIVE, name) and is_cloud_init(value) for name, value in (config or {}).items()
     )
     how = "set a new password or SSH key with cloud-init" + (f" and {again}" if again else "")
+    if "user=" in str((config or {}).get("cicustom", "")):  # the node takes only this file then
+        how = f"delete its setting cicustom, {how}"
     adds_drive = None
     if {"VM.Config.Cloudinit", "VM.Config.CDROM"} <= rights and re.match("l|other", system):
         needs = ["VM.Config.Cloudinit", "VM.Config.CDROM", *power]
@@ -2268,16 +2277,20 @@ def vm_ways(rights, config, cd, version, instead=None, image=None):
             ways.append(way(how, "VM.Config.Network", *power, only=also(drive, only, later)))
     other = "" if not power else again.removeprefix("restart it")  # such as " with a backup"
     other += ", which restarts it" * bool(other)
-    before = len(ways)
+    before, screen, shows, first = len(ways), screen_of(config), [], ""
+    if screen is None and "VM.Config.HWType" in rights:
+        screen, shows, first = "", ["VM.Config.HWType"], "delete its setting vga, "
     if cd and "VM.Config.CDROM" in rights:
         (images, own), needs = cd, ["VM.Config.CDROM", *power]
         only = ENCRYPTED
         order = [] if starts_from_cd(config or {}) else ["VM.Config.Disk"]
-        if {"VM.PowerMgmt", "VM.Console"} <= rights:  # it can choose the CD in the boot menu
+        # With a screen, it can choose the CD in the boot menu.
+        if {"VM.PowerMgmt", "VM.Console"} <= rights and screen is not None:
             if not own:
                 only += " and one of the CD images starts a system"
-            how = "start it from another CD and open its disk"
-            ways.append(way(how, *needs, "VM.Console", *images, only=only))
+            only = also(only, screen or None)
+            how = f"{first}start it from another CD and open its disk"
+            ways.append(way(how, *needs, "VM.Console", *shows, *images, only=only))
         elif own and rights.issuperset(order):
             how = "upload a CD image that opens the disk by itself and start it from that"
             how += other
@@ -2286,25 +2299,45 @@ def vm_ways(rights, config, cd, version, instead=None, image=None):
         how = "upload a disk image that opens the disk by itself and start it from that"
         needs = ["VM.Config.Disk", *power, *image]
         ways.append(way(how + other, *needs, only=also(ENCRYPTED, later)))
-    only, shell = has_open_menu(config), "start a root shell from its boot menu"
+    only, shell = has_open_menu(config, bool(shows)), "start a root shell from its boot menu"
     if "VM.Console" in rights and only:
-        if power and "VM.Backup" not in power:
-            found = way(f"{again} and {shell}", "VM.Console", *power, only=only)
+        if power and (shows or "VM.Backup" not in power):
+            ways.append(way(f"{first}{again} and {shell}", "VM.Console", *power, *shows, only=only))
         else:
-            only = also("if Ctrl+Alt+Del restarts it", only)
-            found = way(f"press Ctrl+Alt+Del on its console and {shell}", "VM.Console", only=only)
-        ways.append(found)
+            only = also("if Ctrl+Alt+Del restarts it", only, later if shows else None)
+            how = f"{first}press Ctrl+Alt+Del on its console and {shell}"
+            ways.append(way(how, "VM.Console", *shows, only=only))
     if adds_drive and not has_drive:
         ways.append(adds_drive)
     return ways
 
 
-def has_open_menu(config):
-    """The condition to start a root shell from the boot menu of a virtual machine, or None."""
-    system = str((config or {}).get("ostype", "other"))
-    if system == "other":
-        return "if it runs Linux, and neither its boot menu nor its disk has a password"
-    return "if neither its boot menu nor its disk has a password" if system[0] == "l" else None
+def screen_of(config):
+    """The condition to use a virtual machine while it starts, "" if there is none.
+
+    None if it has neither a screen nor a serial port that the console can show.
+    """
+    fields = str((config or {}).get("vga", "")).split(",")
+    kinds = [field.removeprefix("type=") for field in fields if re.match("type=|[^=]*$", field)]
+    if not re.match("none|serial", kinds[0] if kinds else ""):
+        return ""
+    # A port can also lead to a device of the node, and then the console does not show it.
+    ports = [name for name in config if re.fullmatch(r"serial\d+", name)]
+    shown = any(config[name] == "socket" for name in ports)
+    return "if it shows its boot menu on the serial port" if shown else None
+
+
+def has_open_menu(config, shown=False):
+    """The condition to start a root shell from the boot menu of a virtual machine, or None.
+
+    With shown, it gets a screen first, whatever its settings say.
+    """
+    system = str((config or {}).get("ostype") or "other")
+    screen = "" if shown else screen_of(config)
+    if screen is None or not re.match("l|other", system):
+        return None
+    linux = "it runs Linux, and " if system == "other" else ""
+    return also(f"if {linux}neither its boot menu nor its disk has a password", screen or None)
 
 
 def with_answer(ways, commands):
@@ -2616,6 +2649,8 @@ class Guests:
         self.release, self.notes = nodes.release, notes
         self.asker = rights  # those of the account that asks, see look_again
         self.targets = {}
+        self.copied = None, {}  # see copies_once
+        self.found_media = {}  # see media
         self.slow = set()  # nodes and their storages that did not answer about a backup
         self.waited = 0  # seconds that it spent on questions to guest agents
         self.read = {}  # the settings in the backups that it looked at
@@ -2998,7 +3033,7 @@ class Guests:
     def sources(self, guest, config, mine):
         """Where it can get a copy from."""
         node, template, status = guest.get("node"), guest.get("template"), guest.get("status")
-        locked = lock_of(guest)
+        locked = also(lock_of(guest), self.off(guest)) or None
         direct = []  # the storages where it can put a backup without a job
         if status != "deleted" and "VM.Backup" in mine:
             for storage, right in storages_for(self.storages, node, "backup"):
@@ -3284,6 +3319,26 @@ class Guests:
                 break
         return ways if every else best(ways)
 
+    def off(self, guest):
+        """The condition for a guest whose node is off, or None."""
+        node = guest.get("node")
+        return f"once somebody starts node {node} again" if node in self.nodes.off else None
+
+    def wait_for_node(self, guest, ways):
+        """Add this condition to the ways, but not to a copy that another node can restore."""
+        off = self.off(guest)
+        for step in ways if off else ():
+            restored = step.get("copy") and step["how"].startswith(RESTORE)
+            if off not in step.get("only", "") and not restored:
+                step["only"] = also(step.get("only"), off)
+
+    def media(self, node):
+        """What cd_for and image_for return for a node."""
+        if node not in self.found_media:
+            found = cd_for(self.storages, node), image_for(self.storages, node)
+            self.found_media[node] = found
+        return self.found_media[node]
+
     def new_guests(self, node=None):
         """Every place for a new guest."""
         return self.places + self.numbers
@@ -3312,7 +3367,7 @@ class Guests:
                 continue  # so it does not have to read the backup
             found = []
             for candidate in self.candidates(guest, source, config):
-                found += self.copies(guest, candidate, targets, places, replace, every)
+                found += self.copies_once(guest, candidate, targets, places, replace, every)
                 if any("only" not in step for step in found) and not every:
                     return best(found)  # nothing can be better, so it reads no older backups
             copies += found
@@ -3358,6 +3413,19 @@ class Guests:
             what = f"{more} older backups of it" if more > 1 else "an older backup of it"
             verb = "were" if more > 1 else "was"
             doubt(guest, f"{what} in storage {source.storage} {verb} not read")
+
+    def copies_once(self, guest, candidate, targets, places, replace, every):
+        """What copies returns. Every pool that the guest could move into asks for the same."""
+        if places != self.new_guests:
+            return self.copies(guest, candidate, targets, places, replace, every)
+        if self.copied[0] is not guest:
+            self.copied = guest, {}
+        (source, config, template), made = candidate, self.copied[1]
+        key = repr((source, template, targets, every)), id(config)
+        if key not in made:  # config stays here, so that no other one gets its id
+            copies = self.copies(guest, candidate, targets, places, replace, every)
+            made[key] = config, copies
+        return [{**step, "needs": [*step["needs"]]} for step in made[key][1]]
 
     def copies(self, guest, candidate, targets, places, replace, every):
         """The ways to put a copy with these settings somewhere, up to the first sure one.
@@ -3491,9 +3559,8 @@ class Guests:
                 elif not change and (config is None or on_network(config)):
                     found = [way("log in", only=also(version.since(sets), OVER_SSH))]
         else:
-            cd = cd_for(self.storages, node)
-            image = image_for(self.storages, node) if restarts else None
-            found = vm_ways(rights, config, cd, version, image=image)
+            cd, image = self.media(node)
+            found = vm_ways(rights, config, cd, version, image=image if restarts else None)
             found = [step for step in found if not step.get("reads")]
             if not restarts:  # a restore takes no new drive, only settings
                 found = [step for step in found if DRIVES not in step["needs"]]
@@ -3808,8 +3875,7 @@ class Guests:
         version = self.release(guest.get("node"))
         if guest["type"] == "lxc":
             return container_ways(mine, config, version, instead)
-        cd = cd_for(self.storages, guest.get("node"))
-        image = image_for(self.storages, guest.get("node"))
+        cd, image = self.media(guest.get("node"))
         found = vm_ways(mine, config, cd, version, instead, image)
         return self.ask_agent(guest, mine, found) if ask else found
 
@@ -3860,6 +3926,7 @@ class Guests:
                 elif "VM.PowerMgmt" not in step["needs"]:
                     step["needs"].append("VM.PowerMgmt")
             ways += [unlocked(guest, step) for step in found]
+            self.wait_for_node(guest, ways)
         # What the backup says, if it cannot see the guest
         saved = config if guest["visible"] else guest.get("saved")
         sources = list(self.sources(guest, saved, mine))
@@ -3912,6 +3979,7 @@ class Guests:
                 )
                 if "only" in keys and rank(keys) < min(map(rank, ways)):
                     ways.append(keys)
+        self.wait_for_node(guest, ways)
         return ways
 
     def unseen_ways(self, mine):
@@ -3925,7 +3993,7 @@ class Guests:
             self.unseen[key] = ways = {}
             for node in self.nodes.names:
                 version = self.release(node)
-                cd, image = cd_for(self.storages, node), image_for(self.storages, node)
+                cd, image = self.media(node)
                 for name, found in (
                     ("virtual machine", vm_ways(mine, None, cd, version, image=image)),
                     ("container", container_ways(mine, None, version)),
@@ -4055,11 +4123,12 @@ class Guests:
 
         A guest of another kind may have had its number before.
         """
-        found = [
-            item
-            for item in storage["backups"]
-            if str(item.get("vmid")) == str(guest["vmid"]) and backup_kind(item) == guest["type"]
-        ]
+        if "by_number" not in storage:
+            storage["by_number"] = numbers = {}
+            for item in storage["backups"]:
+                numbers.setdefault(str(item.get("vmid")), []).append(item)
+        found = storage["by_number"].get(str(guest["vmid"]), [])
+        found = [item for item in found if backup_kind(item) == guest["type"]]
         return sorted(found, key=lambda item: -int(item.get("ctime") or 0))
 
     def settings_in(self, name, item, older):
@@ -4411,7 +4480,7 @@ class Guests:
                 if any(rank(step) <= (0, int(bool(secret))) for step in found):
                     break  # nothing can be better
                 older = more in (self.restored_machines, self.older_copies)
-                kinds = {disk.kind} if older else {"qemu", disk.kind}
+                kinds = [disk.kind] if older or disk.kind == "qemu" else [disk.kind, "qemu"]
                 for kind in kinds:
                     for machine in firsts(more(kind, nodes)):
                         if f" of guest {guest['vmid']} " not in f"{machine.name} ":
@@ -4525,10 +4594,10 @@ class Guests:
         """
         console, only = ["VM.Console"], "if one of the CD images starts Linux"
         if kind == "qemu":
-            source, own = cd_for(self.storages, node) or (None, True)
+            source, own = self.media(node)[0] or (None, True)
             if source:
                 yield source, own, only, ["VM.Config.CDROM", *([] if own else console)]
-            source = image_for(self.storages, node)
+            source = self.media(node)[1]
             if source:
                 yield source, True, None, []
             return
@@ -5340,7 +5409,7 @@ def follow(guests, states, nodes, storages, before, notes):
 
 def examine(api, user):
     notes, states, unknown, api = [], [], [], Memory(api)
-    release = str(api.get("/version").get("version"))
+    release = str(api.get("/version").get("version") or "unknown")
     rights = Rights(api)
     rights.who, rights.world = user, read_world(api, user, rights)
     nodes = Nodes(api, rights, release)
@@ -5352,16 +5421,16 @@ def examine(api, user):
             only = f"if you connect to node {old[0]}, which is older"
             found, others = full_control(api, user, rights, nodes.release(old[0]))
             ways = [{**step, "only": also(only, step.get("only"))} for step in found]
-            maybe = {**others, "only": only}
+            # There, it is a token that lets it log in as the users that are not listed yet.
+            more = [name for name in others["users"] if name not in maybe["users"]]
+            maybe["tokens"] = [*others["tokens"], *more]
         elif unsure and version.has(FOREIGN_TOKENS_REFUSED):
             only = f"if you connect to {one_of(unsure)} and it has {OLD_PACKAGE}"
-            others = full_control(api, user, rights, nodes.release(unsure[0]))[1]
-            if others["tokens"]:
-                maybe.update(tokens=others["tokens"], only=only)
+            maybe["tokens"] = full_control(api, user, rights, nodes.release(unsure[0]))[1]["tokens"]
+    if maybe["tokens"]:
+        maybe["only"] = only or f"with {OLD_PACKAGE}"
     if all("only" in step for step in ways):
         found, states, unknown = climb(api, user, rights, version, only)
-        if any(maybe.values()) and not (states or held(rights.ask("/access"), "Sys.Modify")):
-            unknown = []  # maybe says it already
         ways += found if not ways else [step for step in found if "only" not in step]
     notes += held_back(rights)
     notes += left_over(api, rights) if not is_sure(ways) else []
@@ -5489,7 +5558,7 @@ def show(report):
         lines.append("      but may not see what they are allowed to do")
     if maybe["tokens"]:
         lines.append(f"  - can make an API token for these users: {names(maybe['tokens'])}")
-        lines.append(f"      but only {maybe.get('only') or f'with {OLD_PACKAGE}'}")
+        lines.append(f"      but only {maybe['only']}")
     lines += [f"  - {what}" for what in unknown]
     lines.append("")
 
@@ -5558,6 +5627,8 @@ def show(report):
 
 def parse_target(text, port):
     """Accept a name, an address, name:port or a link copied from the browser."""
+    if port is not None and not 0 < port < 65536:
+        raise ValueError(f"this is not a port: {port}")
     text = text.strip()
     if "://" not in text:
         if text.count(":") > 1 and not text.startswith("["):
