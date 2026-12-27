@@ -1016,6 +1016,27 @@ def back_into_a_pool():
     same("back into a pool: switches the console", c("PUT", base + "/config", cmode="shell")[0], 200)
     same("back into a pool: is root in it", open_copy("back into a pool", c, 345), True)
 
+    node("pct set 345 --delete cmode; pvesh set /pools --poolid lab --vms 345 --delete 1; pct start 345", check=False)
+    settle()
+    r = look(*me)
+    same("back into a pool: running", (ways(r, 345), conditions(r, 345)), (want, "once somebody stops it"))
+    same("back into a pool: refused while it runs", c.task("POST", "/nodes/pve/lxc", vmid=345, force=1, **old) == "OK", False)
+    node("pct stop 345")
+    settle()
+
+    # Its own pool is better than a backup of which it must know the name.
+    role("NoName", "VM.Audit VM.Allocate VM.Console VM.PowerMgmt")
+    role("PoolOwner", "Pool.Audit Pool.Allocate VM.Config.Options")
+    mover = user("mover9", ("/vms/345", "NoName"), ("/pool/lab", "PoolOwner"), *more)
+    r, d = look(*mover), Client(*mover)
+    move = "move it into the pool lab and switch its console to a root shell and restart it"
+    same("no name needed: claimed", ways(r, 345),
+         [*(["restore its backup over itself with a new root password, which deletes everything newer than the backup"] if NINE else []), move])
+    same("no name needed: moves it", d("PUT", "/pools", poolid="lab", vms=345)[0], 200)
+    time.sleep(3)
+    same("no name needed: switches the console", d("PUT", base + "/config", cmode="shell")[0], 200)
+    same("no name needed: is root in it", open_copy("no name needed", d, 345), True)
+
     # From another pool: it is then in both, and the first name counts.
     for other, wins in (("zoo", True), ("aaa", False)):
         node(f"pct stop 345; pct set 345 --delete cmode; pvesh set /pools --poolid lab --vms 345 --delete 1; "
