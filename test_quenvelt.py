@@ -518,6 +518,27 @@ class FullControl(unittest.TestCase):
         self.assertEqual(self.check(fake, "bob@pve!t", OLD)[0], want)
         self.assertEqual(self.check(fake, "bob@pve!t")[0], [])
 
+    def test_a_limited_token_of_root_with_a_role_that_it_can_change(self):
+        """root@pam has every right without an entry, so only the role of the token counts."""
+        entries = [{"type": "token", "ugid": "root@pam!t", "path": "/access",
+                    "roleid": "Administrator"}]
+        for role, count in (("Watch", 1), ("PVEAuditor", 0)):
+            own = {"type": "token", "ugid": "root@pam!t", "path": "/", "roleid": role}
+            answers = {"/access/acl": [*entries, own],
+                       "/access/users/root%40pam/token/t": {"privsep": 1}}
+            rights = {"/access": ["Sys.Audit", "Sys.Modify"], "/": ["VM.Audit"]}
+            found = self.find(Fake(rights, answers=answers), "root@pam!t")[0]
+            self.assertEqual(len(found), count, role)
+        # A user needs a role that it can change as well.
+        entries.append({**own, "roleid": "Watch"})
+        entries = [{**entry, "ugid": "bob@pve!t"} for entry in entries]
+        for role, count in (("Watch", 1), ("Administrator", 1), ("PVEAuditor", 0)):
+            user = {"type": "user", "ugid": "bob@pve", "path": "/", "roleid": role}
+            answers = {"/access/acl": [*entries, user],
+                       "/access/users/bob%40pve/token/t": {"privsep": 1}}
+            found = self.find(Fake(rights, answers=answers), "bob@pve!t")[0]
+            self.assertEqual(len(found), count, role)
+
     def test_a_user_that_is_switched_off(self):
         for state in ({"enable": 0}, {"expire": 5}):
             fake = self.seeing(**{"/access/users": [{"userid": "eve@pve", **state}]})
@@ -801,10 +822,11 @@ class Guests(unittest.TestCase):
         self.assertEqual((found[0]["id"], found[0]["visible"]), (100, False))
         self.assertEqual(
             [step["only"].partition(" and ")[0] for step in found[0]["ways"]],
-            ["if it is a virtual machine"] * 2 + ["if it is a container"],
+            ["if it is a virtual machine that runs"] * 2 + ["if it is a container"],
         )
+        self.assertIn("if it is a container and no template and after", found[0]["ways"][2]["only"])
         text = quenvelt.show(quenvelt.examine(fake, "bob@pve"))
-        self.assertIn("(if it is a virtual machine and if the agent runs in the guest", text)
+        self.assertIn("(if it is a virtual machine that runs and if the agent runs in the", text)
 
     def test_settings_that_cannot_be_read(self):
         fake = Fake({"/vms/100": ["VM.Audit"]}, answers={"/cluster/resources": [guest(100)]})
@@ -958,7 +980,7 @@ class Guests(unittest.TestCase):
             fake = Fake({"/vms/100": mine}, answers={"/version": {"version": version}})
             return quenvelt.examine(fake, "bob@pve")["guests"][0]["ways"]
 
-        kind, power = "if it is a virtual machine and ", "VM.PowerMgmt"
+        kind, power = "if it is a virtual machine and no template and ", "VM.PowerMgmt"
         found = ways("VM.Config.Cloudinit", power)
         want = "set a new password or SSH key with cloud-init and restart it"
         self.assertEqual(how(found), [want])
@@ -1655,6 +1677,9 @@ class Guests(unittest.TestCase):
         self.assertEqual(how(self.copy(["VM.Clone"], disk, "qemu", **given)), want)
         # It is the easier way, also if a backup would do.
         self.assertEqual(how(self.copy(["VM.Backup", "VM.Clone"], disk, "qemu", **given)), want)
+        given["new"] = [*new, "VM.Clone", "VM.Config.Options"]
+        found = self.copy(["VM.Backup", "VM.Clone"], {"ostype": "debian"}, "lxc", **given)
+        self.assertEqual(how(found), want)
 
     def test_a_copy_of_a_template_from_a_backup(self):
         disk = {"ide2": "disks:vm-100-cloudinit,media=cdrom"}
@@ -2346,6 +2371,32 @@ class Guests(unittest.TestCase):
                          version=version, paths={"/pool/lab": ["VM.PowerMgmt", "Pool.Audit"]})
             self.assertEqual(found[0]["only"], "once somebody starts it")
             self.assertIn("over itself in the pool lab", found[1]["how"])
+        # While it is restored, it still has the rights of its old pool, but not later.
+        net = {"net0": "virtio=AA:BB,bridge=vmbr0"}
+        given = {"config": {**config, **net}, "guest": {"pool": "prod"}}
+        use = {"/sdn/zones/localnetwork/vmbr1": ["SDN.Use"]}
+        for version, paths in (("9.3.1", {}), ("8.4.1", use)):
+            given.update(version=version, paths=paths)
+            self.assertEqual(ways(**given), [])
+            found = ways(["VM.Backup", "VM.Config.Network"], **given)
+            self.assertIn("VM.Config.Network", found[0]["needs"])
+            self.assertTrue(found[0]["needs"][-1].endswith("VM.Console on it in the pool lab"))
+            kept = pool["/pool/lab"]
+            pool["/pool/lab"] = ["VM.PowerMgmt", "Pool.Audit"]
+            found = ways(["VM.Backup", "VM.Config.Network", "VM.Console"], **given)
+            self.assertFalse([step for step in how(found) if "pool lab" in step])
+            pool["/pool/lab"] = kept
+        # A container does not start before it takes out the card, and then this right is gone.
+        box = {"ostype": "debian", "cmode": "shell", "net0": "name=eth0,bridge=vmbr0"}
+        given = {"config": box, "kind": "lxc", "guest": {"pool": "prod"}}
+        for version, paths, count in (("9.3.1", {}, 0), ("9.1.1", use, 1), ("8.4.1", use, 1)):
+            found = ways(["VM.Backup", "VM.Config.Network"], version=version, paths=paths, **given)
+            self.assertEqual(len(found), count)
+        pool["/pool/lab"] = [*kept, "VM.Config.Network"]
+        found = ways(["VM.Backup"], **given)
+        self.assertEqual(found[0]["needs"][-1],
+                         "VM.PowerMgmt, VM.Config.Network, VM.Console on it in the pool lab")
+        pool["/pool/lab"] = kept
         # What a restore over the guest itself deletes
         found = ways(config={**config, "parent": "old", "scsi1": "disks:vm-100-disk-1,backup=0"})
         self.assertEqual(
@@ -2455,6 +2506,22 @@ class Guests(unittest.TestCase):
         found = self.ways(privs, cloud, paths=pool, inherited={"/pool": ["Pool.Audit"]})
         self.assertEqual(len(found), 1)
 
+    def test_the_pool_where_it_can_do_most(self):
+        """A pool that adds nothing does not hide the next one, or a new one."""
+        privs = ["VM.Allocate", "VM.Config.Options", "VM.Console"]
+        less = ["Pool.Audit", "Pool.Allocate"]
+        more = [*less, "VM.PowerMgmt"]
+        want = "and switch its console to a root shell and restart it"
+        for rights, every, name in (
+            ({"dev": less, "ops": more}, ["Pool.Audit"], "the pool ops"),
+            ({"dev": more, "ops": less}, ["Pool.Audit"], "the pool dev"),
+            ({"dev": less}, more, "a new pool"),
+        ):
+            paths = {f"/pool/{pool}": given for pool, given in rights.items()}
+            found = self.ways(privs, {"ostype": "debian"}, "lxc", paths=paths,
+                              inherited={"/pool": every})
+            self.assertEqual(how(found)[1:], [f"move it into {name} {want}"])
+
     def test_a_pool_that_does_not_exist(self):
         """An entry for a pool stays when the pool is deleted."""
         config, privs = {"ostype": "l26"}, ["VM.Allocate", "VM.Console", "VM.PowerMgmt"]
@@ -2515,8 +2582,33 @@ class Guests(unittest.TestCase):
             ({"rootfs": "tank:basevol-9-disk-0/subvol-100-disk-0"}, 0),
             ({"scsi0": "disks:9/base-9-disk-0.qcow2/100/vm-100-disk-0.qcow2"}, 0),
             ({"description": "/srv/base-9-disk-0/x"}, 1),
+            # What the other side takes from nobody but root itself
+            ({"args": "-cpu host"}, 0),
+            ({"hookscript": "local:snippets/x.pl"}, 0),
+            ({"affinity": "0-3"}, 0),
+            ({"keephugepages": 1}, 0),
+            ({"parallel0": "/dev/parport0"}, 0),
         ):
             self.assertEqual(len(self.ways(mine, config, version="8.4.1")), count, config)
+        # The settings that every new container has, and what else it may have
+        box = {"arch": "amd64", "cores": 2, "hostname": "web", "memory": 512, "ostype": "debian",
+               "net0": "name=eth0,bridge=vmbr0", "rootfs": "disks:vm-100-disk-0,size=8G",
+               "swap": 512, "unprivileged": 1}
+        for more, count in (
+            ({}, 1),
+            ({"features": "nesting=1"}, 1),
+            ({"features": "nesting=1", "unprivileged": 0}, 0),
+            ({"features": "keyctl=1,nesting=1"}, 0),
+            ({"features": "nesting=1,keyctl=1"}, 0),
+            ({"features": "fuse=1"}, 0),
+            ({"unprivileged": 0}, 1),
+            ({"hookscript": "local:snippets/x.pl"}, 0),
+            ({"dev0": "/dev/dri/renderD128,gid=104"}, 0),
+        ):
+            for version in ("8.4.1", "9.3.1"):
+                found = self.ways(["VM.Migrate", "VM.Config.Disk"], {**box, **more}, "lxc",
+                                  version=version)
+                self.assertEqual(len(found), count, more)
         cd = {"ide2": "cds:iso/debian.iso,media=cdrom"}
         found = self.ways([*mine, "VM.Config.CDROM"], cd, version="8.4.1")
         self.assertEqual(found[0]["needs"], ["VM.Migrate", "VM.Config.CDROM"])
@@ -2524,6 +2616,13 @@ class Guests(unittest.TestCase):
         found = self.copy(["VM.Clone", *full], {"agent": 1}, "qemu", new=new)
         self.assertIn("clone it", how(found)[0])
         self.assertEqual(len(found), 1)  # one way to a copy is enough
+        # but not one that waits for somebody
+        found = self.copy(["VM.Clone", *full], {**box, "cmode": "shell"}, new=[*new, "VM.Console"],
+                          inherited={"/sdn/zones/localnetwork": ["SDN.Use"]})
+        self.assertEqual(how(found), [want])
+        found = self.copy(["VM.Clone"], {**box, "cmode": "shell"}, new=[*new, "VM.Console"],
+                          inherited={"/sdn/zones/localnetwork": ["SDN.Use"]})
+        self.assertEqual(found[0]["only"], "once somebody stops it")
 
     def test_a_clone_does_not_go_over_another_guest(self):
         mine = ["VM.Audit", "VM.Allocate", "VM.PowerMgmt", "VM.Console"]
@@ -2647,6 +2746,36 @@ class Guests(unittest.TestCase):
             report = quenvelt.examine(Fake(rights, {"/vms": new}, answers=answers), "bob@pve")
             self.assertEqual(report["guests"][0]["status"], "deleted")
             self.assertEqual(len(report["guests"][0]["ways"]), shared)
+
+    def test_a_backup_over_the_guest_that_is_off(self):
+        """It names the guest that is off, also if this one is on another node."""
+        store = {**BACKUPS, "shared": 1}
+        item = {"volid": "bk:backup/vzdump-lxc-300-x.tar", "vmid": 300, "subtype": "lxc"}
+        config = {"ostype": "debian"}
+        mine = ["VM.Audit", "VM.Allocate", "VM.Console", "VM.Config.Options"]
+        for states in (("running", "stopped"), ("stopped", "running"), ("running", "running")):
+            found = [guest(100, "lxc", status=states[0]),
+                     guest(101, "lxc", status=states[1], node="two")]
+            answers = {
+                "/version": {"version": "8.4.22"},
+                "/nodes": [{"node": "one"}, {"node": "two"}],
+                "/cluster/resources": found,
+                "/nodes/one/lxc/100/config": config,
+                "/nodes/two/lxc/101/config": config,
+                "/cluster/nextid": "300",
+            }
+            for node in ("one", "two"):
+                answers[f"/nodes/{node}/storage"] = [store, DISKS]
+                answers[f"/nodes/{node}/storage/bk/content?backup"] = [item]
+            rights = {"/storage/bk": WHOLE_STORAGE, "/storage/disks": SPACE,
+                      "/vms/100": mine, "/vms/101": mine}
+            report = quenvelt.examine(Fake(rights, answers=answers), "bob@pve")
+            ways = report["guests"][2]["ways"]
+            self.assertEqual(len(ways), 1)
+            if "stopped" in states:
+                off = 100 + states.index("stopped")
+                self.assertIn(f"over guest {off}, which is then lost", ways[0]["how"])
+            self.assertEqual("once somebody stops" in ways[0]["only"], "stopped" not in states)
 
     def test_a_right_on_a_guest_that_no_longer_exists(self):
         """Deleting a guest can leave its permissions behind."""
@@ -3200,10 +3329,12 @@ class Login(unittest.TestCase):
             self.assertIsNot(self.api.connection, old)
 
     def test_a_server_that_does_not_answer(self):
-        old = self.api.connection = mock.Mock()
-        old.getresponse.side_effect = TimeoutError()
-        with self.assertRaisesRegex(quenvelt.Failure, "no answer from .*: TimeoutError"):
-            self.api.get("/version")
+        for error in (TimeoutError, quenvelt.socket.timeout):  # the same since Python 3.10
+            old = self.api.connection = mock.Mock()
+            old.getresponse.side_effect = error()
+            with self.assertRaisesRegex(quenvelt.Failure, "no answer from .*: [Tt]ime"):
+                self.api.get("/version")
+            self.assertEqual(old.getresponse.call_count, 1)  # it does not wait twice
         self.server.shutdown()
         self.server.server_close()
         with self.assertRaisesRegex(quenvelt.Failure, "no answer from .*refused"):
