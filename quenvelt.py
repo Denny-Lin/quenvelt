@@ -655,11 +655,13 @@ class World:
         """Does this give the same answers as the server for the account itself?
 
         If not, it does not know everything. A guest or a storage may have more rights on the
-        server, from a pool that the account cannot list.
+        server, from a pool that the account cannot list, or none, if it is denied such a pool.
         """
+        denied = any(self.is_denied(who, name) for name in self.hidden(who))
         for path in self.paths() | set(rights.entries):
             here, there = set(self.privs(who, path)), rights.entries.get(path, set())
-            if here != there and not (here < there and re.match("/(vms|storage|sdn)/", path)):
+            by_pool = here < there or denied and not there
+            if here != there and not (by_pool and re.match("/(vms|storage|sdn)/", path)):
                 return False
         return True
 
@@ -1313,6 +1315,12 @@ class Climb:
                 if ("/", "Sys.Modify") in more or any(map(self.USEFUL.match, paths)):
                     found.append(new)
         return full, found, False
+
+    @classmethod
+    def before(cls, state):
+        """What it has to do first, with its condition, in words."""
+        step = cls.told(state)
+        return step["how"] + (f" ({step['only']})" if "only" in step else "")
 
     @staticmethod
     def told(state, last=None):
@@ -2105,14 +2113,17 @@ class Guests:
         """Where it can get a copy from."""
         node, template, status = guest.get("node"), guest.get("template"), guest.get("status")
         version = self.release(node)
-        direct = False
+        direct = []  # the storages where it can put a backup without a job
         if status != "deleted" and "VM.Backup" in mine:
             for storage, right in storages_for(self.storages, node, "backup"):
-                nodes, direct = storage["nodes"] if storage["shared"] else {node}, True
+                direct.append(storage)
+                nodes = storage["nodes"] if storage["shared"] else {node}
                 yield Source("back it up, restore it", ["VM.Backup", right], None, nodes, True)
-        if status != "deleted" and not direct and "Sys.Modify" in self.rights.ask("/"):
+        if status != "deleted" and "Sys.Modify" in self.rights.ask("/"):
             # The jobs run as root, and nobody asks for a right on the guest.
             for name, storage in sorted(self.storages.items()):
+                if storage in direct:
+                    continue
                 whole = held(storage["rights"], "Datastore.Allocate", f"/storage/{name}")
                 nodes = storage["nodes"] if storage["shared"] else storage["nodes"] & {node}
                 if whole and "backup" in storage["content"] and node in storage["nodes"]:
@@ -3387,9 +3398,14 @@ def backup_reach(rights, storages, seen=(), states=()):
         for state, now in ((None, rights), *states):
             mine = now.on("/storage", name) if state else storage["rights"]
             found += [(state, *step) for step in deletes(now, mine, name, storage, seen)]
+        def has_condition(entry):
+            """Also if the condition is one of the changes that come before the deletion."""
+            state, step, _ = entry
+            return "only" in step or bool(state and state.only)
+
         # First what is sure, so that a backup only counts as "maybe" if nothing else deletes it.
-        for state, step, items in sorted(found, key=lambda entry: "only" in entry[1]):
-            sure = "only" not in step
+        for state, step, items in sorted(found, key=has_condition):
+            sure = not has_condition((state, step, items))
             items = [item for item in items if id(item) not in done]
             if state and items:
                 how = step["how"].replace("delete them", f"delete {len(items)} more of them")
@@ -3521,13 +3537,13 @@ def follow(guests, states, nodes, storages, before, notes):
         for what in found:
             if what not in known:
                 text = f"{what}. This is for what it can do if it does this first: "
-                into.setdefault(what, (state, text + Climb.told(state)["how"]))
+                into.setdefault(what, (state, text + Climb.before(state)))
 
     unlisted, roots = {}, []
     for state, now in states:
         numbers = [guest["vmid"] for guest, _ in before.looked]
         for words in gains(before.rights, now, storages, numbers):
-            unlisted.setdefault(words, Climb.told(state)["how"])
+            unlisted.setdefault(words, Climb.before(state))
         theirs, unsure = {}, []
         for name, storage in storages.items():
             mine = now.on("/storage", name)

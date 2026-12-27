@@ -3,13 +3,16 @@
 """Tests without a server. Fake holds the answers a Proxmox VE node would give."""
 
 import argparse
+import collections
 import contextlib
 import errno
 import http.client
 import http.server
 import io
+import itertools
 import json
 import os
+import random
 import shutil
 import ssl
 import subprocess
@@ -2668,6 +2671,24 @@ class Guests(unittest.TestCase):
         far = {**two, "/nodes/two/storage": [{**BACKUPS, "shared": 1}, DISKS]}
         self.assertEqual(ways(stores=[BACKUPS], **two), [])
         self.assertEqual(len(ways(stores=[{**BACKUPS, "shared": 1}], **far)), 1)
+        # The other one can be the only node where it can restore. A storage that only this node
+        # has does not help then, but the job for the shared one still does.
+        own = {"storage": "own", "type": "dir", "content": "backup"}
+        near = {**far, "/nodes/two/storage": [{**BACKUPS, "shared": 1}, DISKS],
+                "/nodes/one/storage/own/content?backup": []}
+        some = {**paths, "/storage/own": SPACE}
+        found = ways("VM.Backup", stores=[own, {**BACKUPS, "shared": 1}], paths=some, **near)
+        self.assertEqual(how(found), [
+            "back it up with a scheduled job, restore it as a new guest and open that"])
+        for missing in ("/", "/storage/bk"):
+            left = {path: mine for path, mine in some.items() if path != missing}
+            found = ways("VM.Backup", stores=[own, {**BACKUPS, "shared": 1}], paths=left, **near)
+            self.assertEqual(found, [], missing)
+        everywhere = {**own, "shared": 1}
+        near["/nodes/two/storage"] = [everywhere, {**BACKUPS, "shared": 1}, DISKS]
+        near["/nodes/two/storage/own/content?backup"] = []
+        found = ways("VM.Backup", stores=[everywhere, {**BACKUPS, "shared": 1}], paths=some, **near)
+        self.assertEqual(how(found), ["back it up, restore it as a new guest and open that"])
         # Nobody can back up a guest that is gone.
         gone = {"/cluster/resources": [], "/cluster/nextid": "100", SAVED: "cmode: shell\n",
                 "/nodes/one/storage/bk/content?backup": [backup(100, 1, subtype="lxc")]}
@@ -3591,6 +3612,173 @@ Backups it can delete: at least 3 of 7, and maybe 1 more
   b: can read the files inside 2 backups
 
 Note: something"""
+
+
+class Random(unittest.TestCase):
+    """Random permissions, against a slow and simple model that tries all that the server allows."""
+
+    ROLES = {
+        "Agent": ["VM.Audit", AGENT_RIGHT], "See": ["VM.Audit"], "All": [ADMIN],
+        "Change": ["User.Modify"], "Store": [*WHOLE_STORAGE, *SPACE], "Backup": ["VM.Backup"],
+        "Fill": ["Sys.Modify", "Sys.Audit"], "Other": [AUDIT, "Pool.Audit"],
+    }
+    USERS = ("bob@pve", "eve@pve", "ann@ldap")
+    PATHS = ("/", "/vms", "/vms/100", "/storage", "/storage/bk", "/pool/lab", "/access",
+             "/access/groups", "/access/groups/a", "/access/groups/b", "/access/realm/pve")
+
+    def world(self, chance):
+        """An account, and a cluster with a guest and its backups that this account asks."""
+        me = chance.choice(("bob@pve", "bob@pve", "bob@pve!t"))
+        groups = {name: {user for user in self.USERS if chance.random() < 0.4} for name in "ab"}
+        acl = [entry("bob@pve", chance.choice(("PVEAuditor", "Fill", "PVEAuditor")), "/access")]
+        acl += [entry(me, acl[0]["roleid"], "/access")] if "!" in me else []
+        if chance.random() < 0.6:  # so that it sees the pool and the backups
+            acl += [entry(who, role, path) for who in sorted({me, "bob@pve"})
+                    for role, path in (("Other", "/pool/lab"), ("Store", "/storage"))]
+        names = [*self.USERS[:2], me, "a", "b", "a", "b"]
+        roles = [*self.ROLES, "NoAccess", "NoAccess", "PVEUserAdmin", "PVEVMUser", "PVEAuditor"]
+        for _ in range(chance.randint(2, 8)):
+            new = entry(chance.choice(names), chance.choice(roles), chance.choice(self.PATHS),
+                        int(chance.random() < 0.8))
+            same = any(all(e[key] == new[key] for key in ("path", "ugid", "roleid")) for e in acl)
+            rare = new["path"] == "/" and new["roleid"] == "All"  # nothing is left to do then
+            if not same and (not rare or chance.random() < 0.2):
+                acl.append(new)
+        members = [path for path in ("/vms/100", "/storage/bk") if chance.random() < 0.5]
+        limited = {me: chance.randint(0, 1)} if "!" in me else {}
+        cluster = Cluster(
+            me, acl, self.ROLES, groups, {"lab": members}, limited,
+            **{"/version": {"version": "9.3.1"}, "/nodes/one/storage": [BACKUPS],
+               "/access/domains": [{"realm": "pve", "type": "pve"},
+                                   {"realm": "ldap", "type": "ldap"}],
+               "/access/tfa": [], "/cluster/resources": [guest(100)],
+               "/nodes/one/qemu/100/config": {"agent": 1, "ostype": "l26"},
+               "/nodes/one/storage/bk/content?backup": [backup(100, when) for when in (1, 2)]})
+        shown = {"User.Modify", "Sys.Audit"}  # what it takes to see a user, and all of its groups
+        sees = [name for name in groups if shown & set(cluster.on(f"/access/groups/{name}"))]
+        cluster.answers["/access/users"] = [
+            {"userid": user, "groups": ",".join(name for name in groups if user in groups[name])}
+            for user in (*self.USERS, "root@pam")
+            if user == me or shown & set(cluster.on("/access/groups"))
+            or any(user in groups[name] for name in sees)]
+        return me, cluster
+
+    def everything(self, cluster, me):
+        """All rights on every path of all accounts that it can turn itself into, and how."""
+        every = [*Cluster.BUILT_IN["Administrator"], "Realm.Allocate"]
+
+        def after(who, groups, acl, filled):
+            roles = dict.fromkeys(self.ROLES, every) if filled else self.ROLES
+            some = Cluster(None, acl, roles, groups, cluster.pools, cluster.limited)
+            return {name: {path: set(some.rights_of(name, path)) for path in self.PATHS}
+                    for name in who}
+
+        start = (frozenset([me]), {n: frozenset(m) for n, m in cluster.groups.items()}, (), False)
+        queue, seen, found = [(start, ())], [], []
+        for (who, groups, extra, filled), did in queue:
+            old = None
+            while old != (extra, filled):  # what it can give itself, until there is no more
+                old = extra, filled
+                acl = [e for e in cluster.acl if (e["path"], e["ugid"]) not in extra]
+                acl += [entry(name, "Administrator", path) for path, name in extra]
+                rights = after(who, groups, acl, filled)
+                for name in who:
+                    filled = filled or "Sys.Modify" in rights[name]["/access"]
+                    more = {(path, one) for path in self.PATHS if ADMIN in rights[name][path]
+                            for one in {name, name.partition("!")[0]}}
+                    extra = tuple(sorted({*extra, *more}))
+            state = (who, tuple(sorted(groups.items())), extra, filled)
+            if state in seen:
+                continue
+            seen.append(state)
+            found += [(did, some) for some in rights.values()]
+            if any(ADMIN in some["/"] for some in rights.values()) or len(did) > 2:
+                continue
+            for name in who:
+                there, users = rights[name], [*self.USERS, *(n for n in who if "new" in n)]
+                whole = "User.Modify" in there["/access/groups"]
+                mine = [g for g in groups
+                        if whole or "User.Modify" in there[f"/access/groups/{g}"]]
+                changes = [set(some) for size in range(len(mine) + 1)
+                           for some in itertools.combinations(mine, size)]
+                makes = "Realm.AllocateUser" in there["/access/realm/pve"]
+                for user in users:
+                    if not whole and not any(user in groups[g] for g in mine):
+                        continue
+                    now = {g for g in groups if user in groups[g]}
+                    for some in [c for c in changes if c or whole] + [now | c for c in changes]:
+                        new = {g: groups[g] | {user} if g in some else groups[g] - {user}
+                               for g in groups}
+                        queue.append(((who, new, extra, filled), (*did, f"{user} in {some}")))
+                    if makes and "!" not in name and user.endswith("@pve"):
+                        new = (who | {user}, groups, extra, filled)
+                        queue.append((new, (*did, f"password of {user}")))
+                for some in changes if makes else ():
+                    new = {g: groups[g] | {"new@pve"} if g in some else groups[g] for g in groups}
+                    if some:
+                        queue.append(((who | {"new@pve"}, new, extra, filled), (*did, "new user")))
+        return found
+
+    def test_the_rights_of_every_account(self):
+        """The rights that it works out itself, and if they go further down."""
+        for seed in range(500):
+            me, cluster = self.world(random.Random(seed))
+            world = quenvelt.read_world(cluster, me, quenvelt.Rights(cluster))
+            listed = {account["userid"] for account in cluster.answers["/access/users"]}
+            hidden = me.partition("!")[0] not in listed
+            if world is None:  # a token may not see in which groups its user is
+                self.assertTrue(hidden or "Sys.Audit" not in cluster.on("/access"), seed)
+            for name in {me, *listed} - {me if hidden else None} if world else ():
+                for path in self.PATHS:
+                    # Of the others, it cannot know which rights a hidden pool gives or takes.
+                    pools = {n: m for n, m in cluster.pools.items() if n in world.names}
+                    want = Cluster(None, cluster.acl, self.ROLES, cluster.groups, pools,
+                                   cluster.limited).rights_of(name, path)
+                    if path != "/pool/lab" or pools:
+                        got = world.privs(name, path)
+                        got = {right: int(stays) for right, stays in got.items()}
+                        self.assertEqual(got, want, (seed, name, path))
+
+    def test_every_change(self):
+        """What it says is possible, and what it does not say is not."""
+        seen = collections.Counter()
+        for seed in range(150):
+            me, cluster = self.world(random.Random(seed))
+            report, found = cluster.examine(), self.everything(cluster, me)
+            full = any(ADMIN in rights["/"] for _, rights in found)
+            says = [step for step in report["full_control"] if "only" not in step]
+            known = not report["unknown"] and "Pool.Audit" in cluster.on("/pool/lab")
+            with self.subTest(seed=seed, me=me, acl=cluster.acl, groups=cluster.groups,
+                              pools=cluster.pools, limited=cluster.limited):
+                self.assertLessEqual(bool(says), full)
+                seen["full", full] += 1
+                if full:
+                    self.assertTrue(report["full_control"] or report["unknown"])
+                    continue
+                opens = any(
+                    {AGENT_RIGHT, ADMIN} & rights["/vms/100"]
+                    or {"VM.Console", "VM.PowerMgmt"} <= rights["/vms/100"]  # its boot menu
+                    for _, rights in found)
+                ways = report["guests"][0]["ways"] if report["guests"] else []
+                ways = [step for step in ways if not step.get("reads")]
+                sure = [step for step in ways if "is in no pool" not in step.get("only", "")
+                        and "not in the pool" not in step.get("only", "")]
+                self.assertLessEqual(bool(sure), opens, ways)
+                seen["guest", opens] += 1
+                if known and report["guests"]:
+                    self.assertEqual(bool(ways), opens, ways)
+                if known and report["backups"] and report["backups"][0]["seen"] == 2:
+                    count = 0
+                    for old in (False, True):
+                        count += any(
+                            {"Datastore.AllocateSpace", ADMIN} & rights["/storage/bk"]
+                            and {"VM.Backup", ADMIN} & rights["/vms/100"]
+                            or old and {"Datastore.Allocate", ADMIN} & rights["/storage/bk"]
+                            for _, rights in found)
+                    entry_ = report["backups"][0]
+                    self.assertEqual(entry_["deletable"] + entry_["maybe"], count, entry_["ways"])
+                    seen["backups", count] += 1
+        self.assertGreater(min(seen.values()), 5, seen)
 
 
 class Versions(unittest.TestCase):
@@ -5386,6 +5574,85 @@ class Changes(unittest.TestCase):
                          version="8.4.1")
         self.assertEqual(how(report["full_control"]), [
             "run commands as root on node one with the monitor of guest 100"])
+
+    def test_backups_that_need_another_account_first(self):
+        """The conditions for this account also count for what it can delete."""
+        factor = "if it gets past the second factor that the realm pve asks for"
+        sees = [entry("bob@pve", "PVEAuditor", "/access"),
+                entry("bob@pve", "Change", "/access/groups")]
+        resets = entry("bob@pve", "Realm", "/access/realm/pve")
+        stores = [entry(who, "Store", "/storage/bk") for who in ("bob@pve", "ann@pve")]
+        ann = entry("ann@pve", "Backup", "/vms/100")
+        own = entry("bob@pve", "Backup", "/vms/100")
+        ops = [entry("ops", "Backup", "/vms/100")]
+        roles = {"Change": ["User.Modify"], "Realm": ["Realm.AllocateUser"],
+                 "Backup": ["VM.Backup"], "Store": [*WHOLE_STORAGE, *SPACE]}
+
+        def counts(*acl, tfa="type=oath", number=1, turn=False):
+            realm = {"realm": "pve", "type": "pve", **({"tfa": tfa} if tfa else {})}
+            fake = Cluster("bob@pve", [*sees, *stores, *acl], roles, {"ops": set()}, **{
+                "/access/users": [{"userid": "bob@pve"}, {"userid": "ann@pve"}],
+                "/access/domains": [realm], "/access/tfa": [], "/nodes/one/storage": [BACKUPS],
+                "/nodes/one/storage/bk/content?backup": [
+                    backup(100, when) for when in range(1, number + 1)]})
+            climb = quenvelt.climb
+
+            def turned(*args):
+                full, found, unknown = climb(*args)
+                return full, found[::-1], unknown
+
+            with mock.patch.object(quenvelt, "climb", turned if turn else climb):
+                self.found = fake.examine()["backups"][0]
+            return self.found["deletable"], self.found["maybe"]
+
+        self.assertEqual(counts(ann, resets), (0, 1))
+        self.assertEqual(self.found["ways"], [{
+            "how": "set a new password for ann@pve and delete 1 more of them", "only": factor,
+            "needs": ["User.Modify on /access/groups", "Realm.AllocateUser on /access/realm/pve",
+                      "VM.Backup", "Datastore.AllocateSpace on /storage/bk"]}])
+        self.assertEqual(counts(ann, resets, number=2), (1, 1))  # it can prune the older one
+        self.assertEqual(counts(ann, resets, tfa=None), (1, 0))
+        self.assertEqual(counts(ann, resets, own), (1, 0))
+        self.assertEqual(counts(ann), (0, 0))
+        for turn in (False, True):  # a way without a condition counts first
+            self.assertEqual(counts(ann, resets, *ops, turn=turn), (1, 0))
+            self.assertEqual(len(self.found["ways"]), 1)
+            self.assertIn('add bob@pve to the group "ops"', self.found["ways"][0]["how"])
+
+    def test_a_note_names_the_condition(self):
+        """What it gets later may depend on the second factor of another account."""
+        acl = [entry("bob@pve", "PVEAuditor", "/access"),
+               entry("bob@pve", "PVEUserAdmin", "/access"),
+               entry("ann@pve", "PVEVMUser", "/vms")]
+        for tfa, end in (({}, "ann@pve"), ({"tfa": "type=oath"}, "ann@pve (if it gets past the "
+                         "second factor that the realm pve asks for)")):
+            fake = Cluster("bob@pve", acl, **{
+                "/access/users": [{"userid": "bob@pve"}, {"userid": "ann@pve"}],
+                "/access/domains": [{"realm": "pve", "type": "pve", **tfa}], "/access/tfa": []})
+            note = [note for note in fake.examine()["notes"] if "may not list now" in note]
+            self.assertEqual(note, [
+                "it gets rights on all guests, which it may not list now, if it does this first: "
+                f"set a new password for {end}"])
+
+    def test_a_hidden_pool_that_takes_rights_away(self):
+        """Its own entry on a storage does not count then, and this is no contradiction."""
+        acl = [entry("bob@pve", "PVEAuditor", "/access"),
+               entry("bob@pve", "PVEUserAdmin", "/access"),
+               entry("bob@pve", "PVEAuditor", "/storage/bk"), entry("ops", "PVEVMUser", "/vms"),
+               entry("bob@pve", "NoAccess", "/pool/lab")]
+        fake = Cluster("bob@pve", acl, groups={"ops": set()}, pools={"lab": ["/storage/bk"]}, **{
+            "/access/users": [{"userid": "bob@pve"}]})
+        self.assertEqual(fake.on("/storage/bk"), {})
+        report = fake.examine()
+        self.assertEqual(report["unknown"], [])
+        self.assertIn('rights on all guests', report["notes"][0])
+        # Without such a pool, the server does not say why.
+        fake = Cluster("bob@pve", acl[:-1], groups={"ops": set()}, **{
+            "/access/users": [{"userid": "bob@pve"}]})
+        rights_of = fake.rights_of
+        fake.rights_of = lambda who, path: {} if path == "/storage/bk" else rights_of(who, path)
+        rights = quenvelt.Rights(fake)
+        self.assertIsNone(quenvelt.read_world(fake, "bob@pve", rights))
 
     def test_a_login_server_of_its_own(self):
         """Such a realm believes whatever its server says, and it may choose another server."""
