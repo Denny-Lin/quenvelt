@@ -1,4 +1,4 @@
-# Looks once a week whether Proxmox VE has changed something that quenvelt has to know.
+# Looks once a week for new packages of Proxmox VE, and shows what has changed in them.
 name: New packages
 
 on:

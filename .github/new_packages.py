@@ -1,7 +1,8 @@
 """Shows what is new in the packages of Proxmox VE since the versions in packages.json.
 
-It ends with an error if a change may touch permissions. Then compare the changes with the rules in
-quenvelt.py, correct them, and put the new versions into packages.json.
+It ends with an error if there is anything new, and names what mentions permissions once more at the
+end. Then compare all changes with the rules in quenvelt.py, correct them, and put the new versions
+into packages.json.
 """
 
 import gzip
@@ -26,8 +27,8 @@ SOURCES = {
 }
 OLDER = {"buster", "bullseye", "jessie", "stretch", "wheezy"}
 WORDS = re.compile(
-    r"privilege|permission|\bpriv|\bacl|\brights?\b|\brole|\btoken|\brealm|openid|root@pam|root.only"
-    r"|\b(Sys|VM|Datastore|Mapping|SDN|Pool|User|Group|Realm)\.[A-Z]",
+    r"privilege|permission|\bpriv|\bacl|\brights?\b|\brole|\btoken|\brealm|openid"
+    r"|root@pam|root.only|\b(Sys|VM|Datastore|Mapping|SDN|Pool|User|Group|Realm)\.[A-Z]",
     re.IGNORECASE,
 )
 
@@ -54,7 +55,9 @@ def changes(package, suite, since):
     source = SOURCES.get(package, package)
     try:
         text = read(CHANGES.format(source, f"stable-{suite}"))
-    except urllib.error.HTTPError:  # the newest suite has no branch of its own
+    except urllib.error.HTTPError as error:  # the newest suite has no branch of its own
+        if error.code != 404:
+            raise
         text = read(CHANGES.format(source, "HEAD"))
     for entry in re.split(r"^(?=\S+ \(.+?\) )", text.decode(errors="replace"), flags=re.MULTILINE):
         version = re.match(r"\S+ \((.+?)\) ", entry)
@@ -90,9 +93,9 @@ def main():
                     ]
     print(f"\n{count} packages are newer than in packages.json")
     if important:
-        print("\nLook at these:")
+        print("\nLook at these first:")
         print("\n".join(f"- {line}" for line in important))
-    return 1 if important else 0
+    return 1 if count or important else 0
 
 
 if __name__ == "__main__":

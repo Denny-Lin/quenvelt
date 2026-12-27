@@ -6571,6 +6571,13 @@ class OlderBackups(unittest.TestCase):
             self.assertEqual(len(names), len(set(names)))
             told = str([entry["unknown"] for entry in found])
             self.assertEqual("not read" in told, limit < 6, told)
+        # It also says so if it stops because one guest has too many of them.
+        for count, want in ((6, []), (8, ["2 older backups of it in storage bk were not read"])):
+            listed = [backup(201, day) for day in range(1, count + 1)]
+            found = self.examine({self.LISTED: listed}, dict.fromkeys(
+                (item["volid"] for item in listed), broken))
+            self.assertEqual([text for entry in found if entry["id"] == 201
+                              for text in entry["unknown"] if "older" in text], want)
 
     def test_a_number_that_had_another_kind_of_guest(self):
         former = {**backup(100, 1), "subtype": "lxc", "volid": "bk:backup/vzdump-lxc-100-x.tar"}
@@ -7277,8 +7284,14 @@ class Disks(unittest.TestCase):
         found = ask(new=console, brings=False, **there)
         self.assertEqual(how(found), [want.format("")])
         self.assertNotIn("only", found[0])
-        for items in ([], [{"volid": "files:vztmpl/app.tar"}]):  # an image without a password
-            self.assertEqual(ask(new=console, brings=False, **{listed: items}), [])
+        self.assertEqual(ask(new=console, brings=False, **{listed: []}), [])
+        # A plain .tar can also be an image of one application, without a password.
+        plain = {"volid": "files:vztmpl/debian.tar"}
+        found = ask(new=console, brings=False, **{listed: [plain]})
+        self.assertEqual([step["only"] for step in found],
+                         ["if a .tar template in storage files is a whole system"])
+        for items in ([plain, *there[listed]], [*there[listed], plain]):
+            self.assertNotIn("only", ask(new=console, brings=False, **{listed: items})[0])
         report = self.examine(
             {"/vms/100": ["VM.Audit"], "/storage/files": [AUDIT],
              "/storage/disks": [*WHOLE_STORAGE, *SPACE]}, new=console, more=[files],
