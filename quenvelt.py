@@ -340,15 +340,9 @@ def full_control(api, user, rights, version):
     me = user[: -len(token) - 1] if token else user
     sees = "Sys.Audit" in rights.ask("/access")
     acl = api.get("/access/acl") if sees else []
-    limited = False  # a limited token does not get the new rights of its user
-    if token:
-        try:
-            info = api.get(f"/access/users/{quote(me)}/token/{quote(token)}")
-            limited = is_on(info.get("privsep", 1))
-        except Refused:  # it may not even look at itself, but only a limited one needs entries
-            entries = [entry for entry in acl if entry["type"] == "token" and entry["ugid"] == user]
-            limited = bool(entries or not sees)
-
+    entries_on = collections.defaultdict(list)
+    for entry in acl:
+        entries_on[entry["path"]].append(entry)
     # Whoever may change roles can put every right into all but the built-in ones.
     editor = held(rights.ask("/access"), "Sys.Modify", "/access")
     roles = {role["roleid"]: role for role in api.get("/access/roles")} if editor or sees else {}
@@ -359,6 +353,42 @@ def full_control(api, user, rights, version):
     def is_special(name):
         return name not in roles or is_on(roles[name].get("special"))
 
+    def roles_on(path, kind, account, names=()):
+        """The roles of an account in these groups, worked out the way that Proxmox does it."""
+        found, parts = set(), path.split("/")[1:]
+        for place in ["/"] + ["/" + "/".join(parts[:end]) for end in range(1, len(parts) + 1)]:
+            here = [
+                entry
+                for entry in entries_on[place]
+                if place == path or is_on(entry.get("propagate"))
+            ]
+            # An entry of its own beats those of its groups, and a deeper one those above it.
+            for who, owners in ((kind, {account}), ("group", names)):
+                new = {
+                    entry["roleid"]
+                    for entry in here
+                    if entry["type"] == who and entry["ugid"] in owners
+                }
+                if new:
+                    found = new
+                    break
+        return set() if "NoAccess" in found else found
+
+    def privs_on(*where):
+        return set().union(*map(privs_of, roles_on(*where)))
+
+    limited = False  # a limited token does not get the new rights of its user
+    if token:
+        try:
+            info = api.get(f"/access/users/{quote(me)}/token/{quote(token)}")
+            limited = is_on(info.get("privsep", 1))
+        except Refused:
+            # It may not even look at itself. A limited one has no right that is not in its own
+            # entries. Another one may have entries as well, but they do not count.
+            limited = not sees or all(
+                rights.ask(path) <= privs_on(path, "token", user) for path in ("/", "/access")
+            )
+
     def can_grow(mine, limited=False):
         """True if some of these rights come from a role that is not a built-in one."""
         if limited:  # it has what two roles have in common, and only this is in no built-in one
@@ -366,13 +396,32 @@ def full_control(api, user, rights, version):
         special = [privs_of(name) for name in roles if is_special(name)]
         return bool(mine.difference(*(privs for privs in special if privs <= mine)))
 
+    itself = way("put every right into its own role on /, which is not built in", editor)
     if editor and can_grow(rights.ask("/"), limited):
-        return [way("put every right into its own role on /, which is not built in", editor)], maybe
+        return [itself], maybe
+
+    def gain(account, names, path="/"):
+        """The roles that such an account has to change to get every right on a path, or None."""
+        sides = [("user", account, names)]
+        if limited and account == me:  # it can do what both the token and its user can do
+            sides.append(("token", user, ()))
+        both = set.intersection(*(privs_on("/access", *side) for side in sides))
+        changes, fill = editor or held(both, "Sys.Modify"), []
+        for side in sides:
+            found = roles_on(path, *side)
+            if any("Permissions.Modify" in privs_of(role) for role in found):
+                continue
+            own = sorted(role for role in found if not is_special(role))
+            if not own or not changes:
+                return None
+            fill.append(own[0])
+        return sorted(set(fill))
 
     def can(path, privilege):
         """The privilege that lets it use this one on a path."""
-        mine = rights.ask(path)
-        return held(mine, privilege, path) or (editor if can_grow(mine, limited) else None)
+        there = rights.ask(path)
+        grows = can_grow(there, limited) or gain(me, mine, path)
+        return held(there, privilege, path) or (editor if grows else None)
 
     top = "/access/groups"
     groups = {
@@ -387,6 +436,9 @@ def full_control(api, user, rights, version):
     if me in accounts:  # an account sees its own groups, but a token does not
         for name in filter(None, (accounts[me].get("groups") or "").split(",")):
             groups.setdefault(name, []).append(me)
+    mine = {name for name in groups if me in groups[name]}
+    if gain(me, mine):  # this one may have the same privileges as a role that is built in
+        return [itself], maybe
     everyone = can(top, "User.Modify")
     editable = {}
     for name in sorted(groups):
@@ -427,80 +479,43 @@ def full_control(api, user, rights, version):
         if realm.get("type") == "pve" and right:
             realms[realm["realm"]] = right
 
-    strong, growing, nothing, held_back, own, blocked = set(), {}, set(), False, [], False
-    # Groups whose members may change roles. An entry on /access beats the one on /.
-    replaced = {(entry["type"], entry["ugid"]) for entry in acl if entry["path"] == "/access"}
-    changing = {
-        entry["ugid"]
-        for entry in acl
-        if entry["type"] == "group" and held(privs_of(entry["roleid"]), "Sys.Modify")
-        if entry["path"] == "/access"
-        or (entry["path"] == "/" and is_on(entry.get("propagate")))
-        and ("group", entry["ugid"]) not in replaced
-    }
-    if sees:
-        for entry in acl:
-            if entry["path"] != "/":
-                continue
-            every = "Permissions.Modify" in privs_of(entry["roleid"])
-            if entry["type"] == "group" and every:
-                strong.add(entry["ugid"])
-            elif entry["type"] == "group" and not is_special(entry["roleid"]):
-                if editor or entry["ugid"] in changing:
-                    growing[entry["ugid"]] = entry["roleid"]
-            if entry["type"] == "token" and entry["ugid"] == user:
-                own.append(every)
-                blocked = blocked or entry["roleid"] == "NoAccess"
-            if entry["type"] == "group" and entry["roleid"] == "NoAccess":
-                nothing.add(entry["ugid"])
-            # An entry of its own on a path beats those of its groups.
-            if entry["type"] == "user" and entry["ugid"] == me:
-                held_back = True
-        # NoAccess beats all other roles that the groups of a user have on the same path.
-        strong -= nothing
-        growing = {name: growing[name] for name in set(growing) - nothing - strong}
-
     ways = []
-    # A limited token gains from its user if it has every right itself. Its secret then does
-    # what both are allowed to do.
-    stuck = held_back or (limited and sees and (blocked or not any(own)))
-    joins = over(me) and not stuck
-    leaves = any(me in groups[name] for name in nothing)
-    # With an entry on /access it does not get Sys.Modify from a group that has it on /.
-    kept_out = ("user", me) in replaced or any(
-        kind == "group" and me in groups[name] for kind, name in replaced
-    )
     # A token may belong to a member of a group whose members it does not see.
-    may_join = token and hidden & set(editable) and not stuck
+    may_join = token and hidden & set(editable)
     for name, right in editable.items():
-        member = me in groups[name] and not leaves
-        useless = kept_out and name in growing and not editor
-        # An entry of its own on / can beat a group that it is in. It then has some right there.
-        beaten = not sees and realms and rights.ask("/")
-        if joins and member and not limited and not beaten and not useless:
-            continue  # it has the rights of this group already
-        if joins and not member and not useless:
-            how = f"move {me} from its groups to" if leaves else f"add {me} to"
-            step = way(f'{how} the group "{name}"', right, over(me))
-        elif realms:
-            step = way(
-                f'create a new user in the group "{name}"', right, next(iter(realms.values()))
-            )
-        else:
-            if may_join and (name in strong or name in growing or not sees):
+        if not sees:
+            # If it is in the group already, only a new user can get more from that. An entry of
+            # its own on / can beat the group, and it then has some right there.
+            if name in mine:
+                more = realms and (limited or rights.ask("/"))
+            else:
+                more = realms or over(me) or may_join
+            if more:
                 maybe["groups"].append(name)
             continue
-        if name in strong:
-            step["how"] += ", which can do everything"
-            ways.append(step)
-        elif name in growing:
-            step["how"] += f" and put every right into the role {growing[name]} of this group"
-            step["needs"] = list(dict.fromkeys([*step["needs"], *([editor] if editor else [])]))
-            ways.append(step)
-        elif not sees:
-            maybe["groups"].append(name)
+        tries = []
+        if over(me):
+            tries.append((f"add {me} to", me, mine | {name}, over(me)))
+            tries.append((f"move {me} from its groups to", me, {name}, over(me)))
+        if realms:
+            tries.append(("create a new user in", "", {name}, next(iter(realms.values()))))
+        for how, account, names, other in tries:
+            fill = gain(account, names)
+            if fill is None:
+                continue
+            how += f' the group "{name}"'
+            put = f"put every right into the role {' and the role '.join(fill)}"
+            if not fill:
+                how += ", which can do everything"
+            else:  # it may lose this right with its old groups, so it uses that first
+                how = f"{put} and {how}" if editor else f"{how} and {put}"
+            ways.append(way(how, right, other, *([editor] if fill and editor else [])))
+            break
+        else:
+            if may_join and gain(me, {name}) is not None:
+                maybe["groups"].append(name)
     listing = {"User.Modify", "Sys.Audit"}
-    if everyone and not sees and (joins or realms):
+    if everyone and not sees:
         if not (listing | {"Group.Allocate"}) & rights.ask(f"{top}/not-in-use"):
             maybe["groups"].append("*")
 
@@ -521,10 +536,10 @@ def full_control(api, user, rights, version):
         there = rights_of(name, "/") if sees else set()
         grows = "Permissions.Modify" not in there
         if sees and grows:
-            if not can_grow(there):
-                continue
-            if not editor and not held(rights_of(name, "/access"), "Sys.Modify"):
-                continue
+            changes = editor or held(rights_of(name, "/access"), "Sys.Modify")
+            if not (can_grow(there) and changes):
+                if not gain(name, {group for group in groups if name in groups[group]}):
+                    continue
         if step is None:
             maybe["tokens"].append(name)
         elif not sees:

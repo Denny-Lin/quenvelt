@@ -204,7 +204,10 @@ again.
   `/access` but no role on `/` that it can change.
 - Several of these ways one after the other, such as moving a guest into another pool and then
   restoring a backup over it, or joining two groups of which one may change the role of the other.
-- That a role has the same privileges as a built-in one, but can be changed.
+- That a role has the same privileges as a built-in one, but can be changed, if the account has
+  no `Sys.Audit` on `/access`.
+- That a token has no limits, if it may not read its own settings and has no `Sys.Audit` on
+  `/access`. It then takes the token for a limited one.
 - That a `NoAccess` of one of its groups hides what another of its groups may do, if it has no
   `Sys.Audit` on `/access`. It could then leave the first group.
 - What an account can do with rights on nodes, storages and mappings, such as `Sys.Modify` on
