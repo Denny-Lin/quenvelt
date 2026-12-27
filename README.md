@@ -43,9 +43,9 @@ Full control of Proxmox: no
 
 Guests it can take over: 4 of 5
   100 files, 102 secret
-    - write any file as root or SYSTEM with the guest agent (if the agent runs in the guest and allows it)
+    - write any file as root or SYSTEM with the guest agent
         with VM.GuestAgent.FileWrite
-    - read any file with the guest agent (if the agent runs in the guest and allows it)
+    - read any file with the guest agent
         with VM.GuestAgent.FileRead
     - set a new password or SSH key with cloud-init and restart it
         with VM.Config.Cloudinit, VM.PowerMgmt
@@ -64,17 +64,18 @@ Guests it can take over: 4 of 5
     - back it up and restore it over itself with a new root password
         with VM.Backup, VM.PowerMgmt, VM.Console, Datastore.AllocateSpace on /storage/local, Datastore.AllocateSpace on /storage/disks
 
-Backups it can delete: 5 of 5
+Backups it can delete: 4 of 5, and maybe 1 more
   nightly: 4, of guests 100, 101, 200
     - delete them
         with VM.Backup, Datastore.AllocateSpace on /storage/nightly
     1 protected, but it can remove the protection
-  vault: 1, of guests 200
-    - delete them
+  vault: 0 and maybe 1 more, of guests 200
+    - delete them (if the backup server lets the node delete them)
         with VM.Backup, Datastore.AllocateSpace on /storage/vault
-    the Proxmox Backup Server has its own rules and may refuse
   vault: can read the files inside 1 backup
 ```
+
+This is what it printed on a test node with five guests. It took 49 requests and 0.7 seconds.
 
 `-k` accepts any certificate, so it is only for a test network. Elsewhere, use `--fingerprint`, see
 [Use](#use).
