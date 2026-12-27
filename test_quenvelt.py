@@ -3486,6 +3486,13 @@ class Guests(unittest.TestCase):
         sees = self.copy(["VM.Backup", *pool["/pool/lab"]], {"unprivileged": 1}, paths=pool,
                          guest={"pool": "lab"})
         self.assertFalse([step for step in sees if quenvelt.NO_DENIAL in step.get("only", "")])
+        # This guest has exactly the rights of its pool, or one less.
+        whole = [*pool["/pool/lab"], "VM.Audit", "VM.Backup"]
+        for mine, count in ((whole, 0), (whole[1:], 1)):
+            found = self.copy(mine, {"unprivileged": 1}, paths={"/pool/lab": whole},
+                              guest={"pool": "lab"})
+            copies = [step["only"] for step in found if quenvelt.NO_DENIAL in step.get("only", "")]
+            self.assertEqual(len(copies), count)
         self.assertNotIn("only", self.copy(["VM.Backup"], new=["VM.Audit"], **given)[0])
 
     def test_a_pool_that_is_not_listed(self):
@@ -3691,6 +3698,10 @@ class Guests(unittest.TestCase):
                 report = self.examine({**paths, "/vms/300": rights}, config, **given,
                                       **{"/cluster/nextid": "300"})
                 self.assertNotIn("knows the name of the backup", str(report["notes"]))
+            # Without space in the storage of the backups, it would not see it.
+            more = {**paths, "/storage/bk": [AUDIT], "/vms/300": [*new, "VM.Backup"]}
+            report = self.examine(more, config, **given, **{"/cluster/nextid": "300"})
+            self.assertIn("knows the name of the backup", str(report["notes"]))
             taken = quenvelt.Refused(400, "x", "VM 300 already exists")
             report = self.examine(paths, config, **given, **{"/cluster/nextid": taken})
             self.assertEqual(report["guests"][0]["ways"], [])
@@ -5754,6 +5765,11 @@ class Versions(unittest.TestCase):
             self.assertEqual(release.since(rule), None if want else "with x 9.2.11 or later")
             older = None if want is False else "with x older than 9.2.11"
             self.assertEqual(release.before(rule), older)
+        # The packages of other nodes only count if those of this one are not visible.
+        others = {"two": {"x": "9.2.9"}}
+        for packages, want in (({"x": "9.2.11"}, True), ({}, False)):
+            release = quenvelt.Release("9.2.28", packages.copy, others.copy)
+            self.assertIs(release.has(rule), want)
 
     def examine(self, rights, version="9.3.1", **answers):
         nodes = [{"node": "one", "status": "online"}, {"node": "two", "status": "online"}]
@@ -6934,7 +6950,8 @@ class OlderBackups(unittest.TestCase):
             told = str([entry["unknown"] for entry in found])
             self.assertEqual("not read" in told, limit < 6, told)
         # It also says so if it stops because one guest has too many of them.
-        for count, want in ((6, []), (8, ["2 older backups of it in storage bk were not read"])):
+        for count, want in ((6, []), (7, ["an older backup of it in storage bk was not read"]),
+                            (8, ["2 older backups of it in storage bk were not read"])):
             listed = [backup(201, day) for day in range(1, count + 1)]
             found = self.examine({self.LISTED: listed}, dict.fromkeys(
                 (item["volid"] for item in listed), broken))
@@ -7824,6 +7841,35 @@ class Disks(unittest.TestCase):
         use = {"/sdn/zones/localnetwork/vmbr0": ["SDN.Use"]}
         found = self.ways("VM.Clone", storage=SPACE, on=(), new=new, rights=use, **net)
         self.assertEqual(how(found), ["clone it as a new guest and open that"])
+
+    def test_a_disk_in_a_new_guest_and_a_folder(self):
+        """It does not work out what both can do together, but says so."""
+        net, new = {"config": {"net0": "virtio=AA:BB,bridge=vmbr0"}}, [
+            "VM.Allocate", "VM.Config.Disk", "VM.PowerMgmt", "VM.Console"]
+        folder = {"/mapping/dir/share": ["Mapping.Modify", "Mapping.Use"]}
+        listed = {"/cluster/mapping/dir": [{"id": "share"}]}
+        gap = "Both together were not looked into"
+        for mine, storage, more in ((["VM.Clone"], SPACE, net),
+                                    (["VM.Config.Disk"], [AUDIT], {"status": "stopped"})):
+            for maps, privs, count in ((folder, mine, 1), ({}, mine, 0), (folder, [], 0)):
+                rights = {"/vms/100": ["VM.Audit", *privs], "/vms/101": ["VM.Audit"],
+                          "/storage/disks": storage, **maps}
+                report = self.examine(rights, new=new, **more, **listed)
+                self.assertEqual(len(report["guests"][0]["ways"]), int(bool(privs)))
+                self.assertEqual([gap in text for text in report["unknown"]], [True] * count)
+        # This can be so only after a change.
+        disk = {"/nodes/one/qemu/100/config": {"scsi0": "disks:vm-100-disk-0", "ostype": "l26"}}
+        roles = {"New": new, "Its": ["VM.Audit", "VM.Config.Disk"], "Read": [AUDIT],
+                 "Map": folder.popitem()[1]}
+        acl = [entry("ops", "New", "/vms/500"), *(
+            entry("bob@pve", role, path) for role, path in (
+                ("PVEAuditor", "/access"), ("PVEUserAdmin", "/access"), ("Its", "/vms/100"),
+                ("Read", "/storage/disks"), ("Map", "/mapping/dir/share")))]
+        found = Cluster("bob@pve", acl, roles, {"ops": set()}, **{
+            "/cluster/resources": [guest(100, status="stopped")], "/nodes/one/storage": [DISKS],
+            "/cluster/nextid": "500", "/cluster/nextid?500": "500", **disk, **listed}).examine()
+        self.assertEqual([gap in text for text in found["unknown"]], [True])
+        self.assertIn('"ops"', found["unknown"][0])
 
     def test_a_storage_that_is_not_listed(self):
         """Copying a disk takes no right on the storage where it is, but attaching it does."""
@@ -10167,6 +10213,83 @@ class Changes(unittest.TestCase):
         found = self.ways(*acl, groups=groups, roles=roles, **drive, **{pending: later})
         self.assertEqual(found, [])
         self.assertIsNotNone(look)
+
+    def test_a_note_of_another_change(self):
+        """The best way comes from one group, and only another one needs the snapshots."""
+        acl = [entry("bob@pve", "See", "/vms/100"), entry("agents", "Agent", "/vms/100"),
+               entry("ops", "Back", "/vms/100")]
+        roles = {"Back": ["VM.Audit", "VM.Snapshot.Rollback"]}
+        report = self.cluster(*acl, groups={"agents": set(), "ops": set()}, roles=roles, **{
+            "/nodes/one/qemu/100/snapshot": quenvelt.Refused(500, "x")}).examine()["guests"][0]
+        self.assertEqual(how(report["ways"]),
+                         [f'create a new user in the group "agents" and {self.RUNS}'])
+        self.assertEqual(len(report["unknown"]), 1)
+        self.assertIn("its snapshots could not be read (500 x)", report["unknown"][0])
+        self.assertIn('"ops"', report["unknown"][0])
+
+    def test_all_changes_share_one_limit(self):
+        """It reads only so many older backups, however many groups it could join."""
+        days, names = [1, 2, 3], ["a", "b", "c"]
+        numbers = [100, 101, 102]
+        listed = [backup(number, day) for number in numbers for day in days]
+        more = zip(names, ("VM.Config.CPU", "VM.Config.Memory", "VM.Config.HWType"))
+        roles = {"Whole": WHOLE_STORAGE, "Space": SPACE, **{
+            name: ["VM.Allocate", "VM.PowerMgmt", "VM.Console", right] for name, right in more}}
+        acl = [entry("bob@pve", "Whole", "/storage/bk"),
+               entry("bob@pve", "Space", "/storage/disks"),
+               *(entry(name, name, "/vms") for name in names),
+               *(entry("bob@pve", "See", f"/vms/{number}") for number in numbers)]
+        for limit, groups in ((0, names), (1, names), (2, names), (1, names[:1])):
+            answers = {f"/nodes/one/qemu/{number}/config": {"ostype": "win10"}
+                       for number in numbers}
+            cluster = self.cluster(*acl, groups=dict.fromkeys(groups, set()), roles=roles, **{
+                "/cluster/resources": [guest(number, status="stopped") for number in numbers],
+                "/nodes/one/storage": [BACKUPS, DISKS], SAVED: "ostype: win10\n", **answers,
+                "/nodes/one/storage/bk/content?backup": listed})
+            asked, get = set(), cluster.get
+
+            def count(url, get=get, asked=asked, **params):
+                if url == "/nodes/one/vzdump/extractconfig":
+                    asked.add(params["volume"])
+                return get(url, **params)
+
+            cluster.get = count
+            with mock.patch.object(quenvelt, "OLDER_IN_ALL", limit):
+                report = cluster.examine()
+            newest = {backup(number, 3)["volid"] for number in numbers}
+            self.assertLessEqual(newest, asked)
+            self.assertEqual(len(asked - newest), limit)
+            self.assertIn("older backups of it in storage bk were not read", str(report["guests"]))
+
+    def test_all_changes_wait_for_agents_together(self):
+        """It waits only so long for them, and keeps the answers for the next change."""
+        numbers = range(100, 106)
+        agents = {f"/nodes/one/qemu/{number}/agent/info": {"result": {"supported_commands": [
+            {"name": "guest-exec", "enabled": True}]}} for number in numbers}
+        configs = {f"/nodes/one/qemu/{number}/config": {"agent": 1} for number in numbers}
+        roles = {"Look": ["VM.Audit", "VM.GuestAgent.Audit"],
+                 "Run": ["VM.Audit", "VM.GuestAgent.Audit", AGENT_RIGHT]}
+        acl = [entry("bob@pve", "Look", "/vms"), entry("bob@pve", "Run", "/vms/100"), *(
+            entry(name, "Run", f"/vms/{number}") for name, some in (("a", numbers[1:4]),
+                                                                    ("b", numbers[3:]))
+            for number in some)]
+        for patience, count in ((1, 1), (3, 2), (99, 6)):
+            clock = [0.0]
+
+            def later(clock=clock):
+                clock[0] += 2.0  # it looks at the clock before and after a question
+                return clock[0]
+
+            cluster = self.cluster(*acl, groups={"a": set(), "b": set()}, roles=roles, **{
+                "/cluster/resources": [guest(number) for number in numbers], **agents, **configs})
+            with mock.patch.object(quenvelt, "PATIENCE", patience):
+                with mock.patch("time.monotonic", later):
+                    report = cluster.examine()
+            asked = [url for url, _ in cluster.asked if url.endswith("/agent/info")]
+            self.assertEqual(len(asked), count)
+            only = [entry["ways"][0].get("only") for entry in report["guests"]]
+            self.assertEqual(only.count(None), count)
+            self.assertEqual(len(only), len(numbers))
 
     def test_what_it_cannot_know(self):
         """It says so if it may change something, but not see what this leads to."""

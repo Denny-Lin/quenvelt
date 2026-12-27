@@ -2826,6 +2826,7 @@ class Guests:
         self.found_media = {}  # see media
         self.slow = set()  # nodes and their storages that did not answer about a backup
         self.waited = 0  # seconds that it spent on questions to guest agents
+        self.agents = {}  # what these said, see agent_of
         self.read = {}  # the settings in the backups that it looked at
         self.older = 0  # how many of these are not the newest
         self.made = {}  # see new_machines
@@ -4139,7 +4140,10 @@ class Guests:
         if not may or with_answer(ways, None) == ways:
             return ways
         if "agent" not in guest:
-            guest["agent"] = self.agent_of(guest)
+            key = guest["node"], guest["vmid"]
+            if key not in self.agents:
+                self.agents[key] = self.agent_of(guest)
+            guest["agent"] = self.agents[key]
         return ways if guest["agent"] is False else with_answer(ways, guest["agent"])
 
     def agent_of(self, guest):
@@ -5320,11 +5324,12 @@ class Guests:
         """What could lead to full control as well, but is not worked out, in words."""
         # Known gap: this only says so, see by_folder for the guests that it works out.
         steps = (step["how"] for _, ways in self.found for step in ways)
-        if any("start a copy of" in how for how in steps) and self.folder()[0]:
-            yield (
-                "it can start a copy of a disk as a new guest and offer folders of the nodes to "
-                "guests. Both together were not looked into"
-            )
+        if any(re.search(r"\bstart (a copy of )?its disk\b", how) for how in steps):
+            if self.folder()[0]:
+                yield (
+                    "it can start the disk of a guest, or a copy of it, as a new guest and offer "
+                    "folders of the nodes to guests. Both together were not looked into"
+                )
 
     def settings_for_folder(self, machine, guest, configs):
         """What to change so that this one starts with a folder: privileges, words, a condition."""
@@ -5436,6 +5441,7 @@ class Guests:
         """
         self.read, self.slow, self.older = before.read, before.slow, before.older
         self.maps, self.asker = before.maps, before.asker
+        self.agents, self.waited = before.agents, before.waited
         for guest, config in before.looked:
             yield {**guest, "unknown": []}, config
         numbers = {guest["vmid"] for guest, _ in before.looked}
@@ -5816,13 +5822,13 @@ def gains(rights, later, storages, before):
             yield f"more backups in storage {name}"
 
 
-def follow(guests, states, nodes, storages, before, notes):
+def follow(guests, states, nodes, storages, before, notes, gaps):
     """Add to the guests what the account can do with them in these states.
 
     before is what it has found now. It returns the guests, with those that this adds, and the
-    ways to become root on a node.
+    ways to become root on a node, and adds to notes and gaps, see not_followed.
     """
-    entries, better, missing, chosen = {}, {}, {}, {}
+    entries, better, missing, chosen, later = {}, {}, {}, {}, {}
 
     def key_of(entry):
         """Backups of both kinds can be left of a number."""
@@ -5830,7 +5836,7 @@ def follow(guests, states, nodes, storages, before, notes):
 
     for entry in guests:
         entries[key_of(entry)] = entry
-    known = set(notes)
+    known = {*notes, *gaps}
 
     def add(found, state, into):
         """Keep what could not be found out in this state, once, and say for which one."""
@@ -5854,6 +5860,8 @@ def follow(guests, states, nodes, storages, before, notes):
         after = Guests(now.api, nodes, now, theirs, more)
         listed = after.all(before)
         roots += [Climb.told(state, step) for step in after.node_ways()]
+        add(after.not_followed(), state, later)
+        before.older, before.waited = after.older, after.waited  # one limit for all states
         for entry in listed:
             key = key_of(entry)
             mine = [*entries.get(key, {"ways": []})["ways"], *better.get(key, ())]
@@ -5898,6 +5906,7 @@ def follow(guests, states, nodes, storages, before, notes):
         for texts in missing.get(key, {}).values():  # the state of its best way comes first
             these = [text for state, text in texts if state is chosen.get(key)]
             entry["unknown"] += (these or ([] if sure else [texts[0][1]]))[:1]
+    gaps += [texts[0][1] for texts in later.values()]
     return sorted(entries.values(), key=lambda entry: entry["id"]), roots
 
 
@@ -5935,7 +5944,8 @@ def examine(api, user):
     finder.unlisted_backups()
     seen = {guest["id"] for guest in guests if guest["visible"]}
     states = [(state, rights_in(api, state.world, state.who, rights)) for state in states]
-    guests, roots = follow(guests, states, nodes, storages, finder, notes)
+    gaps = list(finder.not_followed())
+    guests, roots = follow(guests, states, nodes, storages, finder, notes, gaps)
     wrong = sorted(rights.world.wrong) if rights.world else []  # what it could do there is missing
     if wrong and not is_sure(ways):
         more = f" and {len(wrong) - SHOWN} more" if len(wrong) > SHOWN else ""
@@ -5946,7 +5956,7 @@ def examine(api, user):
     for find in (finder.node_ways, lambda: best(roots)):
         least = min(map(rank, ways), default=(4, 0))
         ways += [step for step in find() if rank(step) < least] if least > (0, 0) else []
-    unknown += finder.not_followed() if not is_sure(ways) else ()
+    unknown += gaps if not is_sure(ways) else []
     if not is_sure(ways) and version.known and version >= (9,) and "Sys.Modify" in rights.ask("/"):
         old = [node for node in nodes.names if nodes.release(node) < (9,)]
         if old:
