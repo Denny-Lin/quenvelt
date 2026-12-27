@@ -910,6 +910,17 @@ def templates():
     same("container template: switches the console", c("PUT", "/nodes/pve/lxc/914/config", cmode="shell")[0], 200)
     same("container template: is root in the clone", open_copy("container template", c, 914), True)
     node("pct stop 914; pct destroy 914; pct destroy 913")
+    # On version 9, a restore can set a password, which the clone then has.
+    role("NoOptions", "Pool.Audit VM.Audit VM.Allocate VM.Clone VM.Console VM.PowerMgmt")
+    me = user("golden3", ("/vms/311", "Copier"), ("/pool/farm", "NoOptions"), ("/storage", "PVEDatastoreUser"),
+              ("/sdn/zones/localnetwork/vmbr0", "PVESDNUser"))
+    r, c = look(*me), Client(*me)
+    same("container template, password: claimed on 9 only", ways(r, 311),
+         ["back it up, restore it as a new guest in the pool farm and open a clone of that"] if NINE else [])
+    same("container template, password: restores it", c.task("POST", "/nodes/pve/lxc", vmid=913, password="template-password", **again), "OK")
+    same("container template, password: clones it", c.task("POST", "/nodes/pve/lxc/913/clone", newid=914, full=1, pool="farm", storage="disks"), "OK")
+    same("container template, password: is root on 9 only", open_copy("container template, password", c, 914, "template-password"), NINE)
+    node("pct stop 914; pct destroy 914; pct destroy 913")
     # A restore on version 8 starts what it restores, but not the clone.
     role("NoStart2", "Pool.Audit VM.Audit VM.Allocate VM.Clone VM.Console VM.Config.Options")
     me = user("golden2", ("/vms/311", "Copier"), ("/pool/farm", "NoStart2"), ("/storage", "PVEDatastoreUser"),
@@ -968,7 +979,7 @@ def unseen_pool():
     me = user("poolblind", ("/pool", "PoolBlind"), ("/vms", "PVEAuditor"), ("/storage/disks", "PVEDatastoreUser"),
               ("/sdn/zones/localnetwork", "PVESDNUser"))
     r, c = look(*me), Client(*me)
-    same("unseen pool: claimed on 8 only", ways(r, 344), [] if NINE else ["restore its backup over itself in a pool and open that"])
+    same("unseen pool: claimed on 8 only", ways(r, 344), [] if NINE else ["restore its backup over itself in a pool, which deletes everything newer than the backup, and open that"])
     same("unseen pool: with the name", "if it knows the name of a pool" in conditions(r, 344), not NINE)
     old = {"ostemplate": newest_backup(Client(*ROOT), 344), "restore": 1, "force": 1, "storage": "disks", "cmode": "shell", "start": 1}
     same("unseen pool: not without it", c("POST", "/nodes/pve/lxc", vmid=344, **old)[0], 403)
@@ -980,6 +991,160 @@ def unseen_pool():
     node("pct stop 344", check=False)
     node("pct destroy 344")
     no_pools()
+
+
+def back_into_a_pool():
+    """A backup over the same guest puts it into a pool, for which nobody asks for a right on this pool."""
+    no_pools()
+    node("pvesh create /pools --poolid lab; pct stop 200; pct clone 200 345 --full 1 --hostname again; pct start 200")
+    settle()
+    role("BackupOnly", "VM.Audit VM.Backup")
+    role("AllocateOnly", "VM.Audit VM.Allocate")
+    role("InPool", "Pool.Audit VM.Audit VM.Console VM.Config.Options VM.PowerMgmt")
+    role("InPool2", "Pool.Audit VM.Audit VM.Console VM.Config.Options")
+    more = [("/pool", "PVEPoolUser"), ("/storage", "PVEDatastoreUser"), ("/sdn/zones/localnetwork", "PVESDNUser")]
+    base, pure = "/nodes/pve/lxc/345", {"restore": 1, "storage": "disks", "pool": "lab"}
+    me = user("returner", ("/vms/345", "BackupOnly"), ("/pool/lab", "InPool"), *more)
+    r, c = look(*me), Client(*me)
+    want = ["back it up, restore it over itself in the pool lab and open that"]
+    same("back into a pool: claimed", (ways(r, 345), conditions(r, 345)), (want, ""))
+    same("back into a pool: not before", c("PUT", base + "/config", cmode="shell")[0], 403)
+    same("back into a pool: backup", c.task("POST", "/nodes/pve/vzdump", vmid=345, storage="nightly", mode="stop"), "OK")
+    old = {"ostemplate": newest_backup(c, 345), **pure}
+    same("back into a pool: no new guest", c("POST", "/nodes/pve/lxc", vmid=947, **old)[0], 403)
+    same("back into a pool: restores it", c.task("POST", "/nodes/pve/lxc", vmid=345, force=1, **old), "OK")
+    same("back into a pool: switches the console", c("PUT", base + "/config", cmode="shell")[0], 200)
+    same("back into a pool: is root in it", open_copy("back into a pool", c, 345), True)
+
+    # From another pool: it is then in both, and the first name counts.
+    for other, wins in (("zoo", True), ("aaa", False)):
+        node(f"pct stop 345; pct set 345 --delete cmode; pvesh set /pools --poolid lab --vms 345 --delete 1; "
+             f"pvesh create /pools --poolid {other}; pvesh set /pools --poolid {other} --vms 345", check=False)
+        settle()
+        same(f"back from the pool {other}: claimed", ways(look(*me), 345), want if wins else [])
+        same(f"back from the pool {other}: restores it", c.task("POST", "/nodes/pve/lxc", vmid=345, force=1, **old), "OK")
+        time.sleep(3)
+        same(f"back from the pool {other}: has it", c("PUT", base + "/config", cmode="shell")[0] == 200, wins)
+        node(f"pvesh set /pools --poolid {other} --vms 345 --delete 1; pvesh delete /pools --poolid {other}", check=False)
+    node("pct set 345 --delete cmode; pvesh set /pools --poolid lab --vms 345 --delete 1", check=False)
+    settle()
+
+    # Without the right to start it, which only version 8 does not ask for
+    me = user("returner2", ("/vms/345", "BackupOnly"), ("/pool/lab", "InPool2"), *more)
+    r, c = look(*me), Client(*me)
+    same("back, not started: claimed on 8 only", ways(r, 345), [] if NINE else want)
+    done = c.task("POST", "/nodes/pve/lxc", vmid=345, force=1, cmode="shell", start=1, **old)
+    same("back, not started: works on 8 only", (done == "OK", done.startswith("403")), (not NINE, NINE))
+    if not NINE:
+        time.sleep(20)
+        same("back, not started: is root in it", "uid=0(root)" in c.shell(base, [("id\n", 5)]), True)
+    node("pct stop 345; pct set 345 --delete cmode; pvesh set /pools --poolid lab --vms 345 --delete 1", check=False)
+    settle()
+
+    # With VM.Allocate, it can only take a backup that is there. The volume mp0 is not in it.
+    node("pct set 345 --mp0 disks:1,mp=/data")
+    settle()
+    me = user("returner3", ("/vms/345", "AllocateOnly"), ("/pool/lab", "InPool"), *more)
+    r, c = look(*me), Client(*me)
+    same("back with VM.Allocate: claimed", ways(r, 345),
+         ["restore its backup over itself in the pool lab, which deletes everything newer than the backup and mp0, and open that"])
+    same("back with VM.Allocate: with the name", KNOWS in conditions(r, 345), True)
+    same("back with VM.Allocate: restores it", c.task("POST", "/nodes/pve/lxc", vmid=345, force=1, **old), "OK")
+    same("back with VM.Allocate: mp0 is gone", "mp0" in node("pct config 345"), False)
+    same("back with VM.Allocate: switches the console", c("PUT", base + "/config", cmode="shell")[0], 200)
+
+    # An entry for a pool that does not exist
+    node("pct stop 345; pct destroy 345", check=False)
+    no_pools()
+    me = user("nowhere", ("/vms/200", "BackupOnly"), ("/pool/gone", "PVEVMAdmin,PVEPoolUser"), *more[1:])
+    r, c = look(*me), Client(*me)
+    same("a pool that is gone: not claimed", ways(r, 200), [])
+    given = {"ostemplate": old["ostemplate"], "restore": 1, "storage": "disks", "pool": "gone"}
+    same("a pool that is gone: refused", c.task("POST", "/nodes/pve/lxc", vmid=947, **given) == "OK", False)
+
+
+def names_of_pools():
+    """On version 8, the name of a new pool can start with a dash, which comes before all digits."""
+    no_pools()
+    made = Client(*ROOT)("POST", "/pools", poolid="7")[0]
+    same("names of pools: a digit on 8 only", made == 200, not NINE)
+    if NINE:
+        return
+    node("pct stop 200; pct clone 200 346 --full 1 --hostname seven; pct start 200; pvesh set /pools --poolid 7 --vms 346")
+    settle()
+    role("BackupOnly", "VM.Audit VM.Backup")
+    role("PoolMaker2", "Pool.Allocate Pool.Audit VM.Console VM.Config.Options VM.PowerMgmt")
+    me = user("namer", ("/vms", "BackupOnly"), ("/pool", "PoolMaker2"), ("/storage", "PVEDatastoreUser"), ("/sdn/zones/localnetwork", "PVESDNUser"))
+    node("pveum acl modify /pool/7 --users namer@pve --roles PVEPoolUser")
+    r, c = look(*me), Client(*me)
+    same("names of pools: claimed", ways(r, 346), ["back it up, restore it over itself in a new pool with a name before 7 and open that"])
+    same("names of pools: not before", c("PUT", "/nodes/pve/lxc/346/config", cmode="shell")[0], 403)
+    same("names of pools: backup", c.task("POST", "/nodes/pve/vzdump", vmid=346, storage="nightly", mode="stop"), "OK")
+    same("names of pools: makes it", c("POST", "/pools", poolid="-0")[0], 200)
+    old = {"ostemplate": newest_backup(c, 346), "restore": 1, "force": 1, "storage": "disks", "pool": "-0"}
+    same("names of pools: restores it", c.task("POST", "/nodes/pve/lxc", vmid=346, **old), "OK")
+    time.sleep(3)
+    same("names of pools: switches the console", c("PUT", "/nodes/pve/lxc/346/config", cmode="shell")[0], 200)
+    same("names of pools: is root in it", open_copy("names of pools", c, 346), True)
+    node("pct stop 346; pct destroy 346", check=False)
+    no_pools()
+
+
+def drive_after_a_restore():
+    """A restore takes no new drive, so on version 8 the copy that it starts has none either."""
+    no_pools()
+    node("pvesh create /pools --poolid farm; qm clone 102 355 --full 1 --name plain; qm set 355 --delete ide2,cipassword")
+    settle()
+    role("Copier", "VM.Audit VM.Backup")
+    role("Adder", "Pool.Audit VM.Audit VM.Allocate VM.Config.CDROM VM.Config.Cloudinit")
+    more = [("/vms/355", "Copier"), ("/storage", "PVEDatastoreUser"), ("/sdn/zones/localnetwork", "PVESDNUser")]
+    me = user("adder", ("/pool/farm", "Adder"), *more)
+    r, c = look(*me), Client(*me)
+    same("drive after a restore: not claimed", ways(r, 355), [])
+    same("drive after a restore: backup", c.task("POST", "/nodes/pve/vzdump", vmid=355, storage="nightly", mode="stop"), "OK")
+    old = {"archive": newest_backup(c, 355), "storage": "disks", "pool": "farm", "unique": 1}
+    same("drive after a restore: not together", c("POST", "/nodes/pve/qemu", vmid=956, ide2="disks:cloudinit", **old)[0] == 200, False)
+    same("drive after a restore: starts on 8 only", c.task("POST", "/nodes/pve/qemu", vmid=956, start=1, **old) == "OK", not NINE)
+    if not NINE:
+        same("drive after a restore: may not restart it", c("POST", "/nodes/pve/qemu/956/status/stop")[0], 403)
+    node("qm stop 956; qm destroy 956", check=False)
+    role("Adder2", "Pool.Audit VM.Audit VM.Allocate VM.Config.CDROM VM.Config.Cloudinit VM.PowerMgmt")
+    me = user("adder2", ("/pool/farm", "Adder2"), *more)
+    r, c = look(*me), Client(*me)
+    same("drive after a restore: claimed with VM.PowerMgmt", ways(r, 355), ["back it up, restore it as a new guest in the pool farm and open that"])
+    same("drive after a restore: restores it", c.task("POST", "/nodes/pve/qemu", vmid=956, **old), "OK")
+    same("drive after a restore: adds the drive", c("PUT", "/nodes/pve/qemu/956/config", ide2="disks:cloudinit", ciuser="alpine", cipassword="added-later")[0], 200)
+    same("drive after a restore: starts it", c.task("POST", "/nodes/pve/qemu/956/status/start"), "OK")
+    node("qm stop 956; qm destroy 956; qm destroy 355", check=False)
+    no_pools()
+
+
+def switched_on_later():
+    """The guest agent and the console of a container, for an account that may not restart them."""
+    node("qm stop 101; qm set 101 --delete agent; qm start 101; pct set 201 --delete cmode; pct start 201", check=False)
+    settle()
+    role("Waiter", f"VM.Audit VM.Backup VM.Config.Options VM.Console {AGENT}")
+    me = user("waiter", ("/vms/101", "Waiter"), ("/vms/201", "Waiter"), ("/storage", "PVEDatastoreUser"))
+    r, c = look(*me), Client(*me)
+    how = "switch on the guest agent and run commands or set a password as root or SYSTEM with the guest agent"
+    same("on later: claimed", how in ways(r, 101), True)
+    same("on later: with a condition", "allows it and after its next restart" in conditions(r, 101), True)
+    same("on later: the container", (ways(r, 201), conditions(r, 201)), (["switch its console to a root shell"], "after its next restart"))
+    base = "/nodes/pve/qemu/101"
+    same("on later: switches it on", c("PUT", base + "/config", agent=1)[0], 200)
+    same("on later: may not stop it", c("POST", base + "/status/stop")[0], 403)
+    same("on later: does not run yet", c("POST", base + "/agent/exec", command="id")[0] != 200, True)
+    node("qm stop 101; qm start 101")
+    same("on later: agent answers", agent_up(101), True)
+    same("on later: is root", "uid=0(root)" in run_in(c, 101), True)
+    node("qm stop 101; qm set 101 --delete agent")
+    base = "/nodes/pve/lxc/201"
+    same("on later: switches the console", c("PUT", base + "/config", cmode="shell")[0], 200)
+    same("on later: may not stop the container", c("POST", base + "/status/stop")[0], 403)
+    same("on later: a backup restarts the container", c.task("POST", "/nodes/pve/vzdump", vmid=201, storage="nightly", mode="stop"), "OK")
+    time.sleep(20)
+    same("on later: is root in the container", "uid=0(root)" in c.shell(base, [("id\n", 5)]), True)
+    node("pct set 201 --delete cmode; pct stop 201; pct start 201", check=False)
 
 
 def cpu_model():
@@ -1453,7 +1618,7 @@ def clone_needs_more():
         node(f"qm set 101 {setting}")
         free = what == "card" and NINE
         # 101 is off, so on version 8 its backup can go into the pool of the account.
-        into = [] if NINE or what == "card" else ["restore its backup over itself in the pool farm and open that"]
+        into = [] if NINE or what == "card" else ["restore its backup over itself in the pool farm, which deletes everything newer than the backup, and open that"]
         same(f"clone, {what}: claimed", ways(look(*me), 101), want if free else into)
         if into:
             same(f"clone, {what}: no console before", c("POST", "/nodes/pve/qemu/101/termproxy")[0], 403)
@@ -1537,6 +1702,14 @@ def own_cd():
     same("own CD: claimed if the CD is first", ways(look(*me), 101), want)
     node("qm set 101 --boot order=scsi0 --delete ide2; qm stop 101")
     settle()
+    role("NoConsoleVm3", "VM.Audit VM.Config.CDROM VM.Config.Disk")
+    me = user("nocd3", ("/vms/101", "NoConsoleVm3"), ("/storage/local", "CdMaker"))
+    r, c = look(*me), Client(*me)
+    same("own CD: once somebody starts it", (ways(r, 101), conditions(r, 101)), (want, "if its disk is not encrypted and once somebody starts it"))
+    same("own CD: puts it in without starting", c("PUT", base + "/config", ide2="local:iso/own.iso,media=cdrom")[0], 200)
+    same("own CD: changes the order without starting", c("PUT", base + "/config", boot=order)[0], 200)
+    same("own CD: may not start it", c("POST", base + "/status/start")[0], 403)
+    node("qm set 101 --boot order=scsi0 --delete ide2")
     me = user("nocd2", ("/vms/101", "NoConsoleVm"), ("/storage/local", "CdMaker"))
     r, c = look(*me), Client(*me)
     same("own CD: claimed", ways(r, 101), want)
@@ -1664,16 +1837,16 @@ def target_that_runs():
 
 
 def later():
-    """Cloud-init works without the right to restart the guest, but only once somebody does it."""
-    role("CloudOnly", "VM.Audit VM.Config.Cloudinit")
-    me = user("cloudy", ("/vms/102", "CloudOnly"))
+    """Cloud-init works without the right to restart the guest, but only once somebody does it, or a backup does."""
+    role("CloudOnly", "VM.Audit VM.Config.Cloudinit VM.Backup")
+    me = user("cloudy", ("/vms/102", "CloudOnly"), ("/storage/nightly", "PVEDatastoreUser"))
     r, c = look(*me), Client(*me)
     step = r["guests"][0]["ways"]
     same("later: claimed", [(w["how"], w.get("only")) for w in step], [("set a new password or SSH key with cloud-init", "after its next restart")])
     before = node("qm guest exec 102 -- grep ^alpine: /etc/shadow")
     same("later: sets a password", c("PUT", "/nodes/pve/qemu/102/config", cipassword="later-password")[0], 200)
     same("later: may not restart it", c("POST", "/nodes/pve/qemu/102/status/stop")[0], 403)
-    node("qm stop 102; qm start 102")
+    same("later: a backup restarts it", c.task("POST", "/nodes/pve/vzdump", vmid=102, storage="nightly", mode="stop"), "OK")
     same("later: guest is back", agent_up(102), True)
     after, end = before, time.time() + 600
     while after == before and time.time() < end:
@@ -2058,7 +2231,8 @@ def main():
                  mover, pool_by_name, groups_without_access, what_a_restore_deletes, start_with_a_restore, clone_needs_more,
                  start_command, own_cd, balancer, replaced_devices, target_that_runs, later, snapshots,
                  known_name, settings_of_deleted_guests, cloud_drive, own_pool, lost_with_the_pool, only_in_the_backup,
-                 renamed_backup, member_with_less, not_propagated, unseen_pool,
+                 renamed_backup, member_with_less, not_propagated, unseen_pool, back_into_a_pool, names_of_pools,
+                 drive_after_a_restore, switched_on_later,
                  odd_names, slow_storage, zones, templates, cpu_model,
                  second_factor, command_line, root, hidden_things)
     half = cases.index(deleted_guest)
