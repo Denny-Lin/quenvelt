@@ -3875,31 +3875,34 @@ class Guests:
                 source = source._replace(only=only)
             yield source, config, guest.get("template")
             return
-        storage, unread, seen, old = self.storages[source.storage], set(), [], []
-        options = False
+        storage, unread, seen = self.storages[source.storage], {}, []
         items, read = self.backups_of(guest, storage), 0
         for item in items[: OLDER + 1]:
             known = (item["node"], item["volid"]) in self.read
             if read and not known and self.older >= OLDER_IN_ALL:
                 break
             read += 1
-            nodes = source.nodes if storage["shared"] else source.nodes & {item["node"]}
-            saved = self.settings_in(source.storage, item, read > 1)
+            saved, options = self.settings_in(source.storage, item, read > 1), not is_tar(item)
             if saved is None:
                 doubt(guest, BACKUP_UNREAD)
-                unread, options = unread | nodes, options or not is_tar(item)
-                version = self.release(item["node"])
-                old.append(version.before(NO_TAR_FILES) if is_tar(item) else None)
-            elif nodes and (saved, nodes) not in seen:
-                seen.append((saved, nodes))
-                how = source.how if item is items[0] else f"{source.how} {item['volid']}"
-                backup = source._replace(how=how, nodes=nodes, options=not is_tar(item))
-                yield backup, saved, is_on(saved.get("template"))
-        if unread:
-            only = also(source.only, on_server(storage, SERVER_READS), all(old) and old[0]) or None
-            only = only if config is None else also(only, SAME)
-            backup = source._replace(nodes=unread, only=only, options=options)
-            yield backup, config, guest.get("template")
+            for old, nodes in self.restorers(item, storage, source.nodes).items():
+                if saved is None:
+                    unread.setdefault((not options, old or ""), set()).update(nodes)
+                # One that takes settings can do all that an old one with the same content can.
+                elif not {True, options} & {fits for *one, fits in seen if one == [saved, nodes]}:
+                    seen.append((saved, nodes, options))
+                    how = source.how if item is items[0] else f"{source.how} {item['volid']}"
+                    backup = source._replace(how=how, nodes=nodes, options=options)
+                    backup = backup._replace(only=also(source.only, old) or None)
+                    yield backup, saved, is_on(saved.get("template"))
+        done = set()
+        for (fixed, old), nodes in sorted(unread.items()):  # those that take settings are first
+            if nodes - done:
+                only = also(source.only, on_server(storage, SERVER_READS), old)
+                only = only or None if config is None else also(only, SAME)
+                backup = source._replace(nodes=nodes - done, only=only, options=not fixed)
+                yield backup, config, guest.get("template")
+                done |= nodes
         if len(items) > read:
             doubt(guest, not_read(len(items) - read, source.storage))
 
@@ -4725,10 +4728,27 @@ class Guests:
         why = self.refusal(number)
         return not why or bool(re.search("was used before|boundary", why))
 
-    def backups_of(self, guest, storage):
-        """The backups of this guest, the newest first.
+    def restorers(self, item, storage, nodes):
+        """The nodes, out of these, that can restore a backup, by the condition for it, or None.
 
-        A guest of another kind may have had its number before. New versions refuse some old ones.
+        New versions refuse those in an old format. One that can read it is not new.
+        """
+        nodes = nodes if storage["shared"] else nodes & {item["node"]}
+        if not is_tar(item):
+            return {None: nodes} if nodes else {}
+        found = {}
+        for node in sorted(nodes):
+            release = self.release(node)
+            reads = node == item["node"] and self.read.get((node, item["volid"])) is not None
+            if reads or not release.has(NO_TAR_FILES):
+                only = None if reads else release.before(NO_TAR_FILES)
+                found.setdefault(only, set()).add(node)
+        return found
+
+    def backups_of(self, guest, storage):
+        """The backups of this guest that some node may restore, the newest first.
+
+        A guest of another kind may have had its number before.
         """
         if "by_number" not in storage:
             storage["by_number"] = numbers = {}
@@ -4739,7 +4759,7 @@ class Guests:
             item
             for item in found
             if backup_kind(item) == guest["type"]
-            and not (is_tar(item) and self.release(item["node"]).has(NO_TAR_FILES))
+            and (not is_tar(item) or self.restorers(item, storage, storage["nodes"]))
         ]
         return sorted(found, key=lambda item: -int(item.get("ctime") or 0))
 
@@ -5924,7 +5944,7 @@ def deletes(rights, mine, name, storage, seen):
         needs = [*sorted(kinds[only], reverse=True), space]
         yield way("delete them", *needs, only=also(only, denied)), items
     if orphans:
-        yield way("delete those without a guest", whole, only=denied), orphans
+        yield way("delete those without a guest number in their name", whole, only=denied), orphans
     if pruned:
         how = "prune, which leaves the newest backup of every guest"
         yield way(how, whole, only=denied), pruned

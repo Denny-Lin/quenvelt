@@ -49,8 +49,8 @@ Backups it can delete: 4 of 5, and maybe 1 more
 ```
 
 This is what it printed on a test node with five guests. `100 files` is guest 100 with the name
-`files`. The fifth guest, 200, is not in the list because no way was found. `nightly` and `vault` are
-storages, `vault` on a Proxmox Backup Server.
+`files`. The fifth guest, 200, is not in the list because no way was found. `nightly` and `vault`
+are storages, `vault` on a Proxmox Backup Server.
 
 ## Options
 
@@ -64,14 +64,15 @@ Without installing it, write `python3 quenvelt.py` instead of `quenvelt`.
 the link has no port, add `-P 443`.
 `USER` is an account with its realm, such as `bob@pve` or `bob@pam`, or the full name of an API
 token, such as `'bob@pve!backup'`. Keep the single quotes, because many shells treat `!` as
-something special. Only in the Windows Command Prompt, leave them out.
+something special. Only in the Windows Command Prompt, leave them out. For a token, the answer says
+what the token can do, which can be less than its user.
 
 | Option | Meaning |
 |---|---|
 | `-u` | the account or API token, see above |
 | `-p` | password, or secret of the token. If you leave it out, `quenvelt` asks for it. With `-p` it ends up in the history of your shell, and other users of your computer can see it while the program runs |
 | `-P` | port, if it is not 8006 |
-| `--fingerprint` | accept only the certificate with this SHA-256 fingerprint. By default, a node has a certificate that it made itself, which your computer does not trust. To compare the fingerprint, open the node in the web interface, then System, Certificates. Select `pveproxy-ssl.pem`, or `pve-ssl.pem` if there is no such file, and click View Certificate. This takes an account with `Sys.Audit` on the node |
+| `--fingerprint` | accept only the certificate with this SHA-256 fingerprint. By default, a node has a certificate that it made itself, which your computer does not trust. To compare the fingerprint, open the node in the web interface, then System, Certificates. Select `pveproxy-ssl.pem`, or `pve-ssl.pem` if there is no such file, and click View Certificate. This takes an account with `Sys.Audit` on the node. `pvenode cert info` in a shell on the node shows it as well |
 | `-k` | accept any certificate, only for a test network. Not together with `--fingerprint` |
 | `--json` | print the result as JSON |
 
@@ -102,21 +103,22 @@ Exit code: 0 done, whatever it found, 1 error, 2 wrong usage, 130 stopped with C
   is needed. `once` and `after` are things that have not happened yet, such as somebody starting the
   guest.
 - Two texts in brackets are hints and no conditions. `the account is switched off, but it can switch
-  it on` is one. The other is `for more than its files once somebody starts it`: the account can open
-  the files on the disk now, but it controls the running guest only after somebody starts it.
-- **`if it and its groups have no entry on /vms/100`**: the account may give itself rights on the
-  path above, here `/vms`. They also count for guest 100, unless there is a permission for the
-  account or one of its groups on `/vms/100` itself. `quenvelt` cannot see that. An administrator can
-  look it up under Datacenter, Permissions. **`no pool takes these rights away`** means that the
-  guest is in no pool where the account has the role `NoAccess`.
+  it on` is one. The other is `for more than its files once somebody starts it`: the account can
+  open the files on the disk now, but it controls the running guest only after somebody starts it.
+- **`if it and its groups have no entry on /vms/100`**: the account may give itself rights on
+  `/vms`. They also count for guest 100, unless `/vms/100` has a permission (an entry) for the
+  account or one of its groups. `quenvelt` cannot see that. An administrator can look it up under
+  Datacenter, Permissions. It is the same for a storage, such as `/storage/nightly`.
+- **`if no pool takes these rights away`**: the guest, storage or network must not be in a pool
+  where the account has the role `NoAccess`.
 - **`MAYBE`**: all ways to full control have a condition, or there are only leads, such as a group
   that the account can join without seeing what the group may do.
 - **`Guests it can take over`** counts every guest with at least one way in, even if all its ways
   have a condition. Look for a way without a condition to find the certain ones. The number after
   `of` is how many guests this account can find. Deleted guests count too, if a backup is left, or a
   disk that the account can open. The cluster can have more guests.
-- **`Guests where ways may be missing`**: `quenvelt` could not check everything for these guests. The
-  line below them says why. A guest that is only in this list does not count as taken over.
+- **`Guests where ways may be missing`**: `quenvelt` could not check everything for these guests.
+  The line below them says why. A guest that is only in this list does not count as taken over.
 - **`Guests it can only read from`**: the account can read files or memory of these guests, but
   `quenvelt` found no way to take them over.
 - **`What else it can do`**: rights on the cluster, nodes, storages, networks, devices and realms
@@ -137,10 +139,11 @@ These words can also be in the answer:
 | `(name not visible)` | the server does not list this guest for the account |
 | `(deleted)` | the guest is gone, but a backup or disk of it is left |
 | `prune, which leaves the newest backup of every guest` | the account can delete the older backups, but not the newest one |
+| `delete those without a guest number in their name` | backups that somebody has renamed, for example. Those of a deleted guest still have its number |
 | `1 protected, but it can remove the protection` | one of the backups in the number above is protected |
-| `withdraw its waiting change of agent` | undo a change that waits for the next restart, Revert in the web interface |
+| `withdraw its waiting change of agent`, `with revert=agent` | undo a change that waits for the next restart, Revert in the web interface |
 | `which applies its waiting changes` | the restart also puts these changes into effect |
-| `template=0`, `hotplug=1`, `idmap=...`, `revert=...` | settings to use in this step |
+| `template=0`, `hotplug=1`, `idmap=...` and others | settings to use in this step |
 | `unprivileged=1`, `allow-identity-mismatch=1` | options for the restore. Newer versions refuse it without them. Older versions do not know `allow-identity-mismatch`. If `quenvelt` cannot read the version, it adds `if the server asks for it` |
 | `not-listed` in a path | a zone that the account may not list |
 
@@ -149,8 +152,8 @@ A line can have several steps, such as `take bob@pve out of the group "guests" a
 
 A privilege without a path is one on the guest itself. If the line ends with another guest, only the
 privileges after the last path are on that one. In `VM.Clone, Datastore.AllocateSpace on
-/storage/disks, VM.Allocate, VM.PowerMgmt on a new guest`, `VM.Clone` is on the guest itself, and the
-last two are on the new guest.
+/storage/disks, VM.Allocate, VM.PowerMgmt, VM.Console on a new guest`, `VM.Clone` is on the guest
+itself, and the last three are on the new guest.
 
 Be careful if you use a way in a test. Some restart a guest. Some delete data, such as everything
 that is newer than a snapshot or backup, or another guest. Some change the password of a real user,
@@ -165,15 +168,15 @@ of a start or lists `VM.PowerMgmt`.
 |---|---|
 | `host`, `user`, `version` | what was asked, as which account, and the version of Proxmox VE |
 | `full_control` | list of ways to full control. Empty if there is none |
-| `maybe` | leads that it could not settle: `groups` that it can put a user into and `users` that it can log in as, if it may not see what they are allowed to do, and users that it can make `tokens` for under the condition in `only`. `*` stands for names that it may not list |
+| `maybe` | leads that it could not settle: `groups` that it can put a user into and `users` that it can log in as, if it may not see what they are allowed to do, and users that it can make `tokens` for under the condition in `only`. This field is only there if `tokens` is not empty. `*` stands for names that it may not list |
 | `unknown` | why there may be a way to full control, or into more guests, that was not found. An empty `full_control` only means `no` if this and the lists in `maybe` are empty too |
 | `guests` | list with one entry for each guest, see below |
 | `backups` | list with one entry for each storage that can hold backups, see below |
 | `others` | rights that may lead further, in the same form as ways. Empty if full control is certain |
 | `notes` | what could not be read, and what else the account may be able to do |
 
-If full control is certain, the account has all guests and backups. The lists then show what it could
-do without that, but they are not complete, see `Without it:` above.
+If full control is certain, the account has all guests and backups. The lists then show what it
+could do without that, but they are not complete, see `Without it:` above.
 
 An entry in `guests`:
 
@@ -202,4 +205,5 @@ An entry in `backups`:
 
 A way has `how` and `needs` (the privileges, one entry can hold several on the same guest). `only`
 has the text in brackets, if there is one: a condition or a hint, see above. With `"reads": true` it
-only reads.
+only reads. A way to full control is certain, which prints `YES`, if it has no `only`, or only the
+hint `the account is switched off, but it can switch it on`.

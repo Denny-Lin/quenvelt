@@ -4286,7 +4286,8 @@ class Guests(unittest.TestCase):
             report = self.examine({"/storage/bk": right}, {}, new=["VM.Backup"],
                                   stores=[BACKUPS], **listed)
             self.assertEqual(report["backups"][0]["deletable"], count)
-        self.assertEqual(how(report["backups"][0]["ways"]), ["delete those without a guest"])
+        self.assertEqual(how(report["backups"][0]["ways"]),
+                         ["delete those without a guest number in their name"])
 
     def test_a_guest_that_it_may_copy_but_not_see(self):
         for name in ("VM.Backup", "VM.Clone", "VM.Migrate", "VM.Allocate", "VM.Snapshot"):
@@ -5225,6 +5226,50 @@ class Backups(unittest.TestCase):
             ways = quenvelt.examine(fake, "bob@pve")["guests"][0]["ways"]
             found = [step for step in ways if "restore its backup" in step["how"]]
             self.assertEqual(["template=0" in step["how"] for step in found], [True] * count)
+
+    def test_every_backup_keeps_its_format_and_its_nodes(self):
+        """One in an old format is no reason to leave out a newer one, or to trust another node."""
+        name, no = "bk:backup/vzdump-qemu-300-2012_01_0{}-01_00_00.{}", quenvelt.Refused(500, "no")
+        yes, template = "agent: 1\n", "agent: 1\ntemplate: 1\n"
+        old, new, unknown = "8.4.1", "10.0.1", "9.1.1"
+        only = "with qemu-server older than 9.2.25"
+        for files, shared, saved, one, two, want in (
+            # The same settings in both: the one that takes an option counts, also if it is older.
+            (["one tar", "one vma"], 0, template, old, old, [("one", True, "")]),
+            (["one vma", "one tar"], 0, template, old, old, [("one", True, "")]),
+            (["one tar", "two vma"], 0, template, old, old, [("two", True, "")]),
+            (["one tar.gz", "one vma"], 0, yes, old, old, [("one", False, "")]),
+            # In a shared storage, the version of the node counts that restores it.
+            (["one tar"], 1, yes, old, new, [("one", False, "")]),
+            (["one tar"], 1, no, new, old, [("two", False, "")]),
+            (["one tar"], 1, no, new, new, []),
+            (["one tar"], 1, no, new, unknown, [("two", False, only)]),
+            (["one tar"], 1, yes, unknown, new, [("one", False, "")]),
+            (["one tar"], 0, no, unknown, old, [("one", False, only)]),
+            (["one tar"], 0, no, new, old, []),
+            (["one vma"], 1, yes, new, new, [("one", False, "")]),
+            # Two that it cannot read
+            (["one tar", "two vma"], 0, no, old, unknown, [("one", False, "")]),
+            (["one tar", "two vma"], 0, no, unknown, unknown, [("two", False, "")]),
+        ):
+            everywhere = {"/vms": ["VM.Allocate", "VM.PowerMgmt", "VM.Config.Options", AGENT_RIGHT]}
+            answers = {"/version": {"version": one}, "/cluster/nextid": "300", "/nodes": [
+                {"node": node, "status": "online"} for node in ("one", "two")]}
+            for node, version in (("one", one), ("two", two)):
+                items = [backup(300, 9 - n, volid=name.format(9 - n, file.split()[1]))
+                         for n, file in enumerate(files) if shared or file.startswith(node)]
+                answers.update({
+                    f"/nodes/{node}/version": {"version": version},
+                    f"/nodes/{node}/storage": [{**BACKUPS, "shared": shared}, DISKS],
+                    f"/nodes/{node}/vzdump/extractconfig": saved,
+                    f"/nodes/{node}/storage/bk/content?backup": items})
+            fake = Fake({**everywhere, "/storage/bk": WHOLE_STORAGE, "/storage/disks": SPACE},
+                        everywhere, answers=answers)
+            found = quenvelt.examine(fake, "bob@pve")["guests"]
+            found = [step for step in found[0]["ways"] if "restore" in step["how"]] if found else []
+            told = [("two" if "node two" in step["how"] else "one", "template=0" in step["how"],
+                     only if only in step.get("only", "") else "") for step in found]
+            self.assertEqual(told, want, (files, shared, saved, one, two, found))
 
     def test_a_disk_in_a_guest_whose_number_another_one_had(self):
         """The settings of the guest of now still count, and not that this one is gone."""
