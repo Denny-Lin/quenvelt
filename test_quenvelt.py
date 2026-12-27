@@ -12199,6 +12199,12 @@ class Together(unittest.TestCase):
                     "VM.Config.Disk, VM.Console, VM.PowerMgmt on guest 200"])
             notes = [line for line in found["notes"] if line.startswith("if you control")]
             self.assertEqual(notes, told)
+            # That does not help if the storage is switched off, or not there.
+            for off in ({"enabled": 0}, {"active": 0}) if listed else ():
+                fake.answers["/nodes/one/storage"] = [{**DISKS, "type": "dir", **off}]
+                found = quenvelt.examine(fake, "bob@pve")
+                self.assertEqual(found["guests"][1]["ways"], [])
+                self.assertNotIn("if you control", str(found["notes"]))
 
     def test_the_newest_backup_after_a_move(self):
         """Datastore.Allocate only prunes. The pool adds the right to delete the last one."""

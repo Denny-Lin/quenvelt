@@ -5164,14 +5164,15 @@ class Guests:
         """
         name = disk.volume.partition(":")[0]
         storage, path = self.storages.get(name), f"/storage/{name}"
-        if to is not None and to == owner_of(disk.volume):
-            nodes = storage["nodes"] if storage and storage["shared"] else {disk.node}
-            return [], nodes, None
+        itself = to is not None and to == owner_of(disk.volume)
         if storage is None:  # the server does not list it, but the guest has it on its node
             whole = held(self.rights.ask(path), "Datastore.Allocate", path)
             known = self.rights.unsure(path, f"storage {name}")
-            return [whole] if whole else None, {disk.node}, known
+            needs = [whole] if whole else None
+            return ([], {disk.node}, None) if itself else (needs, {disk.node}, known)
         nodes = storage["nodes"] if storage["shared"] else storage["nodes"] & {disk.node}
+        if itself:
+            return [], nodes, None
         owner = owner_of(disk.volume)
         whole, needs, known = held(storage["rights"], "Datastore.Allocate", path), None, None
         if whole:
