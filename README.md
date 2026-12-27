@@ -268,6 +268,12 @@ trust a `no` less there.
 If there are several ways to a copy of a guest, it names the best one. So after you took away a
 privilege, run it again.
 
+## Contributing
+
+Bug reports, results from other Proxmox VE versions and pull requests are welcome, see
+[CONTRIBUTING.md](CONTRIBUTING.md). Contributors agree to a short [license agreement](CLA.md)
+before their first pull request can be merged.
+
 ## License
 
 Copyright (C) 2026 Hungyu Lin and contributors. GPL-3.0-or-later. See [LICENSE](LICENSE).
