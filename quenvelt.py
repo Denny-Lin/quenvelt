@@ -128,7 +128,7 @@ UNUSED = f"unused-{random.randrange(10**12)}"  # a name that no pool has
 OVER_SSH = "if you can reach it with SSH"
 NO_SECOND_FACTOR = "if {} has no second factor"
 PAST_SECOND_FACTOR = "if it gets past the second factor of {}"
-NOT_SWITCHED_OFF = "if the account {} is not switched off"
+NOT_SWITCHED_OFF = "if the account {} is still there and not switched off"
 UNSEEN = "its settings could not be read"
 BLIND = "the account may copy or move it, but not read its settings"
 LATER_UNREAD = "changes that wait for the next restart could not be read"
@@ -164,6 +164,8 @@ class Failure(Exception):
 
 class NoAnswer(Failure):
     """The server cannot be reached, or stopped in the middle."""
+
+    status, body = 0, ""  # as in Refused, but the server did not say anything
 
 
 class Refused(Exception):
@@ -399,7 +401,7 @@ class Memory:
         if question not in self.known:
             try:
                 self.known[question] = self.api.get(where, **params), None
-            except Refused as error:
+            except (Refused, NoAnswer) as error:
                 self.known[question] = None, error
         answer, error = self.known[question]
         if error:
@@ -532,7 +534,9 @@ class World:
 
     TOP = ("/", "/access", "/access/groups", "/nodes", "/pool", "/sdn", "/storage", "/vms")
 
-    def __init__(self, acl, roles, groups, limited=None, pools=None, built_in=(), names=()):
+    def __init__(
+        self, acl, roles, groups, limited=None, pools=None, built_in=(), names=(), gone=()
+    ):
         self.acl = {}  # the entries on every path, such as {("user", "bob@pve"): {role: 1}}
         for entry in acl:
             here = self.acl.setdefault(entry["path"], {})
@@ -546,7 +550,9 @@ class World:
         self.maybe_in = {}  # the other pools that a path may be in, None for one without a name
         self.wrong = set()  # paths with less than this says, for a reason that it does not see
         self.open_token = False  # it does not know if the token that asks has limits
+        self.unseen = set()  # groups with members that it may not see
         self.built_in = built_in  # the roles that nobody can change
+        self.gone = frozenset(gone)  # groups and users that only have permissions left
         self.of, self.denied = {}, {}  # what owners and is_denied have found out before
 
     @staticmethod
@@ -564,6 +570,11 @@ class World:
         other = copy.copy(self)
         other.__dict__.update(more, of={}, denied={})
         return other
+
+    def if_there(self, names):
+        """The condition for groups that it only knows from permissions, which can stay."""
+        some = [name for name in names if name in self.unseen and not self.groups.get(name)]
+        return f"if {named('group', some)} still exist{'s' * (len(some) == 1)}" if some else None
 
     def with_entry(self, who, path):
         """The same after this account has given itself every right on a path."""
@@ -628,6 +639,10 @@ class World:
         if more is None:
             return found
         return {name: found[name] and more[name] for name in found if name in more}
+
+    def of_roles(self, names):
+        """All privileges in some roles."""
+        return set().union(*(self.roles.get(name, ()) for name in names))
 
     def pools_of(self, path):
         """The pools that a guest, storage or network is in, as far as it knows."""
@@ -740,20 +755,37 @@ def read_world(api, user, rights):
         if is_on(role.get("special")):
             built_in.add(role["roleid"])
     groups = {entry["ugid"]: set() for entry in acl if entry["type"] == "group"}
+    listed = set()
     for group in api.get("/access/groups"):
+        listed.add(group["groupid"])
         groups[group["groupid"]] = set((group.get("users") or "").split(",")) - {""}
+    accounts = set()
     for account in api.get("/access/users", full=1):  # it sees its own groups in any case
+        accounts.add(account["userid"])
         for name in filter(None, (account.get("groups") or "").split(",")):
             groups.setdefault(name, set()).add(account["userid"])
+    # A permission can stay when its group or user is gone, such as after the sync of a realm.
+    top, sees = "/access/groups", {"User.Modify", "Sys.Audit"}
+    gone = {
+        ("group", name)
+        for name in groups.keys() - listed
+        if not groups[name] and rights.ask(f"{top}/{name}") & {*sees, "Group.Allocate"}
+    }
+    if rights.ask(top) & sees:  # so it sees all users
+        owners = {entry["ugid"] for entry in acl if entry["type"] == "user"}
+        gone |= {("user", name) for name in owners - accounts - {"root@pam"}}
+        unseen = set()
+    else:  # these can have members that it does not see
+        unseen = {name for name in groups.keys() - listed if ("group", name) not in gone}
     pools, names = {}, []
     try:
-        listed = [pool["poolid"] for pool in api.get("/pools")]
-    except Refused:
-        listed = []
-    for name in listed:
+        found = [pool["poolid"] for pool in api.get("/pools")]
+    except (Refused, NoAnswer):
+        found = []
+    for name in found:
         try:
             members = [m for pool in api.get("/pools", poolid=name) for m in pool["members"]]
-        except (Refused, KeyError):
+        except (Refused, NoAnswer, KeyError):
             continue
         names.append(name)
         for path in {path for member in members for path in World.paths_of(member)}:
@@ -764,14 +796,16 @@ def read_world(api, user, rights):
         try:
             path = f"/access/users/{quote(user[: -len(token) - 1])}/token/{quote(token)}"
             limits = [is_on(api.get(path).get("privsep", 1))]
-        except Refused:
+        except (Refused, NoAnswer):
             limits = [True, False]  # only one of them may fit to what the server says
     worlds = [
-        World(acl, roles, groups, {user: limit}, pools, built_in, names) for limit in limits
+        World(acl, roles, groups, {user: limit}, pools, built_in, names, gone)
+        for limit in limits
     ]
     worlds = [world for world in worlds if world.fits(user, rights)]
     if worlds:  # the first one has limits, which is sure to be right
         worlds[0].open_token = len(worlds) > 1
+        worlds[0].unseen = unseen
     return worlds[0] if worlds else None
 
 
@@ -889,7 +923,7 @@ class Passwords:
             return None
         try:
             entries = self.api.get("/access/tfa")
-        except Refused:
+        except (Refused, NoAnswer):
             return None
         return any(
             is_on(factor.get("enable", 1))
@@ -918,9 +952,10 @@ class Passwords:
             return f"set a new password for {user}", off
         return f"{did} and set a new password for this user", off
 
-    def create(self, realm):
+    def create(self, realm, name=None):
         """The words for a new user, who may need a second factor. It can come with the user."""
-        return f"create a new user{' with a second factor' if realm in self.strict else ''} in"
+        factor = " with a second factor" if realm in self.strict else ""
+        return f"create the user {name} again{factor}" if name else f"create a new user{factor} in"
 
     def elsewhere(self, rights):
         """The realms whose server the account may change to one of its own, and by which right.
@@ -959,7 +994,8 @@ class Passwords:
 
     def by_server(self, user, off, right, removes, asks=True):
         """The same as new, for a user of such a realm, but there may be two ways to do it. The
-        third value says if the user has no password then that Proxmox can check.
+        third value says if an OpenID provider lets the user in. It may then say in which groups
+        the user is, but Proxmox has no password to check. The login is not in the words yet.
 
         right is if the account may change the user, and removes if it may also remove a second
         factor. asks is False if nothing asks for a password after the login.
@@ -970,10 +1006,10 @@ class Passwords:
         has, kind = self.has_second_factor(user), self.kinds[realm]
         if kind == "openid" or has is not False or realm in self.strict:
             # Proxmox never asks for a second factor then.
-            yield f"{self.sends(realm, 'openid')} and log in as {user}", first, True
+            yield self.sends(realm, "openid"), first, True
             if not asks:
                 return
-        did, only = f"{self.sends(realm, 'ldap')} and log in as {user}", first
+        did, only = self.sends(realm, "ldap"), first
         if has is not False and removes and (has or user not in self.listed):
             did = f"remove {'the' if has else 'any'} second factor of {user}, {did}"
         elif has is not False:
@@ -1030,7 +1066,7 @@ def full_control(api, user, rights, version):
         try:
             info = api.get(f"/access/users/{quote(me)}/token/{quote(token)}")
             limited = is_on(info.get("privsep", 1))
-        except Refused:
+        except (Refused, NoAnswer):
             # It may not even look at itself. A limited one has no right that is not in its own
             # entries. Another one may have entries as well, but they do not count.
             limited = not sees or all(
@@ -1168,7 +1204,9 @@ def full_control(api, user, rights, version):
                 how += ", which can do everything"
             else:  # it may lose this right with its old groups, so it uses that first
                 how = f"{put} and {how}" if editor else f"{how} and {put}"
-            ways.append(way(how, right, other, *([editor] if fill and editor else [])))
+            needs = [right, other, *([editor] if fill and editor else [])]
+            only = f'if the group "{name}" still exists' if name in hidden - mine else None
+            ways.append(way(how, *needs, only=only))
             break
         else:
             if may_join and gain(me, {name}) is not None:
@@ -1279,6 +1317,7 @@ class Climb:
         self.users = {name for kind, name in owners if kind == "user"}
         self.hidden = world.hidden(user)
         self.cut = False  # did it leave out some combination of groups?
+        self.blind = set()  # groups with members that it could become, if it knew them
 
     def mixes(self, world, names, account=None):
         """Which of these groups an account can be in at once, as far as it matters.
@@ -1332,6 +1371,81 @@ class Climb:
 
     def steps(self, state):
         """The states after every change that it may make now."""
+        gifts = self.gifts(state)
+        for new in self.changes(state, gifts):
+            token = token_of(new.who) if new.who != state.who else None
+            if not token:
+                yield new
+            if gifts and new.who != state.who:  # the other account may not have the same limits
+                yield from self.with_gifts(new, gifts)
+
+    def gifts(self, state):
+        """The roles that it can give to another account on a path, and by which right, if it does
+        not get all of these rights itself on everything below that path.
+        """
+        world, who, found = state.world, state.who, []
+        paths = world.paths()
+        tops = set(world.TOP) | {path.rpartition("/")[0] for path in paths} - {""}
+        for path in sorted(tops | {path for path in paths if path.startswith("/pool/")}):
+            mine, after = world.privs(who, path), world
+            right = "Permissions.Modify" if "Permissions.Modify" in mine else None
+            if right:
+                right, roles = f"{right} on {path}", {"Administrator": True}
+                after = world.with_entry(who, path)
+            else:
+                right, roles = delegates(path, mine), {}
+                if path.startswith("/sdn/") and self.release.has(NETWORK_ENTRIES) is False:
+                    right = None
+                able = {n for n, names in world.roles.items() if names and names <= mine.keys()}
+                for name in sorted(able, key=lambda n: (-len(world.roles[n]), n)) if right else ():
+                    if not world.roles[name] <= world.of_roles(roles):
+                        roles[name] = all(mine[privilege] for privilege in world.roles[name])
+            what, down = world.of_roles(roles), f"{path.rstrip('/')}/"
+            below = [p for p in paths if p.startswith(down)] if any(roles.values()) else []
+            for member, pools in world.pools.items() if path in ("/", "/pool") else ():
+                below += [member] if pools else []
+            if path.startswith("/pool/"):
+                below += [p for p, pools in world.pools.items() if path[len("/pool/") :] in pools]
+            if any(
+                {name for name in what if asked(p, name)} - after.privs(who, p).keys()
+                for p in below
+                if p not in world.wrong
+            ):
+                found.append((path, roles, right))
+        return found
+
+    def with_gifts(self, state, gifts):
+        """The states after another account has these roles as well."""
+        token = token_of(state.who)
+        user = state.who[: -len(token) - 1] if token else state.who
+
+        def given(owners):
+            acl = dict(state.world.acl)
+            for path, roles, _ in gifts:
+                acl[path] = dict(acl.get(path, {}))
+                for owner in owners:
+                    old = {} if "Administrator" in roles else acl[path].get(owner, {})
+                    acl[path][owner] = {**old, **roles}
+            return state.world.changed(acl=acl)
+
+        every = [path for path, roles, _ in gifts if "Administrator" in roles]
+        what = [f"every right on {' and '.join(every)}"] if every else []
+        what += [
+            f"the role{'s' * (len(roles) > 1)} {' and '.join(sorted(roles))} on {path}"
+            for path, roles, _ in gifts
+            if "Administrator" not in roles
+        ]
+        late = any(path.startswith("/sdn/") and path not in every for path, *_ in gifts)
+        only, needs = self.release.since(NETWORK_ENTRIES) if late else None, [n for *_, n in gifts]
+        own = ("token", state.who), ("user", user)  # a token has what both of them have
+        for whom, owners in [("it", own[:1]), (f"it and {user}", own)] if token else [
+            ("this user", own[1:])
+        ]:
+            did = f"give {whom} {' and '.join(what)}"
+            yield self.next(state, did, *needs, only=only, world=given(owners))
+
+    def changes(self, state, gifts):
+        """What it can do now. With gifts, also what only leads to an account to give them to."""
         world, who = state.world, state.who
         token = token_of(who)
         me = who[: -len(token) - 1] if token else who
@@ -1373,9 +1487,23 @@ class Climb:
 
         top = "/access/groups"
         everyone = can(top, "User.Modify")
-        editable = {name: everyone or can(f"{top}/{name}", "User.Modify") for name in world.groups}
+        makes = can(top, "Group.Allocate")
+        editable = {
+            name: everyone or can(f"{top}/{name}", "User.Modify")
+            for name in world.groups
+            if makes or ("group", name) not in world.gone
+        }
         editable = {name: right for name, right in editable.items() if right}
         useful = self.strong & set(editable)
+
+        def into(did, chosen):
+            """The words for this and some groups, what it takes, and the condition. It creates
+            those again that are gone, since their permissions are still there.
+            """
+            lost = [name for name in chosen if ("group", name) in world.gone]
+            first = f"create {named('group', lost)} again and " if lost else ""
+            needs = [*([makes] if lost else []), *(editable[name] for name in chosen)]
+            return f"{first}{did} {named('group', chosen)}", needs, world.if_there(chosen)
 
         def over(account):
             """The privilege that lets it change this user."""
@@ -1391,7 +1519,8 @@ class Climb:
                     if name in chosen
                     else users - {account} if leaves else users
                     for name, users in world.groups.items()
-                }
+                },
+                gone=world.gone - {("user", account), *(("group", name) for name in chosen)},
             )
 
         def moved(account, chosen):
@@ -1403,21 +1532,28 @@ class Climb:
             if not lost or not (chosen or others or everyone):
                 return None
             keep = chosen or sorted(others)[:1]
-            did = f"take {account} out of {named('group', lost)}"
-            if set(chosen) - now:
-                did = f"move {account} from its groups to {named('group', chosen)}"
-            needs = [over(account), *(editable[name] for name in keep)]
-            return did, needs, with_groups(account, keep, True)
+            did, needs, only = into(f"move {account} from its groups to", keep)
+            if not set(chosen) - now:
+                did = f"take {account} out of {named('group', lost)}"
+            return did, [over(account), *needs], only, with_groups(account, keep, True)
 
         if me != "root@pam" and over(me):
             now = {name for name in world.groups if me in world.groups[name]}
             for chosen in self.mixes(world, useful - now, me):
-                needs = [over(me), *(editable[name] for name in chosen)]
-                did = f"add {me} to {named('group', chosen)}"
-                yield self.next(state, did, *needs, world=with_groups(me, chosen))
+                (did, needs, only), after = into(f"add {me} to", chosen), with_groups(me, chosen)
+                yield self.next(state, did, over(me), *needs, only=only, world=after)
             mixes = [(), *self.mixes(world, useful, me)]
-            for did, needs, after in filter(None, (moved(me, chosen) for chosen in mixes)):
-                yield self.next(state, did, *needs, world=after)
+            for did, needs, only, after in filter(None, (moved(me, some) for some in mixes)):
+                yield self.next(state, did, *needs, only=only, world=after)
+        for name in sorted(self.strong) if makes else ():  # its permissions go with a group
+            if me in world.groups[name]:
+                acl = {
+                    path: {owner: here[owner] for owner in here if owner != ("group", name)}
+                    for path, here in world.acl.items()
+                }
+                groups, gone = {**world.groups, name: set()}, world.gone | {("group", name)}
+                after = world.changed(acl=acl, groups=groups, gone=gone)
+                yield self.next(state, f'delete the group "{name}"', makes, world=after)
 
         passwords = {}  # the realms with passwords of their own in which it may change users
         for realm, kind in self.passwords.kinds.items():
@@ -1426,32 +1562,56 @@ class Climb:
                 passwords[realm] = right
         for realm, right in itertools.islice(passwords.items(), 1):
             new = f"new-{random.randrange(10**9)}@{realm}"
-            for chosen in self.mixes(world, useful):
-                needs = [*(editable[name] for name in chosen), right]
-                did = f"{self.passwords.create(realm)} {named('group', chosen)}"
-                after = with_groups(new, chosen)
-                yield self.next(state, did, *needs, world=after, who=new, no_password=False)
+            any_group = sorted(set(editable) - self.strong or editable)[:1]
+            for chosen in [*self.mixes(world, useful), *([any_group] if gifts else [])]:
+                if not chosen and not everyone:
+                    continue
+                did, needs, only = into(self.passwords.create(realm), chosen)
+                yield self.next(state, did, *needs, right, only=only, who=new,
+                                world=with_groups(new, chosen), no_password=False)
+        for name in sorted(name for kind, name in world.gone if kind == "user"):
+            right, some = passwords.get(name.rpartition("@")[2]), sorted(editable)[:1]
+            if right and (everyone or some):  # its permissions are still there
+                did = f"{self.passwords.create(name.rpartition('@')[2], name)}"
+                did, needs, only = (
+                    (did, [everyone], None) if everyone else into(f"{did} in", some)
+                )
+                after = with_groups(name, () if everyone else some)
+                yield self.next(state, did, *needs, right, only=only, world=after, who=name,
+                                no_password=False)
 
-        strong = self.users.union(*(world.groups[name] for name in self.strong), {"root@pam"})
+        users = self.users - {name for kind, name in world.gone if kind == "user"}
+        strong = users.union(*(world.groups[name] for name in self.strong), {"root@pam"})
         others = [name for name in self.accounts if name not in strong and name != me]
         others = [name for name in others if over(name) and not switched_off(self.accounts[name])]
         if not passwords:  # it cannot create a user, but maybe put another one into a group
             strong.update(sorted(others)[:1])
+
+        def in_groups(name):
+            """This state and those after a change of the groups of a user, if that can matter."""
+            yield state
+            if name in (me, "root@pam") or not over(name):
+                return
+            # A group may hold it back. A new user can be in the same groups, but does not have
+            # the permissions of this one.
+            now, own = {n for n in useful if name in world.groups[n]}, name in self.users
+            joins = self.mixes(world, useful - now, name) if own or not passwords else ()
+            for chosen in joins:
+                did, needs, only = into(f"add {name} to", chosen)
+                after = with_groups(name, chosen)
+                yield self.next(state, did, over(name), *needs, only=only, world=after)
+            joins = self.mixes(world, useful, name) if own or not passwords else ()
+            for chosen in [(), *joins]:
+                if moved(name, chosen):
+                    did, needs, only, after = moved(name, chosen)
+                    yield self.next(state, did, *needs, only=only, world=after)
+
         for name in sorted(strong):  # the list of users may leave some of them out
             right, realm = over(name), name.rpartition("@")[2]
             if not right or (name == me and not token):
                 continue
             off = switched_off(self.accounts.get(name, {}))
-            befores = [state]
-            if name not in (me, "root@pam") and moved(name, ()):  # a group may hold it back
-                did, needs, after = moved(name, ())
-                befores.append(self.next(state, did, *needs, world=after))
-            joins = name not in (me, "root@pam") and not passwords
-            for chosen in self.mixes(world, useful, name) if joins else ():
-                needs = [right, *(editable[group] for group in chosen)]
-                did = f"add {name} to {named('group', chosen)}"
-                befores.append(self.next(state, did, *needs, world=with_groups(name, chosen)))
-            for before in befores:
+            for before in in_groups(name):
                 if self.refused is not True or self.older:
                     known = self.before if self.refused is not True else None
                     if self.refused is not False and self.older:
@@ -1459,6 +1619,10 @@ class Climb:
                     did = f"make an API token for {name}"
                     only = also(off, known)
                     yield self.next(before, did, right, only=only, who=name, no_password=True)
+                if gifts and self.refused is not False and name != "root@pam":
+                    limited = f"{name}!new-{random.randrange(10**9)}"  # this one is not refused
+                    did = f"make a limited API token for {name}"
+                    yield self.next(before, did, right, only=off, who=limited, no_password=True)
                 if realm in passwords and not state.no_password and name != "root@pam":
                     (did, only), needs = self.passwords.new(name, off), [right, passwords[realm]]
                     yield self.next(before, did, *needs, only=only, who=name, no_password=False)
@@ -1470,26 +1634,67 @@ class Climb:
             whole = "Permissions.Modify" in world.privs(name, "/")  # it does not need to
             return not whole and any(changes & world.privs(name, path).keys() for path in paths)
 
+        by_realm, joins = self.passwords.joins(rights, self.strong)
+        joins = joins if self.release >= (8, 4) else {}
+
+        def said(name, realm):
+            """In which groups an OpenID provider can put this user, in words. It can add some,
+            and the realm can have the setting that takes the user out of all others before.
+            """
+            yield "", with_groups(name, ())
+            can_join = joins.get(realm, set())
+            now = {group for group in self.strong if name in world.groups[group]}
+            for chosen in self.mixes(world, can_join - now, name):
+                yield f" that puts {name} into {named('group', chosen)}", with_groups(name, chosen)
+            if now and self.release >= (8, 4):
+                yield f" that takes {name} out of all groups", with_groups(name, (), True)
+                for chosen in self.mixes(world, can_join, name):
+                    if now - set(chosen):
+                        words = f" that puts {name} only into {named('group', chosen)}"
+                        yield words, with_groups(name, chosen, True)
+
         outside = self.passwords.elsewhere(rights)
+        if passwords and not state.no_password or self.refused is not True or self.older:
+            self.blind |= world.unseen & set(editable)
+        if outside:
+            self.blind |= world.unseen
         for name in sorted(self.users.union(*(world.groups[name] for name in self.strong))):
             right, off = over(name), switched_off(self.accounts.get(name, {}))
             realm = name.rpartition("@")[2]
-            if realm in outside and (right or not off):
+            if realm in outside and ("user", name) in world.gone:
+                for words, after in said(name, realm):
+                    did = f"{self.passwords.sends(realm, 'openid')}{words}"
+                    yield self.next(
+                        state, f"{did}, let it create {name} again and log in as this user",
+                        outside[realm], world=after, who=name, no_password=True,
+                    )
+            elif realm in outside and (right or not off):
                 removes = right and not state.no_password
-                tries = self.passwords.by_server(name, off, right, removes, asks(name))
-                for did, only, none in tries:
+                tries = list(self.passwords.by_server(name, off, right, removes, asks(name)))
+                just_groups = not tries[0][2]
+                if just_groups:  # OpenID is only better here if the groups change with the login
+                    tries.append((self.passwords.sends(realm, "openid"), tries[0][1], True))
+                for (did, only, none), before in itertools.product(tries, in_groups(name)):
                     needs = [outside[realm], *([right] if off or "remove " in did else [])]
-                    yield self.next(state, did, *needs, only=only, who=name, no_password=none)
+                    there = [("", before.world)]
+                    for words, after in said(name, realm) if none and before is state else there:
+                        if words or not (none and just_groups):
+                            yield self.next(before, f"{did}{words} and log in as {name}", *needs,
+                                            only=only, world=after, who=name, no_password=none)
 
-        right, joins = self.passwords.joins(rights, self.strong)
-        for realm, names in sorted(joins.items()) if self.release >= (8, 4) else ():
+        if gifts and outside and not joins:
+            joins = {min(outside): set()}
+        for realm, names in sorted(joins.items()):
             did = self.passwords.sends(realm, "openid")
             new = f"new-{random.randrange(10**9)}@{realm}"
-            for chosen in self.mixes(world, names):
+            for chosen in [*self.mixes(world, names), *([()] if gifts else [])]:
+                lost = [name for name in chosen if ("group", name) in world.gone]
+                again = f", let it create {named('group', lost)} again" if lost else ""
+                where = f" in {named('group', chosen)}" if chosen else ""
                 yield self.next(
                     state,
-                    f"{did} and log in as a new user in {named('group', chosen)}",
-                    right,
+                    f"{did}{again} and log in as a new user{where}",
+                    outside.get(realm) or by_realm,
                     world=with_groups(new, chosen),
                     who=new,
                     no_password=True,
@@ -1589,7 +1794,8 @@ class Climb:
                     seen.append((new, then))
                     known.append((look(then), new.world.acl))
                     if ("/", "Permissions.Modify") in then:
-                        full.append(new)
+                        if new.only not in {state.only for state in full}:
+                            full.append(new)
                         if not new.only:
                             return True
                         continue
@@ -1673,7 +1879,7 @@ class Nodes:
             # A storage may be slow on a node that is fine. 595 means that the node which was
             # asked could not connect to this one.
             slow = path.startswith(("/storage", "/vzdump")) or path.endswith("/agent/info")
-            slow = slow and getattr(error, "status", 0) != 595
+            slow = slow and error.status != 595
             if too_late(error) and not slow:
                 self.silent[node] = error
             raise
@@ -2244,7 +2450,7 @@ class Guests:
         self.zones = self.find_zones()
         try:
             self.replicated = {str(job["guest"]) for job in api.get("/cluster/replication")}
-        except Refused:
+        except (Refused, NoAnswer):
             self.replicated = None
         # A new guest gets the rights of /vms, and those of the pool that it is made in.
         others = rights.below("/vms")
@@ -2257,7 +2463,7 @@ class Guests:
             listed = {f"/pool/{pool['poolid']}" for pool in api.get("/pools")}
             # The list has every pool that it may see, so an entry for another one is a mistake.
             pools = listed | {path for path in pools if "Pool.Audit" not in asker.ask(path)}
-        except Refused as error:
+        except (Refused, NoAnswer) as error:
             if error.status != 403:
                 self.old_pools = {path[len("/pool/") :] for path in pools}
                 self.notes.append(f"the pools could not be read: {error}")
@@ -2326,7 +2532,7 @@ class Guests:
             nets = []
             try:
                 nets = self.api.get("/cluster/sdn/vnets", **when)
-            except Refused as error:
+            except (Refused, NoAnswer) as error:
                 if error.status != 501:  # version 8 can be without any of this
                     failed.append(len(lists))
                     why = f"the networks of the zones could not be read: {error}"
@@ -3408,7 +3614,7 @@ class Guests:
         """Why no new guest can have this number, or None. Every account may ask that."""
         try:
             self.api.get("/cluster/nextid", vmid=number)
-        except Refused as error:
+        except (Refused, NoAnswer) as error:
             if error.status != 400:  # this says nothing about the number
                 self.unclear.add(int(number))
                 note = f"the server did not say which numbers belong to a guest: {error}"
@@ -4227,6 +4433,7 @@ def climb(api, user, rights, version, older):
     changes = changes or any(held(rights.ask(path), "User.Modify") for path in paths)
     changes = changes or held(rights.ask("/access/realm"), "Realm.Allocate")
     own = any(delegates(path, mine) for path, mine in rights.entries.items())
+    own = own or "Group.Allocate" in rights.ask(top)  # it can delete one that holds it back
     if not changes and not (rights.world and (own or any(rights.stays.values()))):
         return [], [], []
     if rights.world is None:
@@ -4237,11 +4444,15 @@ def climb(api, user, rights, version, older):
     for path in rights.world.paths():
         if Rights.MEMBER.fullmatch(path):
             rights.world.check(user, path, rights.ask(path))
-    full, found, more = Climb(api, user, rights.world, version, older).find()
+    search = Climb(api, user, rights.world, version, older)
+    full, found, more = search.find()
     ways = [Climb.told(state) for state in full]
     for step in ways:
         step["how"] += ", which gives it every right"
     unknown = [TOO_MANY] if more or len(found) > RESULTS else []
+    if search.blind & search.strong:
+        some = named("group", search.blind & search.strong)
+        unknown.append(f"it may not see who is in {some}, and could log in as one of these users")
     if rights.world.open_token:
         unknown.append("it may not see if this token has limits, and takes it for one that has")
     for step in ways:
@@ -4263,6 +4474,44 @@ def held_back(rights):
             )
 
 
+def left_over(api, rights):
+    """What it cannot rule out: a user is gone, but the permissions of that user are not."""
+    top, world = "/access/groups", rights.world
+    if world is None or {"User.Modify", "Sys.Audit"} & rights.ask(top):  # then it sees all users
+        return
+    # A new user has to be in a group that is there.
+    makes = held(rights.ask(top), "Group.Allocate")
+    groups = [
+        name
+        for name in sorted(world.groups)
+        if held(rights.ask(f"{top}/{name}"), "User.Modify")
+        and (makes or ("group", name) not in world.gone)
+    ]
+    groups.sort(key=lambda name: bool(world.if_there([name])))
+    if not groups:
+        return
+    seen = {account["userid"] for account in api.get("/access/users", full=1)}
+    realms = {
+        realm
+        for realm, kind in Passwords(api).kinds.items()
+        if kind == "pve" and held(rights.ask(f"/access/realm/{realm}"), "Realm.AllocateUser")
+    }
+    names = sorted({
+        name
+        for here in world.acl.values()
+        for kind, name in here
+        if kind == "user" and name.rpartition("@")[2] in realms and name not in seen
+    })
+    if names:
+        more = f" and {len(names) - SHOWN} more" if names[SHOWN:] else ""
+        only = world.if_there(groups[:1])
+        yield (
+            f"it may not see if these users still exist: {', '.join(names[:SHOWN])}{more}. If one "
+            f"does not, it can create that user again{f' ({only})' if only else ''}, who then has "
+            "the permissions from before"
+        )
+
+
 def gains(rights, later, storages, before):
     """What the account gets rights on after some changes, but cannot list yet, in words.
 
@@ -4275,6 +4524,12 @@ def gains(rights, later, storages, before):
         found = re.fullmatch(r"/vms/(\d+)", path)
         return not found or not before.is_free(int(found[1]))
 
+    denied = [
+        f"pool {name}" if name else "pools that it does not see"
+        for name in rights.world.hidden(rights.who)
+        if later.world.is_denied(later.who, name)
+    ]
+    but = f" except what is in {' and '.join(denied)}" if denied else ""
     pools = {path for path in later.entries if path.startswith("/pool/")}
     hidden = {path for path in pools if path[len("/pool/") :] not in rights.world.names}
     for path, words, names, listing in (
@@ -4287,7 +4542,7 @@ def gains(rights, later, storages, before):
         ask = Rights.ask if path in hidden else Rights.below
         old, new = ask(rights, path), ask(later, path)
         if not old & listing and any(name.startswith(names) for name in new - old):
-            yield words
+            yield words if path in hidden else words + but
             continue
         single = (f"{path}/", "guest" if path == "/vms" else "storage")
         for path in sorted(later.entries) if path not in hidden else ():
@@ -4427,6 +4682,7 @@ def examine(api, user):
             unknown = []  # maybe says it already
         ways += found if not ways else [step for step in found if "only" not in step]
     notes += held_back(rights)
+    notes += left_over(api, rights) if not is_sure(ways) else []
     storages = read_storages(nodes, rights, notes)
     hidden_storages(rights, storages, notes)
     finder = Guests(api, nodes, rights, storages, notes)
