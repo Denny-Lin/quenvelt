@@ -8290,6 +8290,25 @@ class Disks(unittest.TestCase):
         self.assertNotIn(disk, found[1])
         self.assertTrue(found[1])
 
+    def test_disks_of_a_guest_that_it_can_give_itself(self):
+        """Permissions.Modify is enough on both guests, it can give itself the right to disks."""
+        listed = {self.LISTED: [{"vmid": 100, "content": "images", "volid": "disks:vm-100-disk-1"}]}
+        disk = "VM.Config.Disk"
+        start = "start its disk as the new guest 100 and open that"  # nobody has this number now
+        attach = "attach its disk to guest 101 and open it there"
+        for owner, helper, want in (
+            (ADMIN, ADMIN, start), (disk, ADMIN, attach), (ADMIN, disk, start),
+            ("VM.Audit", ADMIN, None), (ADMIN, "VM.Audit", start), (disk, "VM.Audit", None),
+        ):
+            mine = [helper, "VM.Audit", "VM.PowerMgmt", AGENT_RIGHT]
+            report = self.examine(
+                {"/vms/100": [owner], "/vms/101": mine, "/storage/disks": [AUDIT]},
+                **{**listed, "/cluster/resources": [guest(101)], "/cluster/nextid": "100",
+                   "/nodes/one/qemu/101/config": {"agent": 1, "ostype": "l26"}})
+            found = [entry["ways"] for entry in report["guests"] if entry["id"] == 100]
+            told = how(found[0]) if found else []
+            self.assertEqual(told, [want] if want else [], (owner, helper))
+
     def test_a_small_disk(self):
         """It may only have the settings of the firmware, but nobody says so."""
         new = ["VM.Allocate", "VM.Config.Disk", "VM.PowerMgmt", "VM.Console"]

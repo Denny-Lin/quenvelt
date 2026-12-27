@@ -4625,7 +4625,7 @@ class Guests:
                     if re.fullmatch(VOLUME, setting):
                         used.add((volume_in(value), guest["node"]))
         volumes = {volume for volume, _ in used}
-        changes = any("VM.Config.Disk" in privs for privs in self.rights.entries.values())
+        changes = any(held(privs, "VM.Config.Disk") for privs in self.rights.entries.values())
         for name, storage in sorted(self.storages.items()):
             if not storage["content"] & {"images", "rootdir", "vm-vol", "ct-vol"}:
                 continue
