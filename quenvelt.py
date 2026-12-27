@@ -33,6 +33,12 @@ MIGRATION_NEEDS_MORE = {"qemu": (9, 2, 29), "lxc": (9, 2, 31)}  # see migrate_wa
 START_COMMAND = (9, 1, 12)  # pve-container 6.0.15
 # qemu-server 9.0.25 and pve-container 6.0.14
 CARD_WITHOUT_BRIDGE = {"qemu": (9, 0, 12), "lxc": (9, 1, 12)}
+# Settings that not even a token of root@pam may change.
+ONLY_ROOT_SETS = {
+    "qemu": r"affinity|amd-sev|arch|args|hookscript|(keep)?hugepages|intel-tdx|ivshmem"
+    r"|parallel\d+|spice_enhancements",
+    "lxc": r"hookscript|dev\d+",
+}
 # What opens a copy. Who holds Permissions.Modify on it can give itself all of this.
 GUEST_RIGHTS = {
     AGENT + "Unrestricted",
@@ -172,7 +178,8 @@ class Api:
                 self.connection.close()
                 self.connection = None
                 # The server closes idle connections, so an old one gets a second try.
-                if fresh or attempt == 2 or isinstance(error, TimeoutError):
+                # Before Python 3.10, a timeout of the socket is not a TimeoutError.
+                if fresh or attempt == 2 or isinstance(error, (TimeoutError, socket.timeout)):
                     raise self._no_answer(error) from None
         if answer.status != 200:
             raise Refused(answer.status, answer.reason, text.decode("utf-8", "replace"))
@@ -411,10 +418,12 @@ def full_control(api, user, rights, version):
 
     def gain(account, names, path="/"):
         """The roles that such an account has to change to get every right on a path, or None."""
-        sides = [("user", account, names)]
+        # The account root@pam has every right without any entry.
+        sides = [("user", account, names)] if account != "root@pam" else []
         if limited and account == me:  # it can do what both the token and its user can do
             sides.append(("token", user, ()))
-        both = set.intersection(*(privs_on("/access", *side) for side in sides))
+        both = [privs_on("/access", *side) for side in sides]
+        both = set.intersection(*both) if both else set()
         changes, fill = editor or held(both, "Sys.Modify"), []
         for side in sides:
             found = roles_on(path, *side)
@@ -1130,17 +1139,16 @@ class Guests:
         """Where a copy can go: words, the place, the rights there, and what it takes."""
         return [(f"as {place}", place, *more, False) for place, *more in self.places]
 
-    def copy_ways(self, guest, config, sources, places, replace=False):
+    def copy_ways(self, guest, config, sources, places, replace=False, before=frozenset()):
         """Copy the guest to one of these places, where the account then opens the copy.
 
         With replace, this is not a new guest but one that is there already, maybe the guest
-        "itself".
+        "itself". On that one, the rights that it has before count for the restore as well.
         """
-        home, kind, current = guest.get("node"), guest["type"], config
-        if guest.get("template"):
-            sources = sorted(sources, key=lambda source: source.restored)  # to clone it is easier
-        if any(left_out(config or {})):  # and a clone has everything
-            sources = sorted(sources, key=lambda source: source.restored or bool(source.only))
+        home, kind, current, copies = guest.get("node"), guest["type"], config, []
+        if guest.get("template") or any(left_out(config or {})):
+            # To clone a template is easier, and a clone has all disks.
+            sources = sorted(sources, key=lambda source: source.restored)
         for how, needs, only, nodes, restored, storage in sources:
             disks = ("rootdir", "ct-vol") if kind == "lxc" else ("images", "vm-vol")
             targets = {node: storage_for(self.storages, node, *disks) for node in nodes}
@@ -1186,7 +1194,9 @@ class Guests:
                 target = targets[node]
                 for words, place, rights, right, known, stop in places(node):
                     first = [*right, *extra, *(["VM.PowerMgmt"] if stop else [])]
-                    found = self.open_copy(rights, first, config, node, kind, restored, new[node])
+                    found = self.open_copy(
+                        rights, first, config, node, kind, restored, new[node], before
+                    )
                     if found:
                         inside, more, condition = found
                         if turned and self.version >= (9,) and not {
@@ -1195,12 +1205,19 @@ class Guests:
                         } & rights:
                             known = also(known, "with qemu-server 9.2.25 or later")
                         condition = also(known, condition, UNREAD if config is None else None)
-                        needs = [*needs, target, *devices, *more, f"{', '.join(inside)} on {place}"]
-                        how = f"{how} {words} and {last}"
-                        return [way(how, *needs, only=also(only, condition))]
-        return []
+                        inside = f"{', '.join(inside)} on {place}"
+                        copies.append(
+                            way(
+                                f"{how} {words} and {last}",
+                                *[*needs, target, *devices, *more, inside],
+                                only=also(only, condition),
+                            )
+                        )
+                        if "only" not in copies[-1]:
+                            return copies[-1:]
+        return best(copies)
 
-    def open_copy(self, rights, first, config, node, kind, restored, new=None):
+    def open_copy(self, rights, first, config, node, kind, restored, new=None, before=frozenset()):
         """The privileges on the copy that make and open it, other rights, and a condition.
 
         new is the node again, if the guest was not there before.
@@ -1213,14 +1230,14 @@ class Guests:
         restarts = "VM.PowerMgmt" in rights
         if starts:
             rights = rights | {"VM.PowerMgmt"}
-        network = self.reach(config, rights, restored, kind, new)
+        network = self.reach(config, rights | before, restored, kind, new)
         if network is None:
             return None
         more, change, unsure = network
-        inside = [*first, "VM.PowerMgmt", *change]
+        settings = [*first, *change]  # what it needs while it makes the copy
         if kind == "lxc":
             if has_folder(config or {}):
-                inside.append("VM.Config.Disk")  # to leave out the folders of the node
+                settings.append("VM.Config.Disk")  # to leave out the folders of the node
             found = container_ways(rights, config, self.version)
             if not found and restored and self.version >= (9,) and takes_password(config or {}):
                 if "VM.Console" in rights:
@@ -1235,14 +1252,19 @@ class Guests:
         if not found:
             return None
         step = min(found, key=lambda step: "only" in step)  # best without a condition
-        inside += [need for need in step["needs"] if " on " not in need]
+        opens = ["VM.PowerMgmt", *(need for need in step["needs"] if " on " not in need)]
         if starts and DRIVES not in step["needs"]:
-            inside = [need for need in inside if need != "VM.PowerMgmt"]
+            opens = [need for need in opens if need != "VM.PowerMgmt"]
+        if kind == "lxc" and self.version >= CARD_WITHOUT_BRIDGE[kind]:
+            opens += change  # a container only starts without the card that has no bridge
         more = more + [need for need in step["needs"] if " on " in need]
-        if not rights.issuperset(inside):
+        if not rights.issuperset(opens) or not (rights | before).issuperset(settings):
             return None
+        inside = dict.fromkeys([*first, "VM.PowerMgmt", *settings, *opens])
+        inside = [need for need in inside if need in rights & {*settings, *opens}]
+        more += [need for need in settings if need not in rights]
         only = also(unsure, step.get("only"))
-        return ["Permissions.Modify"] if every else list(dict.fromkeys(inside)), more, only
+        return ["Permissions.Modify"] if every else inside, more, only
 
     def new_password(self):
         """The condition for a restore that sets a new root password in a container.
@@ -1317,6 +1339,7 @@ class Guests:
                 before.append("VM.PowerMgmt")
             else:
                 known = also(known, "once somebody stops it")
+        old = mine
         if home:  # it loses the rights of the pool where it is now
             mine = mine & self.rights.below("/vms")
         pools = [
@@ -1347,7 +1370,7 @@ class Guests:
             source = source._replace(
                 needs=[*before, *needs], only=also(only, known), nodes=nodes & {node}
             )
-            found += self.copy_ways(guest, config, [source], lambda node: places, "itself")
+            found += self.copy_ways(guest, config, [source], lambda node: places, "itself", old)
         return best(found)
 
     def migrate_ways(self, guest, config, mine):
@@ -1360,9 +1383,16 @@ class Guests:
         needs, more, only = ["VM.Migrate"], [], None
         for name, value in config.items():
             value = str(value)
-            if re.fullmatch(r"(usb|hostpci|virtiofs|serial|parallel)\d+", name):
+            if re.fullmatch(r"(usb|hostpci|virtiofs|serial)\d+", name):
                 if not re.match("socket|(host=)?spice", value):
                     return []
+            # The other side only takes what a token may set there.
+            if re.fullmatch(ONLY_ROOT_SETS[kind], name):
+                return []
+            if name == "features" and (
+                not is_on(config.get("unprivileged")) or re.search(r"(^|,)(?!nesting=)", value)
+            ):
+                return []
             if re.fullmatch(r"(mp|unused|scsi|sata|ide|virtio)\d+|rootfs", name):
                 # A clone that shares its disk with a template has the name of both.
                 if re.match(r"(volume=|file=)?(/|cdrom(,|$))|.*base(vol)?-\d+-[^/,]+/", value):
@@ -1400,6 +1430,7 @@ class Guests:
         pools = [(f"/pool/{name}", name, there) for name, there in self.pools.items()]
         if self.new_pool:
             pools.append(("/pool", None, self.new_pool))
+        moves = []
         for path, name, there in pools:
             needed = [*needs, held(there, "Pool.Allocate", path)]
             if (name and name == home) or None in needed:
@@ -1412,8 +1443,10 @@ class Guests:
                     needed.append(f"{need} on {path}" if need in there - mine else need)
                 pool = f"the pool {name}" if name else "a new pool"
                 how = f"move it into {pool} and {step['how']}"
-                return [way(how, *needed, only=also(only, step.get("only")))]
-        return []
+                moves.append(way(how, *needed, only=also(only, step.get("only"))))
+                if "only" not in moves[-1]:
+                    break
+        return best(moves)
 
     def ways(self, guest, config, mine, moved=False):
         ways = []
@@ -1427,7 +1460,9 @@ class Guests:
                 ("container", container_ways(mine, None, self.version)),
             ):
                 for step in found:
-                    step["only"] = also(f"if it is a {name}", step.get("only"))
+                    later = "VM.PowerMgmt" in step["needs"] or LATER in step.get("only", "")
+                    what = f"a {name} and no template" if later else f"a {name} that runs"
+                    step["only"] = also(f"if it is {what}", step.get("only"))
                     ways.append(step)
             return ways
         # A template never runs, but it can be cloned. Of a deleted guest, only backups are left.
@@ -1454,7 +1489,7 @@ class Guests:
         saved = config if guest["visible"] else guest.get("saved")
         sources = list(self.sources(guest, saved, mine))
         copies = self.copy_ways(guest, saved, sources, self.new_guests)
-        ways += copies or self.migrate_ways(guest, config, mine)
+        ways += best(copies + self.migrate_ways(guest, config, mine))
 
         def others(node):
             """Guests that it controls, which a backup can replace."""

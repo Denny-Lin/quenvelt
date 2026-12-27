@@ -136,7 +136,7 @@ the answer can be `MAYBE`, with the names of the groups and users that it can ta
 | give a container another start command, which runs as root | `VM.Config.Options` and `VM.PowerMgmt`, on Proxmox VE 9 since pve-container 6.0.15 |
 | move the guest into a pool where the account may do more | `VM.Allocate` on the guest, and `Pool.Allocate` on this pool and on the one that the guest is in. With `Pool.Allocate` on `/pool` it can make a new pool for this |
 | restore a container over itself with a new root password | `VM.Backup` or `VM.Allocate`, `VM.PowerMgmt` and `VM.Console`, only on Proxmox VE 9. Without `VM.Console` it can set an SSH key instead, if the container keeps its network. This deletes its snapshots and everything that is not in the backup |
-| migrate the guest to a Proxmox VE that you control | `VM.Migrate`, and `VM.Config.CDROM` to take out a CD first. On Proxmox VE 9 also `VM.Audit` and `VM.Config.Disk`, since qemu-server 9.2.13 and pve-container 6.1.15, and `VM.Config.Cloudinit` if cloud-init sets a password. Not for templates and their linked clones, and not for guests that have snapshots, replication, high availability, or devices or folders of the node |
+| migrate the guest to a Proxmox VE that you control | `VM.Migrate`, and `VM.Config.CDROM` to take out a CD first. On Proxmox VE 9 also `VM.Audit` and `VM.Config.Disk`, since qemu-server 9.2.13 and pve-container 6.1.15, and `VM.Config.Cloudinit` if cloud-init sets a password. Not for templates and their linked clones, and not for guests that have snapshots, replication, high availability, devices or folders of the node, or settings that only root may change, such as `args`, a hook script, or a feature of a container other than nesting |
 | copy the guest and open the copy | `VM.Clone`, or `VM.Backup`, on the guest |
 | open an existing backup as a new guest, also of a guest that is deleted | `VM.Backup` on the old guest, or `Datastore.Allocate` on the storage with the backup |
 | restore a backup over another guest that the account controls, whose data is then lost | the same, and `VM.Allocate` or `VM.Backup` on that guest |
@@ -161,7 +161,8 @@ The last four and a restore of a container over itself also need:
   virtual machine, `Datastore.AllocateSpace` on the storage that is set for its memory, and
   `Sys.Console` on `/` if it uses the CD drive of the node
 - `SDN.Use` on every network of the guest. With `VM.Config.Network` on the copy, a restore can
-  also leave the network out, or on Proxmox VE 8 use another one
+  also leave the network out, or on Proxmox VE 8 use another one. For a virtual
+  machine that it restores over itself, this right on the old guest is enough
 - for a new guest, `VM.Allocate` and whatever opens it, on `/vms` or in a pool. `VM.PowerMgmt` to
   start it, but not for a restore on Proxmox VE 8, unless the copy then needs another CD or a
   cloud-init drive. The backup of a template of a container becomes a template again, so this also
@@ -253,6 +254,7 @@ again.
   of a node to a guest.
 - That an account with a `Sys.Modify` on `/` that is not propagated can use the monitor of a virtual
   machine, if it has `Sys.Audit` on the guest, or `VM.Monitor` on Proxmox VE 8.
+- That a mapped device of a guest is missing on another node. A copy cannot start there.
 - That a template can be turned back into a normal guest and started. It only looks for copies.
 - Copying the disk of a virtual machine into another one. This only takes `VM.Clone` on the first
   one, `VM.Config.Disk` on the second one, and `Datastore.AllocateSpace` on a storage.
