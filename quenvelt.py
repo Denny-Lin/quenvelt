@@ -2340,6 +2340,7 @@ def withdrawn(config, later):
     For a virtual machine, this takes any right to change settings, whatever the change is. But
     drives, networks and devices need more, and who has that can also set them again.
     """
+    # Known gap: on real servers, some results for this did not match. Not solved yet.
     own = rf"{VOLUME}|(net|serial|parallel|usb|hostpci|rng|virtiofs)\d+|tags"
     names = [
         name
@@ -2562,6 +2563,15 @@ def no_folder(config, newer):
     return wrong
 
 
+def without_repeats(places):
+    """Only the first of all places where the account has the same rights, as in many pools."""
+    found = {}
+    for place in places:
+        rights, during = frozenset(place.rights), frozenset(place.during)
+        found.setdefault((rights, during, tuple(place.needs), place.known, place.stop), place)
+    return list(found.values())
+
+
 def firsts(machines):
     """The first one of each kind on each node, as the others there are no better."""
     kinds = {(m.kind, m.node, m.users): m for m in reversed(machines)}
@@ -2667,6 +2677,7 @@ class Guests:
             add(unseen, None, "a new pool", "Pool.Allocate")
         elif self.other_pool is not None:
             add(unseen, None, "a pool", known=KNOWS_POOL)
+        self.places = without_repeats(self.places)
         self.unclear = set()  # the numbers for which the server did not say if there is a guest
         self.numbers = self.free_numbers()
 
@@ -3301,7 +3312,7 @@ class Guests:
                 continue  # so it does not have to read the backup
             found = []
             for candidate in self.candidates(guest, source, config):
-                found += self.copies(guest, candidate, targets, places, replace)
+                found += self.copies(guest, candidate, targets, places, replace, every)
                 if any("only" not in step for step in found) and not every:
                     return best(found)  # nothing can be better, so it reads no older backups
             copies += found
@@ -3348,8 +3359,11 @@ class Guests:
             verb = "were" if more > 1 else "was"
             doubt(guest, f"{what} in storage {source.storage} {verb} not read")
 
-    def copies(self, guest, candidate, targets, places, replace):
-        """The ways to put a copy with these settings somewhere, up to the first sure one."""
+    def copies(self, guest, candidate, targets, places, replace, every):
+        """The ways to put a copy with these settings somewhere, up to the first sure one.
+
+        With every, this goes on, as the account can have other rights in the next place.
+        """
         (how, needs, only, nodes, restored, *_), config, template = candidate
         home, kind, copies = guest.get("node"), guest["type"], []
         missing = list(left_out(config or {}))
@@ -3418,7 +3432,7 @@ class Guests:
                         *(name, kind, node, [*inside, held(place.rights, "VM.Config.Disk")]),
                         *(needed, known, users, place.rights, config),
                     )
-                if "only" not in copies[-1]:
+                if "only" not in copies[-1] and not every:
                     return copies[-1:]
         return copies
 
@@ -3594,6 +3608,7 @@ class Guests:
             pool for pool in pools
             if any(name.startswith(("VM.", "Permissions.")) for name in pool.during - mine)
         ]
+        pools = without_repeats(pools)
         found = []
         for source in self.of_itself(guest, sources):
             end = self.lost_by(guest, settings, source)
@@ -3718,7 +3733,6 @@ class Guests:
 
     def move_ways(self, guest, config, mine):
         """Move the guest into a pool where the account may do more."""
-        # Known gap: this tries every pool one by one, which is slow if there are many.
         right, home = held(mine, "VM.Allocate"), guest.get("pool")
         if not right or guest.get("status") == "deleted":
             return []
@@ -3730,12 +3744,16 @@ class Guests:
         pools = [(f"/pool/{name}", name, there) for name, there in self.pools.items()]
         if self.new_pool:
             pools.append(("/pool", None, self.new_pool))
-        moves = []
+        moves, tried = [], set()
         for path, name, there in pools:
             needed = [*needs, held(there, "Pool.Allocate", path)]
             if (name and name == home) or None in needed:
                 continue
             after = self.rights.in_pool(there, name, guest)
+            same = frozenset(after), frozenset(there), self.old_pool(name)
+            if same in tried:
+                continue  # another pool with the same rights gives the same answer
+            tried.add(same)
             found = self.ways(guest, config, after, moved=True)
             found = [step for step in found if not step.get("reads")]
             if found:
@@ -5094,7 +5112,10 @@ def climb(api, user, rights, version, older):
     changes = changes or any(held(rights.ask(path), "User.Modify") for path in paths)
     changes = changes or held(rights.ask("/access/realm"), "Realm.Allocate")
     own = any(delegates(path, mine) for path, mine in rights.entries.items())
-    own = own or "Group.Allocate" in rights.ask(top)  # it can delete one that holds it back
+    removes = "Group.Allocate" in rights.ask(top)  # it can delete one that holds it back
+    own = own or removes
+    if removes and not changes and rights.world is None:
+        return [], [], ["it may add and remove groups, but not see who has which rights"]
     if not changes and not (rights.world and (own or any(rights.stays.values()))):
         return [], [], []
     if rights.world is None:

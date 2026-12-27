@@ -3339,6 +3339,20 @@ class Guests(unittest.TestCase):
         found = self.move(["VM.Allocate"], [*pool, AGENT_RIGHT], **given)
         self.assertEqual(len(found), 1)
 
+    def test_many_pools(self):
+        """It looks at a guest once for all pools where it has the same rights."""
+        some = {"b": ["VM.Allocate", "Pool.Allocate"], "c": ["VM.Allocate", "Pool.Audit"]}
+
+        def place(name, rights, needs=("VM.Allocate",), known=None):
+            rights = frozenset(rights)
+            return quenvelt.Place(f"as {name}", name, rights, list(needs), known, False, rights)
+
+        places = [place("a", ["VM.Allocate"]), place("b1", some["b"]), place("c1", some["c"]),
+                  place("b2", some["b"][::-1]), place("b3", some["b"], known="if x"),
+                  place("c2", some["c"]), place("b4", some["b"], needs=("Pool.Allocate",))]
+        found = [place.name for place in quenvelt.without_repeats(places)]
+        self.assertEqual(found, ["a", "b1", "c1", "b3", "b4"])  # the first ones, in this order
+
     def test_a_pool_that_does_not_help(self):
         self.assertEqual(self.move(["VM.Allocate"], ["Pool.Allocate", "Pool.Audit"]), [])
 
@@ -5861,6 +5875,19 @@ class Roots(unittest.TestCase):
                 if fine and now is not config:
                     self.assertIn("if its storage can copy a snapshot", found[0]["only"])
 
+    def test_share_it_with_a_copy_in_a_pool(self):
+        """Any new guest lets it in, but only in the pool may it change what is in the way."""
+        config = {"ostype": "l26", "memory": 512, "numa": 1, "scsi0": "disks:vm-100-disk-0",
+                  "ide2": "disks:vm-100-cloudinit,media=cdrom", "hotplug": "memory"}
+        new = ["VM.Allocate", "VM.Config.Disk", "VM.PowerMgmt", "VM.Config.Cloudinit"]
+        for more, fine in ((["VM.Config.HWType"], True), ([], False)):
+            found = self.folder("VM.Clone", config=config, stores=[DISKS], new=new, rights={
+                "/storage/disks": SPACE, "/pool/lab": [*new, "Pool.Audit", *more],
+            }, **{"/pools": [{"poolid": "lab"}]})
+            self.assertEqual(len(found), int(fine))
+            if fine:
+                self.assertIn("VM.Config.HWType", " ".join(found[0]["needs"]))
+
     def test_which_folders_it_can_change(self):
         """A permission stays when somebody deletes what it is for."""
         share, sure = "/mapping/dir/share", "if it gets into guest 100"
@@ -7979,6 +8006,16 @@ class Changes(unittest.TestCase):
         text = quenvelt.show(report)
         self.assertIn("Guests it can take over: at least 7 of 60", text)
         self.assertIn("Backups it can delete: at least 0 of 0", text)
+
+    def test_groups_that_it_may_remove(self):
+        """One of these can hold it back, but it does not see the permissions of any."""
+        note = "it may add and remove groups, but not see who has which rights"
+        roles = {"Groups": ["Group.Allocate"], "Look": ["Sys.Audit"]}
+        groups = entry("bob@pve", "Groups", "/access/groups")
+        for more, want in (([], [note]), ([entry("bob@pve", "Look", "/access")], [])):
+            report = self.cluster(groups, who=more, roles=roles).examine()
+            self.assertEqual(report["unknown"], want)
+        self.assertEqual(self.cluster(who=[], roles=roles).examine()["unknown"], [])
 
     def test_many_notes(self):
         """Only the first few of those that say the same for another group."""
