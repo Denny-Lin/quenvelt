@@ -2512,10 +2512,98 @@ class Guests(unittest.TestCase):
             }
             privs = ["VM.Audit", "VM.Backup", "VM.Monitor", "VM.Config.Options"]
             report = quenvelt.examine(Fake(mine, {"/vms": privs}, answers=answers), "bob@pve")
+            # To restore it over itself, which starts it, costs nobody anything.
+            for entry in report["guests"]:
+                self.assertEqual(how(entry["ways"])[-1],
+                                 "back it up, restore it over itself and open that")
+            for number in numbers:  # but this is not possible here
+                answers[f"/nodes/one/qemu/{number}/config"] = {**config, "protection": number == 9}
+            with mock.patch.object(quenvelt.Guests, "start_ways", lambda *_: []):
+                report = quenvelt.examine(Fake(mine, {"/vms": privs}, answers=answers), "bob@pve")
             found = [how(entry["ways"])[-1] for entry in report["guests"]]
             self.assertIn("over guest 101", found[0])
             for other in found[1:]:
                 self.assertIn("over guest 100", other)
+
+    def test_start_it_by_a_restore(self):
+        """Version 8 starts a restored guest, and does not ask for the right to do that."""
+        stopped, stores = {"guest": {"status": "stopped"}}, [BACKUPS, DISKS]
+        paths = {"/storage/bk": SPACE, "/storage/disks": SPACE}
+        want = "back it up, restore it over itself{} and open that"
+
+        def ways(*mine, config=None, kind="lxc", version="8.4.1", stores=stores, **more):
+            config = {"cmode": "shell", "ostype": "debian"} if config is None else config
+            given = {**stopped, "stores": stores, "version": version, "paths": paths, **more}
+            return [step for step in self.ways(mine, config, kind, **given)
+                    if "over itself" in step["how"]]
+
+        mine = ["VM.Backup", "VM.Console"]
+        found = ways(*mine)
+        self.assertEqual(how(found), [want.format("")])
+        self.assertNotIn("only", found[0])
+        self.assertEqual(found[0]["needs"], [
+            "VM.Backup", "Datastore.AllocateSpace on /storage/bk",
+            "Datastore.AllocateSpace on /storage/disks", "VM.Console on it"])
+        self.assertEqual(ways(*mine, version="9.3.1"), [])
+        self.assertEqual(ways(*mine, "VM.PowerMgmt"), [])  # it can just start it
+        self.assertEqual(ways("VM.Backup"), [])
+        self.assertEqual(ways("VM.Console"), [])
+        self.assertEqual(ways(*mine, guest={"status": "running"}), [])
+        self.assertEqual(ways(*mine, config={"cmode": "shell", "protection": 1}), [])
+        self.assertEqual(ways(*mine, stores=[BACKUPS]), [])
+        self.assertEqual(ways(*mine, stores=[DISKS]), [])
+        self.assertEqual(ways(*mine, guest={"status": "stopped", "template": 1}), [])
+        # Its network counts, and what the backup leaves out is lost.
+        net = {"cmode": "shell", "net0": "name=eth0,bridge=vmbr0"}
+        self.assertEqual(ways(*mine, config=net), [])
+        use = {**paths, "/sdn/zones/localnetwork/vmbr0": ["SDN.Use"]}
+        self.assertEqual(len(ways(*mine, config=net, paths=use)), 1)
+        found = ways(*mine, config={"cmode": "shell", "mp1": "disks:x,mp=/x", "parent": "a"})
+        self.assertEqual(how(found), [want.format(", which deletes mp1 and its snapshots,")])
+        # A virtual machine
+        found = ways("VM.Backup", "VM.Monitor", config={"agent": 1}, kind="qemu")
+        self.assertEqual(how(found), [want.format("")])
+        self.assertEqual(found[0]["only"], "if the agent runs in the guest and allows it")
+        self.assertEqual(ways("VM.Backup", "VM.Monitor", config={"agent": 0}, kind="qemu"), [])
+
+    def test_a_scheduled_backup(self):
+        """The job runs as root, so nobody asks for a right on the guest."""
+        new = ["VM.Allocate", "VM.PowerMgmt", "VM.Console"]
+        paths = {"/": ["Sys.Modify"], "/storage/bk": WHOLE_STORAGE, "/storage/disks": SPACE}
+        shell = {"cmode": "shell"}
+
+        def ways(*mine, config=shell, kind="lxc", new=new, paths=paths, **more):
+            given = {"stores": [BACKUPS, DISKS], "new": new, "paths": paths, **more}
+            return self.ways(mine, config, kind, **given)
+
+        for version in ("8.4.1", "9.3.1"):
+            for status in ("running", "stopped"):
+                found = ways(version=version, guest={"status": status})
+                self.assertEqual(how(found), [
+                    "back it up with a scheduled job, restore it as a new guest and open that"])
+                self.assertNotIn("only", found[0])
+                starts = "" if version < "9" else "VM.PowerMgmt, "  # version 8 does not ask
+                self.assertEqual(found[0]["needs"], [
+                    "Sys.Modify on /", "Datastore.Allocate on /storage/bk",
+                    "Datastore.AllocateSpace on /storage/disks",
+                    f"VM.Allocate, {starts}VM.Console on a new guest"])
+        # With the right on the guest, it can do that itself.
+        both = {**paths, "/storage/bk": [*WHOLE_STORAGE, *SPACE]}
+        self.assertEqual(how(ways("VM.Backup", paths=both)),
+                         ["back it up, restore it as a new guest and open that"])
+        self.assertIn("with a scheduled job", ways("VM.Backup")[0]["how"])  # no right for more
+        for missing in paths:
+            left = {path: mine for path, mine in paths.items() if path != missing}
+            self.assertEqual(ways(paths=left), [], missing)
+        self.assertEqual(ways(paths={**paths, "/storage/bk": [*SPACE, AUDIT]}), [])
+        self.assertEqual(ways(new=["VM.Allocate"]), [])
+        self.assertEqual(ways(config={"cmode": "tty"}, version="8.4.1"), [])
+        self.assertEqual(ways(stores=[{**BACKUPS, "content": "iso"}, DISKS]), [])
+        # The storage has to be on the node where the guest is.
+        two = {"/nodes": [{"node": "one"}, {"node": "two"}], "/nodes/two/network": [],
+               "/nodes/two/storage": [BACKUPS, DISKS], "/nodes/two/storage/bk/content?backup": []}
+        self.assertEqual(ways(stores=[DISKS], **two), [])
+        self.assertEqual(len(ways(**two)), 1)
 
     def test_settings_in_a_backup(self):
         text = "#a note\nboot: order=scsi0\nnet0: virtio=AA:BB,bridge=vmbr0\nlxc.idmap: u 0\n"
@@ -5418,6 +5506,27 @@ class Report(unittest.TestCase):
             self.assertEqual([needs for _, needs in others({path: [right]})[0]],
                              [[f"{right} on {path}"]])
             self.assertEqual(others({path: ["Sys.Audit"]})[0], [])
+        # Older versions let it set the password of a Linux account.
+        realm, how_ = "/access/realm/pam", "set the password of a Linux account of the node that"
+        for groups in ("/access/groups", "/access/groups/staff"):
+            rights = {realm: ["Realm.AllocateUser"], groups: ["User.Modify"]}
+            for version, only in (("8.4.1", None), (
+                    "9.3.1", "with libpve-access-control older than 9.2.4")):
+                given = {"/version": {"version": version},
+                         "/access/groups": [{"groupid": "staff", "users": ""}]}
+                found, text = others(rights, **given)
+                if version < "9" and groups == "/access/groups":  # a token for root@pam is better
+                    self.assertEqual(found, [])
+                    continue
+                self.assertEqual([needs for _, needs in found],
+                                 [[f"Realm.AllocateUser on {realm}", f"User.Modify on {groups}"]])
+                self.assertIn(how_, found[0][0])
+                self.assertEqual("9.2.4" in text, only is not None)
+            for path in rights:
+                self.assertEqual(others({path: rights[path]}, **given)[0], [])
+            listed = [{"Package": "libpve-access-control", "OldVersion": "9.2.4"}]
+            given["/nodes/one/apt/versions"] = listed
+            self.assertEqual(others({**rights, "/nodes/one": ["Sys.Audit"]}, **given)[0], [])
         # A right on something for all nodes is named once.
         self.assertEqual(others({"/sdn": ["SDN.Allocate"]}, ("one", "two"))[0],
                          [("change the networks of the cluster", ["SDN.Allocate on /sdn"])])

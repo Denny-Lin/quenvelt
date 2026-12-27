@@ -42,6 +42,7 @@ Rule = collections.namedtuple("Rule", "package version release")
 RESTORE_SETS_PASSWORD = Rule("pve-container", "6.1.16", (9, 2, 31))
 FOREIGN_TOKENS_REFUSED = Rule("libpve-access-control", "9.2.1", (9, 2, 31))
 OLD_PACKAGE = "libpve-access-control older than 9.2.1"
+NO_LINUX_PASSWORDS = Rule("libpve-access-control", "9.2.4", (10,))
 CLOUD_INIT_HAS_ITS_OWN_RIGHT = Rule("qemu-server", "9.2.11", (9, 2, 29))
 MIGRATION_NEEDS_MORE = {  # see migrate_ways
     "qemu": Rule("qemu-server", "9.2.13", (9, 2, 29)),
@@ -2053,10 +2054,19 @@ class Guests:
         """Where it can get a copy from."""
         node, template, status = guest.get("node"), guest.get("template"), guest.get("status")
         version = self.release(node)
+        direct = False
         if status != "deleted" and "VM.Backup" in mine:
             for storage, right in storages_for(self.storages, node, "backup"):
-                nodes = storage["nodes"] if storage["shared"] else {node}
+                nodes, direct = storage["nodes"] if storage["shared"] else {node}, True
                 yield Source("back it up, restore it", ["VM.Backup", right], None, nodes, True)
+        if status != "deleted" and not direct and "Sys.Modify" in self.rights.ask("/"):
+            # The jobs run as root, and nobody asks for a right on the guest.
+            for name, storage in sorted(self.storages.items()):
+                whole = held(storage["rights"], "Datastore.Allocate", f"/storage/{name}")
+                nodes = storage["nodes"] if storage["shared"] else storage["nodes"] & {node}
+                if whole and "backup" in storage["content"] and node in storage["nodes"]:
+                    how = "back it up with a scheduled job, restore it"
+                    yield Source(how, ["Sys.Modify on /", whole], None, nodes, True)
         for name, storage in sorted(self.storages.items()):
             # It gets to see only the backups that it may also restore.
             nodes = {item["node"] for item in self.backups_of(guest, storage)}
@@ -2411,13 +2421,8 @@ class Guests:
         # Nobody asks for a right on the backup of the same guest.
         found = []
         for source in [*sources, Source(RESTORE, [], KNOWS_BACKUP, {node}, True)]:
-            how, needs, only, nodes, *_ = source
-            lost = [] if how != RESTORE else ["everything newer than the backup"]
-            if guest["type"] == "lxc":
-                lost += left_out(settings)
-            if "parent" in settings:
-                lost.append("its snapshots")
-            end = f", which deletes {' and '.join(lost)}," if lost else ""
+            _, needs, only, nodes, *_ = source
+            end = self.lost_by(guest, settings, source)
             places = [
                 pool._replace(words=f"over itself in {pool.words}{end}") for pool in pools
             ]
@@ -2426,6 +2431,36 @@ class Guests:
             )
             found += self.copy_ways(guest, config, [source], lambda node: places, "itself")
         return best(found)
+
+    def start_ways(self, guest, config, sources, mine):
+        """Start a guest that is off, by restoring it over itself.
+
+        Version 8 can start it then, and does not ask for the right to do that.
+        """
+        node, settings = guest.get("node"), config or {}
+        if guest.get("template") or guest.get("status") != "stopped" or "VM.PowerMgmt" in mine:
+            return []
+        protected = is_on(settings.get("protection"))
+        if self.release(node) >= (9,) or "VM.Backup" not in mine or protected:
+            return []
+        found = []
+        for source in sources:
+            end = self.lost_by(guest, settings, source)
+            place = Place(f"over itself{end}", "it", mine, [], None, False, mine)
+            needs = ["VM.Backup", *source.needs]
+            source = source._replace(needs=needs, nodes=source.nodes & {node})
+            found += self.copy_ways(guest, config, [source], lambda node: [place], "itself")
+        return best(found)
+
+    @staticmethod
+    def lost_by(guest, settings, source):
+        """What a restore of the guest over itself deletes, for the text."""
+        lost = [] if source.how != RESTORE else ["everything newer than the backup"]
+        if guest["type"] == "lxc":
+            lost += left_out(settings)
+        if "parent" in settings:
+            lost.append("its snapshots")
+        return f", which deletes {' and '.join(lost)}," if lost else ""
 
     def migrate_ways(self, guest, config, mine):
         """Send the guest to another cluster, where the account may do everything."""
@@ -2600,6 +2635,7 @@ class Guests:
         for more in (
             lambda: self.move_ways(guest, config, mine),
             lambda: self.pool_ways(guest, saved, restores, mine),
+            lambda: self.start_ways(guest, config, restores, mine),
             lambda: self.copy_ways(guest, saved, restores, others, True),
             lambda: self.no_template(guest, config, mine, direct),
         ):
@@ -3556,6 +3592,14 @@ def other_rights(rights, nodes):
                 found[node] = right
         if found:
             ways.append(way(does.format(f"the node {', '.join(found)}"), *found.values()))
+    path, groups = "/access/realm/pam", "/access/groups"
+    right = held(rights.ask(path), "Realm.AllocateUser", path)
+    paths = [groups, *(path for path in rights.entries if path.startswith(f"{groups}/"))]
+    over = next(filter(None, (held(rights.ask(p), "User.Modify", p) for p in paths)), None)
+    version = nodes.release()
+    if right and over and version.has(NO_LINUX_PASSWORDS) is not True:
+        how = "set the password of a Linux account of the node that is no user of Proxmox yet"
+        ways.append(way(how, right, over, only=version.before(NO_LINUX_PASSWORDS)))
     return ways
 
 
