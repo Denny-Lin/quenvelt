@@ -2654,6 +2654,16 @@ def realm_of_others():
         done = c("PUT", "/access/domains/sso", issuer_url="http://127.0.0.1:3901", client_id="mine")
         same(f"realm: {what}: changes the OpenID provider", done[0], 200)
         same(f"realm: {what}: is sue", sue(), True)
+    # A second factor in Proxmox counts for the LDAP server, but not for OpenID.
+    keys = {name: base64.b32encode(os.urandom(20)).decode() for name in ("ann@corp", "sue@sso")}
+    for name, key in keys.items():
+        node(f"pvesh create /access/tfa/{name} --type totp --description lab --totp 'otpauth://totp/lab:x?secret={key}&digits=6&period=30&algorithm=SHA1&issuer=lab' --value {code_of(key)}")
+    r = look(*me)
+    only = {w["how"]: w.get("only") for w in r["full_control"]}
+    same("realm: with a factor of the user: claimed", [only.get(w, "missing") for w in want], ["if it gets past the second factor of this user", None])
+    same("realm: with a factor of the user: is not ann, but sue", (ann() is True, sue()), (False, True))
+    node("; ".join(f"for i in $(pvesh get /access/tfa/{name} --output-format json | python3 -c 'import json,sys; print(*[e[\"id\"] for e in json.load(sys.stdin)])'); do pvesh delete /access/tfa/{name}/$i; done" for name in keys))
+    same("realm: without it again: is ann", ann(), True)
     # The realm asks for a second factor
     print(node("pveum realm modify corp --tfa type=oath; pveum realm modify corp --port 3891"))
     r, c = look(*me), Client(*me)
@@ -2965,13 +2975,91 @@ def what_the_agent_allows():
     same("agent: guest 100 is up again", agent_up(100), True)
 
 
+def code_of(key):
+    """The code that an authenticator app shows now."""
+    mac = hmac.new(base64.b32decode(key), struct.pack(">Q", int(time.time()) // 30), hashlib.sha1).digest()
+    at = mac[-1] & 15
+    return f"{(struct.unpack('>I', mac[at:at + 4])[0] & 0x7FFFFFFF) % 10**6:06}"
+
+
+def with_code(user, password, key):
+    """Log in with a second factor. Returns a client, or what the server said."""
+    nobody = Client.__new__(Client)
+    nobody.user, nobody.head = user, {}
+    status, data = nobody("POST", "/access/ticket", username=user, password=password)
+    if status != 200:
+        return f"{status} {data}"[:150]
+    if not data.get("NeedTFA") and "!tfa!" not in data["ticket"]:
+        return "no second factor asked for"
+    status, data = nobody("POST", "/access/ticket", username=user, password="totp:" + code_of(key), tfa_challenge=data["ticket"])
+    if status != 200:
+        return f"{status} {data}"[:150]
+    nobody.head = {"Cookie": "PVEAuthCookie=" + urllib.parse.quote(data["ticket"], safe=""), "CSRFPreventionToken": data["CSRFPreventionToken"]}
+    return nobody
+
+
+def realm_with_second_factor():
+    """The realm pve asks for a second factor: give one to another user, and to a new one."""
+    node("pveum group add chiefs; pveum acl modify / --groups chiefs --roles Administrator", check=False)
+    chief = user("chief", groups="chiefs")
+    keys = [base64.b32encode(os.urandom(20)).decode() for _ in range(3)]
+    uri = "otpauth://totp/lab:chief?secret={}&digits=6&period=30&algorithm=SHA1&issuer=lab"
+    me = user("keys", ("/access/groups/chiefs", "PVEUserAdmin"), ("/access/realm/pve", "PVEUserAdmin"), ("/access", "PVEAuditor"))
+    c = Client(*me)
+    api = quenvelt.Api(HOST, PORT, True)
+    api.login(*me, None)
+
+    def claimed():
+        r = quenvelt.examine(api, me[0])
+        print("    claimed:", full(r), [w.get("only") for w in r["full_control"]])
+        return {w["how"]: w.get("only") for w in r["full_control"]}
+
+    node("pveum realm modify pve --tfa type=oath")
+    try:
+        found = claimed()
+        same("strict realm: a new user: claimed", any(how.startswith('create a new user with a second factor in the group "chiefs"') and not only for how, only in found.items()), True)
+        if NINE:
+            same("strict realm: another user: claimed", {how: only for how, only in found.items() if "chief@pve" in how}, {"add a second factor to chief@pve and set a new password for this user, who can do everything": None})
+        same("strict realm: sets a password", c("PUT", "/access/password", userid="chief@pve", password="set-by-keys", confirmation_password=me[1])[0], 200)
+        got = with_code("chief@pve", "set-by-keys", keys[0])
+        same("strict realm: not without a second factor", isinstance(got, Client), False)
+        print("   ", got)
+        done = c("POST", "/access/tfa/chief@pve", type="totp", description="mine", totp=uri.format(keys[0]), value=code_of(keys[0]), password=me[1])
+        same("strict realm: adds a second factor", done[0], 200)
+        time.sleep(31)
+        got = with_code("chief@pve", "set-by-keys", keys[0])
+        same("strict realm: is the other user", isinstance(got, Client) and admin_now(got), True)
+        # It has one now, so there is one to replace.
+        if NINE:
+            same("strict realm: with one: claimed", [how for how in claimed() if "chief@pve" in how], ["replace the second factor of chief@pve and set a new password for this user, who can do everything"])
+        # A new user gets one together with the account, also from a token, which may not add one later.
+        for number, who in enumerate((c, Client(*token(me[0], "tok", 0))), 1):
+            done = who("POST", "/access/users", userid=f"new{number}@pve", password="set-by-keys", groups="chiefs", keys=keys[number])
+            same(f"strict realm: new user {number}: makes it", done[0], 200)
+            got = with_code(f"new{number}@pve", "set-by-keys", keys[number])
+            same(f"strict realm: new user {number}: is admin", isinstance(got, Client) and admin_now(got), True)
+            if not isinstance(got, Client):
+                print("   ", done, got)
+        # One that is switched off does not count without such a realm.
+        node("pveum realm modify pve --delete tfa")
+        for entry in [e for u in c("GET", "/access/tfa")[1] if u["userid"] == "chief@pve" for e in u["entries"]]:
+            same("disabled factor: switches it off", c("PUT", f"/access/tfa/chief@pve/{entry['id']}", enable=0, password=me[1])[0], 200)
+        print("   ", c("GET", "/access/tfa"))
+        try:
+            same("disabled factor: logs in without it", admin_now(Client("chief@pve", "set-by-keys")), True)
+        except Exception as error:
+            same("disabled factor: logs in without it", str(error)[:150], True)
+        if NINE:
+            same("disabled factor: claimed", [how for how in claimed() if "chief@pve" in how], ["set a new password for chief@pve, who can do everything"])
+    finally:
+        node("pveum realm modify pve --delete tfa; pveum user delete chief@pve; pveum user delete keys@pve; pveum user delete new1@pve; pveum user delete new2@pve; pveum group delete chiefs", check=False)
+
+
 def second_factor_of_another():
     """Take away the second factor of an administrator, and log in with a new password."""
     key = base64.b32encode(os.urandom(20)).decode()
     uri = f"otpauth://totp/lab:chief?secret={key}&digits=6&period=30&algorithm=SHA1&issuer=lab"
-    mac = hmac.new(base64.b32decode(key), struct.pack(">Q", int(time.time()) // 30), hashlib.sha1).digest()
-    at = mac[-1] & 15
-    code = f"{(struct.unpack('>I', mac[at:at + 4])[0] & 0x7FFFFFFF) % 10**6:06}"
+    code = code_of(key)
     node("pveum group add chiefs", check=False)
     chief = user("chief", ("/", "Administrator"), groups="chiefs")
     node(f"pvesh create /access/tfa/chief@pve --type totp --description lab --totp '{uri}' --value {code}")
@@ -2999,6 +3087,30 @@ def second_factor_of_another():
     node("pveum user delete chief@pve; pveum user delete keys@pve; pveum group delete chiefs", check=False)
 
 
+
+
+def long_trunk():
+    """A clone needs the right on every VLAN of a trunk."""
+    node("qm set 101 --net0 virtio,bridge=vmbr0,tag=1,trunks=2-4094")
+    role("CtClone", "VM.Audit VM.Clone VM.PowerMgmt")
+    role("PoolMaker", "VM.Audit VM.Allocate VM.PowerMgmt VM.Console VM.Config.Options")
+    node("pvesh create /pools --poolid farm 2>/dev/null", check=False)
+    net = "/sdn/zones/localnetwork/vmbr0"
+    rights = [("/vms/101", "CtClone"), ("/pool/farm", "PoolMaker"), ("/storage/disks", "PVEDatastoreUser"), (net, "PVESDNUser")]
+    want = ["clone it as a new guest in the pool farm and open that"]
+    unsure = "if no permission takes the right to one of these VLANs of vmbr0 away"
+    for sees in (False, True):
+        for denied in (False, True):
+            me = user("trunks", *rights, *[("/access", "PVEAuditor")] * sees, *[(net + "/25", "NoAccess")] * denied)
+            began = time.time()
+            r, c = look(*me), Client(*me)
+            print("    seconds:", round(time.time() - began, 1))
+            what = f"long trunk: {'sees all' if sees else 'does not see all'}, {'denied' if denied else 'fine'}"
+            same(f"{what}: claimed", ways(r, 101), [] if sees and denied else want)
+            same(f"{what}: says what it does not know", unsure in conditions(r, 101), not sees)
+            same(f"{what}: clones", c.task("POST", "/nodes/pve/qemu/101/clone", newid=916, pool="farm", full=1) == "OK", not denied)
+            node("qm destroy 916", check=False)
+    node("qm set 101 --net0 virtio,bridge=vmbr0; pveum user delete trunks@pve")
 
 
 def waiting_drive():
@@ -3580,7 +3692,7 @@ def main():
                  privileged_container, tpm_and_devices, editor_of_users, hidden_group,
                  mover, pool_by_name, groups_without_access, what_a_restore_deletes, start_with_a_restore, clone_needs_more,
                  start_command, own_cd, balancer, sent_elsewhere, token_of_root, network_of_the_old_pool, disk_of_another, disks_of_others, changes_in_a_row, monitor, folder_of_the_node, realm_of_others,
-                 own_number, linux_accounts, template_back, own_entry, locked_guest, started_by_a_restore, older_settings_of_itself, own_disk_image, scheduled_backups, what_the_agent_allows, second_factor_of_another, waiting_drive, older_settings, hidden_pool_of_backups, replaced_devices, target_that_runs, later, snapshots,
+                 own_number, linux_accounts, template_back, own_entry, locked_guest, started_by_a_restore, older_settings_of_itself, own_disk_image, scheduled_backups, what_the_agent_allows, second_factor_of_another, realm_with_second_factor, long_trunk, waiting_drive, older_settings, hidden_pool_of_backups, replaced_devices, target_that_runs, later, snapshots,
                  known_name, settings_of_deleted_guests, cloud_drive, own_pool, lost_with_the_pool, only_in_the_backup, older_backup,
                  renamed_backup, member_with_less, not_propagated, unseen_pool, back_into_a_pool, names_of_pools,
                  drive_after_a_restore, switched_on_later,
