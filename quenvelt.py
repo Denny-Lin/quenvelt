@@ -27,6 +27,16 @@ import time
 import urllib.parse
 
 AGENT = "VM.GuestAgent."
+# What the guest agent can do, and which of its commands that takes. The first one is both of
+# the next two.
+AGENT_DOES = (
+    ("run commands or set a password as root or SYSTEM", {"exec", "set-user-password"}),
+    ("run commands as root or SYSTEM", {"exec"}),
+    ("set a password for root or an administrator", {"set-user-password"}),
+    ("write any file as root or SYSTEM", {"file-open", "file-write"}),
+    ("read any file", {"file-open", "file-read"}),
+)
+PATIENCE = 60  # seconds that it waits in total for guest agents
 # The package that brought a rule, and the first release of Proxmox VE that needs this version.
 Rule = collections.namedtuple("Rule", "package version release")
 RESTORE_SETS_PASSWORD = Rule("pve-container", "6.1.16", (9, 2, 31))
@@ -746,6 +756,31 @@ def quote(text):
 # ----------------------------------------------------------------- full control
 
 
+class Passwords:
+    """How to log in as another user with a new password. A token cannot do that."""
+
+    def __init__(self, api):
+        self.api = api
+        realms = api.get("/access/domains")
+        self.kinds = {realm["realm"]: realm.get("type") for realm in realms}
+        self.strict = {realm["realm"] for realm in realms if realm.get("tfa")}
+
+    def new(self, user, off=None):
+        """What to do, and the condition for it. off is the one for a user that is disabled."""
+        realm = user.rpartition("@")[2]
+        if realm in self.strict:
+            off = also(off, f"if it gets past the second factor that the realm {realm} asks for")
+        try:
+            # Whoever may change a user sees the second factors of this user as well.
+            listed = self.api.get("/access/tfa")
+        except Refused:
+            listed = []
+        # The same privilege is enough to remove them.
+        if any(entry["userid"] == user and entry.get("entries") for entry in listed):
+            return f"remove the second factor of {user} and set a new password for this user", off
+        return f"set a new password for {user}", off
+
+
 def full_control(api, user, rights, version):
     """Ways to get every right on every object.
 
@@ -879,11 +914,11 @@ def full_control(api, user, rights, version):
             maybe["tokens"].append("root@pam")
 
     realms = {}  # the realms with passwords of their own in which it may change users
-    for realm in api.get("/access/domains"):
-        path = f"/access/realm/{realm['realm']}"
-        right = can(path, "Realm.AllocateUser")
-        if realm.get("type") == "pve" and right:
-            realms[realm["realm"]] = right
+    passwords = Passwords(api)
+    for realm, kind in passwords.kinds.items():
+        right = can(f"/access/realm/{realm}", "Realm.AllocateUser")
+        if kind == "pve" and right:
+            realms[realm] = right
 
     ways = []
     # A token may belong to a member of a group whose members it does not see.
@@ -933,8 +968,8 @@ def full_control(api, user, rights, version):
             off = switched_off(accounts[name])
             step = way(f"make an API token for {name}", right, only=off)
         elif not token and realm in realms:
-            off = switched_off(accounts[name])
-            step = way(f"set a new password for {name}", right, realms[realm], only=off)
+            how, only = passwords.new(name, switched_off(accounts[name]))
+            step = way(how, right, realms[realm], only=only)
         elif refused is None:
             step = None
         else:
@@ -1001,7 +1036,7 @@ class Climb:
         """older is the condition for a node that has an older version than the one it asks."""
         self.api, self.older = api, older
         self.accounts = {a["userid"]: a for a in api.get("/access/users", full=1)}
-        self.realms = {realm["realm"]: realm.get("type") for realm in api.get("/access/domains")}
+        self.passwords = Passwords(api)
         self.refused, self.before = (
             release.has(FOREIGN_TOKENS_REFUSED), release.before(FOREIGN_TOKENS_REFUSED)
         )
@@ -1095,7 +1130,7 @@ class Climb:
                 yield self.next(state, did, *needs, world=after)
 
         passwords = {}  # the realms with passwords of their own in which it may change users
-        for realm, kind in self.realms.items():
+        for realm, kind in self.passwords.kinds.items():
             right = can(f"/access/realm/{realm}", "Realm.AllocateUser")
             if kind == "pve" and right:
                 passwords[realm] = right
@@ -1134,8 +1169,8 @@ class Climb:
                     only = also(off, known)
                     yield self.next(before, did, right, only=only, who=name, by_token=True)
                 if realm in passwords and not state.by_token and name != "root@pam":
-                    did, needs = f"set a new password for {name}", [right, passwords[realm]]
-                    yield self.next(before, did, *needs, only=off, who=name, by_token=False)
+                    (did, only), needs = self.passwords.new(name, off), [right, passwords[realm]]
+                    yield self.next(before, did, *needs, only=only, who=name, by_token=False)
 
     def rights_of(self, state):
         """What counts in a state, to compare it with others: rights, and how it can go on."""
@@ -1237,7 +1272,8 @@ class Nodes:
         except (Refused, NoAnswer) as error:
             # A storage may be slow on a node that is fine. 595 means that the node which was
             # asked could not connect to this one.
-            slow = path.startswith(("/storage", "/vzdump")) and getattr(error, "status", 0) != 595
+            slow = path.startswith(("/storage", "/vzdump")) or path.endswith("/agent/info")
+            slow = slow and getattr(error, "status", 0) != 595
             if too_late(error) and not slow:
                 self.silent[node] = error
             raise
@@ -1390,6 +1426,17 @@ def storage_for(storages, node, *content):
     return next((right for _, right in storages_for(storages, node, *content)), None)
 
 
+def reads_and_brings(name, storage):
+    """The right to use the images in a storage, and that to upload one, or None for each."""
+    mine, path = storage["rights"], f"/storage/{name}"
+    read = ("Datastore.Audit", "Datastore.AllocateSpace", "Datastore.Allocate")
+    use = next((held(mine, right, path) for right in read if right in mine), None)
+    own = held(mine, "Datastore.AllocateTemplate", path)
+    if own and own.startswith("Permissions.Modify"):
+        use = use or own
+    return use, own
+
+
 def cd_for(storages, node):
     """What it takes to use a CD image on the node, and if it can bring its own.
 
@@ -1397,17 +1444,30 @@ def cd_for(storages, node):
     """
     found = None
     for name, storage in sorted(storages.items()):
-        mine, path = storage["rights"], f"/storage/{name}"
         if "iso" not in storage["content"] or not (node is None or node in storage["nodes"]):
             continue
-        read = ("Datastore.Audit", "Datastore.AllocateSpace", "Datastore.Allocate")
-        use = next((held(mine, right, path) for right in read if right in mine), None)
-        own = held(mine, "Datastore.AllocateTemplate", path)
-        if own and (use or own.startswith("Permissions.Modify")):
-            return [own, use or own], True
+        use, own = reads_and_brings(name, storage)
+        if own and use:
+            return [own, use], True
         if use and (storage["cds"] & {None, node} or (node is None and storage["cds"])):
             found = found or ([use], False)
     return found
+
+
+def image_for(storages, node):
+    """What it takes to upload a disk image and give a copy of it to a guest on the node.
+
+    None if it cannot do that. Without a node, it looks at all of them.
+    """
+    nodes = {node} if node else set().union(*(some["nodes"] for some in storages.values()))
+    for place in sorted(nodes):
+        space = storage_for(storages, place, "images", "vm-vol")
+        for name, storage in sorted(storages.items()):
+            if space and "import" in storage["content"] and place in storage["nodes"]:
+                use, own = reads_and_brings(name, storage)
+                if own and use:
+                    return [own, use, space]
+    return None
 
 
 # ----------------------------------------------------------------------- guests
@@ -1443,10 +1503,11 @@ def restart(rights, backup):
     return (["VM.Backup", backup], "restart it with a backup") if backup else ([], None)
 
 
-def vm_ways(rights, config, cd, version, backup=None):
+def vm_ways(rights, config, cd, version, backup=None, image=None):
     """Ways into a virtual machine. config is None if the account may not read it.
 
-    backup is the right that lets the account make a backup that restarts the guest.
+    cd is what cd_for returns, and image what image_for returns. backup is the right that lets
+    the account make a backup that restarts the guest.
     """
     ways, switch, only = [], [], "if the agent runs in the guest and allows it"
     power, again = restart(rights, backup)
@@ -1484,6 +1545,10 @@ def vm_ways(rights, config, cd, version, backup=None):
         elif "VM.Config.Network" in rights and not version.has(CLOUD_INIT_HAS_ITS_OWN_RIGHT):
             only = version.before(CLOUD_INIT_HAS_ITS_OWN_RIGHT)
             ways.append(way(how, "VM.Config.Network", *power, only=also(drive, only, later)))
+    by_backup = " with a backup, which restarts it" * bool(
+        backup and "VM.PowerMgmt" not in rights
+    )
+    before = len(ways)
     if cd and "VM.Config.CDROM" in rights:
         (images, own), needs = cd, ["VM.Config.CDROM", *power]
         only = ENCRYPTED
@@ -1495,9 +1560,12 @@ def vm_ways(rights, config, cd, version, backup=None):
             ways.append(way(how, *needs, "VM.Console", *images, only=only))
         elif own and rights.issuperset(order):
             how = "upload a CD image that opens the disk by itself and start it from that"
-            if backup and "VM.PowerMgmt" not in rights:
-                how += " with a backup, which restarts it"
+            how += by_backup
             ways.append(way(how, *needs, *order, *images, only=also(only, later)))
+    if image and "VM.Config.Disk" in rights and len(ways) == before:
+        how = "upload a disk image that opens the disk by itself and start it from that"
+        needs = ["VM.Config.Disk", *power, *image]
+        ways.append(way(how + by_backup, *needs, only=also(ENCRYPTED, later)))
     if "VM.Console" in rights and re.match("l|other", system):
         only = "if neither its boot menu nor its disk has a password"
         if system == "other":
@@ -1512,6 +1580,30 @@ def vm_ways(rights, config, cd, version, backup=None):
     if adds_drive and not has_drive:
         ways.append(adds_drive)
     return ways
+
+
+def with_answer(ways, commands):
+    """The ways into a running guest, now that its agent has said which commands it allows.
+
+    commands is None if it does not answer.
+    """
+    known, end = [], " with the guest agent"
+    for step in ways:
+        does = step["how"].removesuffix(end)
+        if does not in dict(AGENT_DOES) or not step["how"].endswith(end):
+            known.append(step)
+        elif commands is None:
+            only = "once the agent runs in the guest, which it does not now, and if it allows it"
+            known.append({**step, "only": only})
+        else:
+            every = does == AGENT_DOES[0][0]
+            able = [what for what, needs in AGENT_DOES if needs <= commands]
+            able = [what for what in able if every or what == does]
+            if able:
+                only = "if it accepts a login with a password" if "set a" in able[0][:5] else None
+                reads = {"reads": True} if able[0].startswith("read") else {}
+                known.append(way(able[0] + end, *step["needs"], only=only, **reads))
+    return known
 
 
 def after_restart(direct, config, read_later, runs, power):
@@ -1674,6 +1766,7 @@ class Guests:
         self.release, self.notes = nodes.release, notes
         self.targets = {}
         self.slow = set()  # nodes and their storages that did not answer about a backup
+        self.waited = 0  # seconds that it spent on questions to guest agents
         self.read = {}  # the settings in the backups that it looked at
         self.older = 0  # how many of these are not the newest
         self.maps = {}  # the mapped devices of every node
@@ -2105,7 +2198,8 @@ class Guests:
                 elif not change and (config is None or on_network(config)):
                     found = [way("log in", only=also(version.since(sets), OVER_SSH))]
         else:
-            found = vm_ways(rights, config, cd_for(self.storages, node), version)
+            cd, image = cd_for(self.storages, node), image_for(self.storages, node)
+            found = vm_ways(rights, config, cd, version, image=image)
             found = [step for step in found if not step.get("reads")]
             if not restarts:  # a restore takes no new drive, only settings
                 found = [step for step in found if DRIVES not in step["needs"]]
@@ -2302,6 +2396,28 @@ class Guests:
                     break
         return best(moves)
 
+    def ask_agent(self, guest, config, mine, ways):
+        """Ask the agent of a guest what it allows, if one of the ways needs it."""
+        may = {"VM.Monitor", AGENT + "Audit", AGENT + "Unrestricted"} & mine
+        off = config is not None and not is_on(config.get("agent"))
+        # The server waits three seconds for an agent that does not answer.
+        if off or not may or with_answer(ways, None) == ways or self.waited > PATIENCE:
+            return ways
+        start = time.monotonic()
+        try:
+            path = f"/qemu/{guest['vmid']}/agent/info"
+            listed = self.nodes.get(guest["node"], path)["result"]["supported_commands"]
+            commands = {c["name"].removeprefix("guest-") for c in listed if is_on(c["enabled"])}
+        except Refused as error:
+            if "agent is not running" not in str(error):
+                return ways
+            commands = None
+        except (NoAnswer, KeyError, TypeError):
+            return ways
+        finally:
+            self.waited += time.monotonic() - start
+        return with_answer(ways, commands)
+
     def ways(self, guest, config, mine, moved=False):
         ways = []
         if "Permissions.Modify" in mine and guest.get("status") != "deleted":
@@ -2309,9 +2425,9 @@ class Guests:
         kind, template = guest.get("type"), guest.get("template")
         version = self.release(guest.get("node"))
         if kind is None:
-            cd = cd_for(self.storages, None)
+            cd, image = cd_for(self.storages, None), image_for(self.storages, None)
             for name, found in (
-                ("virtual machine", vm_ways(mine, None, cd, version)),
+                ("virtual machine", vm_ways(mine, None, cd, version, image=image)),
                 ("container", container_ways(mine, None, version)),
             ):
                 for step in found:
@@ -2332,7 +2448,8 @@ class Guests:
                 if kind == "lxc":
                     return container_ways(mine, config, version, backup)
                 cd = cd_for(self.storages, guest.get("node"))
-                return vm_ways(mine, config, cd, version, backup)
+                image = image_for(self.storages, guest.get("node"))
+                return vm_ways(mine, config, cd, version, backup, image)
 
             def read_later():
                 # Without any other right, it does not matter what waits.
@@ -2345,6 +2462,8 @@ class Guests:
             )
             if kind == "lxc" and not found:
                 found = self.overwrite_ways(guest, config, mine)
+            if kind == "qemu" and guest.get("status") == "running":
+                found = self.ask_agent(guest, config, mine, found)
             for step in found if guest.get("status") == "stopped" else ():
                 if "VM.PowerMgmt" not in mine:
                     only = step.get("only", "").removesuffix(LATER).removesuffix(" and ")

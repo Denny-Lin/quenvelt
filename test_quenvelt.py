@@ -457,6 +457,33 @@ class FullControl(unittest.TestCase):
             },
         )
 
+    def test_second_factor(self):
+        """Whoever may set the password of a user may remove the second factor as well."""
+        fine = "set a new password for ann@pve, who can do everything"
+        removes = ("remove the second factor of ann@pve and set a new password for this user, "
+                   "who can do everything")
+        strict = [{"realm": "pve", "type": "pve", "tfa": "oath"}]
+
+        def found(factors=None, realms=None):
+            answers = {"/access/users": [{"userid": "ann@pve"}, {"userid": "bob@pve"}],
+                       "rights of": {"ann@pve": ["Permissions.Modify"]},
+                       "/access/acl": [entry("ann@pve", "Administrator")]}
+            if factors is not None:
+                answers["/access/tfa"] = [{"userid": "ann@pve", "entries": factors}]
+            if realms:
+                answers["/access/domains"] = realms
+            rights = {"/access": ["Sys.Audit"], "/access/groups": ["User.Modify"],
+                      "/access/realm/pve": ["Realm.AllocateUser"]}
+            report = quenvelt.examine(Fake(rights, answers=answers), "bob@pve")
+            return [(w["how"], w.get("only")) for w in report["full_control"]]
+
+        self.assertIn((fine, None), found())
+        self.assertIn((fine, None), found([]))
+        self.assertIn((removes, None), found([{"id": "x", "type": "totp"}]))
+        self.assertIn(
+            (fine, "if it gets past the second factor that the realm pve asks for"),
+            found(realms=strict))
+
     def test_join_a_group_or_set_a_password(self):
         want = [
             'add bob@pve to the group "admins", which can do everything',
@@ -810,6 +837,97 @@ class Guests(unittest.TestCase):
         found = self.ways(["VM.Console"], {"cmode": "shell"}, "lxc")
         self.assertEqual(found, [{"how": found[0]["how"], "needs": ["VM.Console"]}])
 
+    def test_agent_that_says_what_it_allows(self):
+        """The server lets the account ask the agent, so the program does."""
+        run = "run commands or set a password as root or SYSTEM with the guest agent"
+        maybe = "if the agent runs in the guest and allows it"
+        every = ["exec", "set-user-password", "file-open", "file-read", "file-write"]
+        off = quenvelt.Refused(500, "QEMU guest agent is not running")
+
+        def ways(answer, right="Unrestricted", version="9.3.1", config=None, **more):
+            right = f"VM.GuestAgent.{right}" if "." not in right else right
+            if isinstance(answer, list):
+                listed = [{"name": f"guest-{name}", "enabled": name in answer} for name in every]
+                answer = {"result": {"version": "9.0", "supported_commands": listed}}
+            self.fake = Fake({"/vms/100": ["VM.Audit", right]}, answers={
+                "/version": {"version": version}, "/cluster/resources": [guest(100, **more)],
+                "/nodes/one/qemu/100/config": config or {"agent": "1", "ostype": "win10"},
+                "/nodes/one/qemu/100/agent/info": answer})
+            found = quenvelt.examine(self.fake, "bob@pve")["guests"][0]["ways"]
+            return [(w["how"], w.get("only")) for w in found]
+
+        for right, version in (("Unrestricted", "9.3.1"), ("VM.Monitor", "8.4.1")):
+            for answer, want in (
+                (every, (run, None)),
+                (["exec"], ("run commands as root or SYSTEM with the guest agent", None)),
+                # As on Red Hat Enterprise Linux
+                (["set-user-password"], (
+                    "set a password for root or an administrator with the guest agent",
+                    "if it accepts a login with a password")),
+                (["file-open", "file-write", "file-read"],
+                 ("write any file as root or SYSTEM with the guest agent", None)),
+                (["file-open", "file-read"], ("read any file with the guest agent", None)),
+                (off, (run, "once the agent runs in the guest, which it does not now, and if it "
+                            "allows it")),
+                # Any other error says nothing about the agent.
+                (quenvelt.Refused(500, "got timeout"), (run, maybe)),
+                (quenvelt.Refused(403, "Permission check failed"), (run, maybe)),
+                (quenvelt.NoAnswer("timed out"), (run, maybe)),
+                ({"result": {}}, (run, maybe)),
+            ):
+                with self.subTest(right=right, answer=answer):
+                    self.assertEqual(ways(answer, right, version), [want])
+            self.assertEqual(ways(["file-read", "file-write"], right, version), [])
+        asked = ("/nodes/one/qemu/100/agent/info", {})
+        # With only a part of the rights, it may not ask, or nothing would change.
+        self.assertEqual(ways(every, "FileWrite"), [
+            ("write any file as root or SYSTEM with the guest agent", maybe)])
+        self.assertNotIn(asked, self.fake.asked)
+        self.assertEqual(ways(every, "Audit"), [])
+        self.assertNotIn(asked, self.fake.asked)
+        # It does not ask a guest that is off, or one without an agent.
+        self.assertEqual(ways(every, status="stopped"),
+                         [(run, f"{maybe} and once somebody starts it")])
+        self.assertNotIn(asked, self.fake.asked)
+        self.assertEqual(ways(every, config={"ostype": "win10"}), [])
+        self.assertNotIn(asked, self.fake.asked)
+
+    def test_agent_commands_need_their_own_right(self):
+        """The right to write files does not let it read them."""
+        write = [quenvelt.way("write any file as root or SYSTEM with the guest agent", "right")]
+        for commands, left in (
+            ({"file-open", "file-write"}, write), ({"file-open", "file-read"}, []),
+            ({"exec"}, []),
+        ):
+            self.assertEqual(quenvelt.with_answer(write, commands), left)
+        others = [quenvelt.way("switch on the guest agent and read any file with the guest agent",
+                               "right", only="if")]
+        self.assertEqual(quenvelt.with_answer(others, None), others)
+        self.assertEqual(quenvelt.with_answer(others, set()), others)
+
+    def test_many_agents_that_do_not_answer(self):
+        """The server waits for each of them, so the program stops asking after a while."""
+        numbers = range(100, 140)
+        rights = {"/vms": ["VM.Audit", "VM.GuestAgent.Unrestricted"]}
+        fake = Fake(rights, rights, answers={
+            "/cluster/resources": [guest(number) for number in numbers],
+            **{f"/nodes/one/qemu/{number}/config": {"agent": "1"} for number in numbers},
+            **{f"/nodes/one/qemu/{number}/agent/info":
+               quenvelt.Refused(500, "QEMU guest agent is not running") for number in numbers}})
+        clock = [0.0]
+
+        def later():
+            clock[0] += 2.0  # it looks at the clock before and after a question
+            return clock[0]
+
+        with mock.patch("time.monotonic", later):
+            report = quenvelt.examine(fake, "bob@pve")
+        asked = [url for url, _ in fake.asked if url.endswith("/agent/info")]
+        self.assertEqual(len(asked), quenvelt.PATIENCE // 2 + 1)
+        only = [g["ways"][0]["only"] for g in report["guests"]]
+        self.assertEqual(sum("does not now" in text for text in only), len(asked))
+        self.assertEqual(len(only), len(numbers))
+
     def test_agent_that_is_off(self):
         privs = ["VM.GuestAgent.Unrestricted", "VM.Config.Options", "VM.PowerMgmt"]
         found = self.ways(privs, {"agent": 0})
@@ -1066,6 +1184,46 @@ class Guests(unittest.TestCase):
         self.assertEqual(how(found)[0], upload)  # it cannot choose the CD in the boot menu
         self.assertTrue(found[0]["only"].endswith("encrypted and after its next restart"))
         self.assertNotIn("VM.PowerMgmt", found[0]["needs"])
+
+    def test_a_disk_image_of_its_own(self):
+        """An account that may not change the CD drive can bring a disk."""
+        store = {"storage": "local", "type": "dir", "content": "iso,import"}
+        want = "upload a disk image that opens the disk by itself and start it from that"
+        mine, brings = ["VM.Config.Disk", "VM.PowerMgmt"], ["Datastore.AllocateTemplate", AUDIT]
+
+        def ways(*rights, local=brings, disks=SPACE, stores=(store, DISKS), **more):
+            rights = {"/vms/100": ["VM.Audit", *rights], "/storage/local": local,
+                      "/storage/disks": disks}
+            fake = Fake(rights, answers={
+                "/cluster/resources": [guest(100, **more)], "/nodes/one/storage": list(stores),
+                "/nodes/one/qemu/100/config": {"scsi0": "disks:vm-100-disk-0", "ostype": "win10"}})
+            return quenvelt.examine(fake, "bob@pve")["guests"][0]["ways"]
+
+        found = ways(*mine)
+        self.assertEqual(how(found), [want])
+        self.assertEqual(found[0]["needs"], [
+            "VM.Config.Disk", "VM.PowerMgmt", "Datastore.AllocateTemplate on /storage/local",
+            "Datastore.Audit on /storage/local", "Datastore.AllocateSpace on /storage/disks"])
+        self.assertEqual(found[0]["only"], quenvelt.ENCRYPTED)
+        # Without one of these
+        self.assertEqual(ways("VM.PowerMgmt"), [])
+        self.assertEqual(ways(*mine, local=[AUDIT]), [])
+        self.assertEqual(ways(*mine, local=brings[:1]), [])
+        self.assertEqual(ways(*mine, disks=[AUDIT]), [])
+        for content, count in (("iso", 0), ("import", 1), ("import,images", 1)):
+            stores = {**store, "content": content}, DISKS
+            self.assertEqual(len(ways(*mine, stores=stores)), count)
+        # The storage for the disk has to be on the same node.
+        away = {**DISKS, "enabled": 0}
+        self.assertEqual(ways(*mine, stores=(store, away)), [])
+        # Somebody else has to restart it, or a backup does.
+        self.assertIn(quenvelt.LATER, ways("VM.Config.Disk")[0]["only"])
+        found = ways("VM.Config.Disk", "VM.Backup", disks=[*SPACE, AUDIT],
+                     stores=(store, {**DISKS, "content": "images,backup"}))
+        self.assertEqual(how(found), [f"{want} with a backup, which restarts it"])
+        # One of the two is enough.
+        found = ways(*mine, "VM.Config.CDROM")
+        self.assertEqual(how(found), [want.replace("a disk image", "a CD image")])
 
     def test_cd_of_another_node(self):
         audit = "Datastore.Audit on /storage/cds"
