@@ -126,8 +126,9 @@ NO_DENIAL = "if no entry on /vms takes its rights away"
 DENYING_POOL = "if {} is in no pool that takes these rights away"
 UNUSED = f"unused-{random.randrange(10**12)}"  # a name that no pool has
 OVER_SSH = "if you can reach it with SSH"
-NO_SECOND_FACTOR = "if this user has no second factor"
-NOT_SWITCHED_OFF = "if the account of this user is not switched off"
+NO_SECOND_FACTOR = "if {} has no second factor"
+PAST_SECOND_FACTOR = "if it gets past the second factor of {}"
+NOT_SWITCHED_OFF = "if the account {} is not switched off"
 UNSEEN = "its settings could not be read"
 BLIND = "the account may copy or move it, but not read its settings"
 LATER_UNREAD = "changes that wait for the next restart could not be read"
@@ -906,7 +907,7 @@ class Passwords:
         has, realm = self.has_second_factor(user), user.rpartition("@")[2]
         change = "replace" if realm in self.strict else "remove"
         if has is None and user in self.listed:  # so the server has a problem with that list
-            has, off = False, also(off, NO_SECOND_FACTOR)
+            has, off = False, also(off, NO_SECOND_FACTOR.format(user))
         if has is None:
             did = f"{change} any second factor of {user}"
         elif has:
@@ -924,7 +925,8 @@ class Passwords:
     def elsewhere(self, rights):
         """The realms whose server the account may change to one of its own, and by which right.
 
-        That one then accepts every password, for every user of the realm.
+        That one then lets in every user of the realm. The users stay if it deletes the realm and
+        adds it again, so it can also choose the kind of the server.
         """
         right = held(rights.ask("/access/realm"), "Realm.Allocate", "/access/realm")
         found = [realm for realm, kind in self.kinds.items() if kind in self.SERVERS]
@@ -941,31 +943,44 @@ class Passwords:
         for name in groups if right else ():
             for part in re.finditer("-", name):
                 realm = name[part.end() :]
-                usable = self.kinds.get(realm, "openid") == "openid"
+                usable = realm not in self.kinds or self.kinds[realm] in self.SERVERS
                 if part.start() and usable and REALM.fullmatch(realm):
                     found.setdefault(realm, set()).add(name)
         return right, found
 
-    def by_server(self, user, off, right, removes):
-        """The same as new, for a user of such a realm. right is if the account may change the
-        user, and removes if it may also remove a second factor.
+    def sends(self, realm, kind):
+        """The words for a realm that then has a server of its own, of this kind."""
+        server = f"{self.SERVERS[kind]} of its own"
+        if realm not in self.kinds:
+            return f"add the realm {realm} with an {server}"
+        if self.SERVERS[self.kinds[realm]] == self.SERVERS[kind]:
+            return f"send the logins of the realm {realm} to an {server}"
+        return f"delete the realm {realm}, add it again with an {server}"
+
+    def by_server(self, user, off, right, removes, asks=True):
+        """The same as new, for a user of such a realm, but there may be two ways to do it. The
+        third value says if the user has no password then that Proxmox can check.
+
+        right is if the account may change the user, and removes if it may also remove a second
+        factor. asks is False if nothing asks for a password after the login.
         """
-        realm, only = user.rpartition("@")[2], off
+        realm, first = user.rpartition("@")[2], off
         if not right and user not in self.listed:
-            only = NOT_SWITCHED_OFF
-        first = f"send the logins of the realm {realm} to an {self.SERVERS[self.kinds[realm]]}"
-        last = f"{first} of its own and log in as {user}"
-        if self.kinds[realm] == "openid":  # Proxmox never asks for a second factor then
-            return last, only
-        has = self.has_second_factor(user)
+            first = NOT_SWITCHED_OFF.format(user)
+        has, kind = self.has_second_factor(user), self.kinds[realm]
+        if kind == "openid" or has is not False or realm in self.strict:
+            # Proxmox never asks for a second factor then.
+            yield f"{self.sends(realm, 'openid')} and log in as {user}", first, True
+            if not asks:
+                return
+        did, only = f"{self.sends(realm, 'ldap')} and log in as {user}", first
         if has is not False and removes and (has or user not in self.listed):
-            last = f"remove {'the' if has else 'any'} second factor of {user}, {last}"
+            did = f"remove {'the' if has else 'any'} second factor of {user}, {did}"
         elif has is not False:
-            why = "if it gets past the second factor of this user" if has else NO_SECOND_FACTOR
-            only = also(only, why)
-        if realm in self.strict:  # this is a setting of the realm as well
-            last = f"switch off the second factor of the realm {realm}, {last}"
-        return last, only
+            only = also(only, (PAST_SECOND_FACTOR if has else NO_SECOND_FACTOR).format(user))
+        if realm in self.strict and kind != "openid":  # this is a setting of the realm as well
+            did = f"switch off the second factor of the realm {realm}, {did}"
+        yield did, only, False
 
 
 def delegates(path, mine):
@@ -1448,23 +1463,27 @@ class Climb:
                     (did, only), needs = self.passwords.new(name, off), [right, passwords[realm]]
                     yield self.next(before, did, *needs, only=only, who=name, no_password=False)
 
+        def asks(name):
+            """May this user change others? Proxmox asks for the password of the user then."""
+            top, changes = "/access/groups", {"Permissions.Modify", "Sys.Modify", "User.Modify"}
+            paths = ["/access", top, *(path for path in world.acl if path.startswith(top))]
+            whole = "Permissions.Modify" in world.privs(name, "/")  # it does not need to
+            return not whole and any(changes & world.privs(name, path).keys() for path in paths)
+
         outside = self.passwords.elsewhere(rights)
         for name in sorted(self.users.union(*(world.groups[name] for name in self.strong))):
             right, off = over(name), switched_off(self.accounts.get(name, {}))
             realm = name.rpartition("@")[2]
-            if realm in outside:
+            if realm in outside and (right or not off):
                 removes = right and not state.no_password
-                did, only = self.passwords.by_server(name, off, right, removes)
-                if not off or right:
+                tries = self.passwords.by_server(name, off, right, removes, asks(name))
+                for did, only, none in tries:
                     needs = [outside[realm], *([right] if off or "remove " in did else [])]
-                    none = self.passwords.kinds[realm] == "openid"  # the provider has it, if any
                     yield self.next(state, did, *needs, only=only, who=name, no_password=none)
 
         right, joins = self.passwords.joins(rights, self.strong)
         for realm, names in sorted(joins.items()) if self.release >= (8, 4) else ():
-            did = f"send the logins of the realm {realm} to an OpenID provider of its own"
-            if realm not in self.passwords.kinds:
-                did = f"add the realm {realm} with an OpenID provider of its own"
+            did = self.passwords.sends(realm, "openid")
             new = f"new-{random.randrange(10**9)}@{realm}"
             for chosen in self.mixes(world, names):
                 yield self.next(

@@ -26,6 +26,7 @@ from unittest import mock
 import quenvelt
 
 ADMIN = "Permissions.Modify"
+REALMS = "/access/realm"
 AGENT_RIGHT = "VM.GuestAgent.Unrestricted"
 USER_ROLE = ["User.Modify", "Realm.AllocateUser", "Group.Allocate"]
 OLD = (8, 4, 1)
@@ -504,7 +505,7 @@ class FullControl(unittest.TestCase):
 
         self.assertIn((fine, None), found())
         self.assertIn((fine, None), found([]))
-        self.assertIn((fine, "if this user has no second factor"),
+        self.assertIn((fine, "if ann@pve has no second factor"),
                       found(broken=quenvelt.Refused(500, "broken")))
         self.assertIn((removes, None), found([{"id": "x", "type": "totp"}]))
         # One that is switched off does not count.
@@ -517,7 +518,7 @@ class FullControl(unittest.TestCase):
         self.assertIn((adds, None), found([], strict))
         self.assertIn((adds, None), found([off], strict))
         self.assertIn((removes.replace("remove", "replace"), None), found([on], strict))
-        self.assertIn((adds, "if this user has no second factor"),
+        self.assertIn((adds, "if ann@pve has no second factor"),
                       found(None, strict, quenvelt.Refused(500, "broken")))
 
     def test_a_new_user_with_a_second_factor(self):
@@ -6984,7 +6985,7 @@ class Changes(unittest.TestCase):
 
     def test_backups_that_need_another_account_first(self):
         """The conditions for this account also count for what it can delete."""
-        factor, broken = "if this user has no second factor", quenvelt.Refused(500, "broken")
+        factor, broken = "if ann@pve has no second factor", quenvelt.Refused(500, "broken")
         sees = [entry("bob@pve", "PVEAuditor", "/access"),
                 entry("bob@pve", "Change", "/access/groups")]
         resets = entry("bob@pve", "Realm", "/access/realm/pve")
@@ -7032,7 +7033,7 @@ class Changes(unittest.TestCase):
                entry("bob@pve", "PVEUserAdmin", "/access"),
                entry("ann@pve", "PVEVMUser", "/vms")]
         for factors, end in (([], ""), (quenvelt.Refused(500, "broken"),
-                                        " (if this user has no second factor)")):
+                                        " (if ann@pve has no second factor)")):
             fake = Cluster("bob@pve", acl, **{
                 "/access/users": [{"userid": "bob@pve"}, {"userid": "ann@pve"}],
                 "/access/domains": [{"realm": "pve", "type": "pve"}], "/access/tfa": factors})
@@ -7106,39 +7107,31 @@ class Changes(unittest.TestCase):
         own = [{**step, "ugid": "ann@corp!t"} for step in token]  # its user can do more than this
         own += [entry("ann@corp", role, "/access/realm") for role in ("Administrator", "Realms")]
         self.assertEqual(how(full(ann, *own, user="ann@corp!t")), [ldap])
-        # The second factor of the realm is a setting of the realm, but not that of the user.
-        self.assertEqual(how(full(ann, sees, realm, tfa="oath")), [
-            f"switch off the second factor of the realm corp, {ldap}"])
+        # Proxmox does not ask for a second factor after a login at an OpenID provider. The users
+        # stay if the realm is deleted, so it can be made again for such a provider.
         factor = [{"userid": "ann@corp", "entries": [{"id": "x"}]}]
-        found = full(ann, sees, realm, factors=factor)
-        self.assertEqual(found[0]["only"], "if it gets past the second factor of this user")
+        again = ("delete the realm corp, add it again with an {} of its own and log in as "
+                 "ann@corp, which gives it every right")
         change = entry("bob@pve", "PVEUserAdmin", "/access")
-        found = full(ann, sees, change, entry("bob@pve", "Realms", "/access/realm"),
-                     factors=factor)
-        self.assertEqual(how(found), [f"remove the second factor of ann@corp, {ldap}"])
-        self.assertNotIn("only", found[0])
-        self.assertIn("User.Modify on /access/groups", found[0]["needs"])
-        both = [*token, entry("bob@pve!t", "PVEUserAdmin", "/access")]
-        found = full(ann, sees, change, realm, *both, factors=factor, user="bob@pve!t")
-        self.assertEqual(how(found), [ldap])  # a token may not remove it
-        self.assertEqual(found[0]["only"], "if it gets past the second factor of this user")
+        right = entry("bob@pve", "Realms", "/access/realm")
+        for kind, words in (("openid", want), ("ldap", again), ("ad", again)):
+            words = words.format("OpenID provider")
+            for more in ({"tfa": "oath"}, {"tfa": "oath", "factors": factor},
+                         {"factors": factor}):
+                self.assertEqual(full(ann, sees, realm, kind=kind, **more), [
+                    {"how": words, "needs": ["Realm.Allocate on /access/realm"]}])
+            self.assertEqual(how(full(ann, sees, change, right, factors=factor, kind=kind)),
+                             [words])  # there is no need to change the user first
         # One that is switched off does not count.
         off = [{"userid": "ann@corp", "entries": [{"id": "x", "enable": 0}]}]
         self.assertEqual(full(ann, sees, realm, factors=off),
                          [{"how": ldap, "needs": ["Realm.Allocate on /access/realm"]}])
-        self.assertEqual(how(full(ann, sees, realm, factors=off, tfa="oath")), [
-            f"switch off the second factor of the realm corp, {ldap}"])
-        # Proxmox does not ask for one after a login at an OpenID provider.
-        for more in ({}, {"tfa": "oath"}):
-            found = full(ann, sees, realm, factors=factor, kind="openid", **more)
-            self.assertEqual(found, [{"how": want.format("OpenID provider"),
-                                      "needs": ["Realm.Allocate on /access/realm"]}])
-        # It does not list the second factors of all users.
-        some, unsure = {**sees, "propagate": 0}, "if the account of this user is not switched off"
-        found = full(ann, some, realm, users=())
-        self.assertEqual(found[0]["only"], unsure + " and if this user has no second factor")
-        found = full(ann, some, realm, users=(), kind="openid")
-        self.assertEqual(found[0]["only"], unsure)
+        # It does not list the second factors of all users, and not if one is switched off.
+        some, unsure = {**sees, "propagate": 0}, "if the account ann@corp is not switched off"
+        for kind, words in (("openid", want), ("ldap", again)):
+            self.assertEqual(full(ann, some, realm, users=(), kind=kind), [
+                {"how": words.format("OpenID provider"), "only": unsure,
+                 "needs": ["Realm.Allocate on /access/realm"]}])
         fake = self.cluster(ann, some, realm, entry("bob@pve", "PVEUserAdmin", "/access/groups/x"),
                             who=(), roles=roles, groups={"x": {"ann@corp"}}, **{
                                 "/access/users": [{"userid": "bob@pve"}, {"userid": "ann@corp"}],
@@ -7146,34 +7139,16 @@ class Changes(unittest.TestCase):
         self.assertEqual([step for step in fake.examine()["full_control"] if "only" in step], [])
         # One that is switched off stays so, unless it may change this user.
         off = [{"userid": "ann@corp", "enable": 0}]
-        self.assertEqual(full(ann, sees, realm, users=off), [])
-        found = full(ann, sees, change, realm, users=off)
-        self.assertIn("switched off, but it can switch it on", found[0]["only"])
-        self.assertIn("User.Modify on /access/groups", found[0]["needs"])
-        # What it may see after a change says nothing about the list that it has now.
-        join = [entry("bob@pve", "Joins", "/access/groups/look"),
-                entry("bob@pve", "Joins", "/access/groups/ops")]
-        joined = 'add bob@pve to the group "look" and '
-        for right, words, only in (
-            ("PVEAuditor", ldap, unsure + " and if this user has no second factor"),
-            ("Joins", f"remove any second factor of ann@corp, {ldap}", None),
-        ):
-            fake = self.cluster(
-                ann, some, realm, *join, entry("look", right, "/access/groups"), who=(),
-                roles={**roles, "Joins": ["User.Modify"]},
-                groups={"look": set(), "ops": {"bob@pve"}}, **{
-                    "/access/users": [{"userid": "bob@pve"}], "/access/tfa": [],
-                    "/access/domains": [{"realm": "corp", "type": "ldap"}]})
-            found = {step["how"]: step.get("only") for step in fake.examine()["full_control"]}
-            self.assertEqual(found[ldap], unsure + " and if this user has no second factor")
-            self.assertEqual(found.get(joined + words, only), only)
-            self.assertEqual(joined + words in found, right == "Joins")
-            self.assertEqual("" in map(str, found.values()), False)
-            self.assertEqual(None in found.values(), right == "Joins")
+        for kind in ("ldap", "openid"):
+            self.assertEqual(full(ann, sees, realm, users=off, kind=kind), [])
+            found = full(ann, sees, change, realm, users=off, kind=kind)
+            self.assertIn("switched off, but it can switch it on", found[0]["only"])
+            self.assertIn("User.Modify on /access/groups", found[0]["needs"])
         # Another user of the realm may only have rights on a guest.
         report = self.cluster(entry("ann@corp", "Agent", "/vms/100"), sees, realm,
                               entry("bob@pve", "See", "/vms"), who=(), roles=roles,
-                              **{"/access/domains": [{"realm": "corp", "type": "ldap"}]}).examine()
+                              **{"/access/domains": [{"realm": "corp", "type": "ldap"}],
+                                 "/access/users": [{"userid": "ann@corp"}]}).examine()
         self.assertEqual(report["full_control"], [])
         first = ldap.removesuffix(", which gives it every right")
         self.assertEqual(how(report["guests"][0]["ways"]), [f"{first} and {self.RUNS}"])
@@ -7202,24 +7177,75 @@ class Changes(unittest.TestCase):
         self.assertNotIn("MAYBE", self.text)
 
     def test_what_a_login_from_a_provider_cannot_do(self):
-        """Such a user has no password in Proxmox, which some changes ask for."""
-        roles = {"Realms": ["Realm.Allocate"], "Change": ["User.Modify", "Realm.AllocateUser"]}
-        first = "send the logins of the realm corp to an OpenID provider of its own and log in as "
-        words = "log in as ann@corp and set a new password"
-        for kind, words in (("openid", None), ("ldap", words)):
-            realms = [{"realm": "pve", "type": "pve"}, {"realm": "corp", "type": kind}]
+        """Such a user has no password in Proxmox, which some changes ask for.
+
+        A realm with an LDAP server gives the user one, but a second factor counts there.
+        """
+        roles = {"Realms": ["Realm.Allocate"], "Change": ["User.Modify", "Realm.AllocateUser"],
+                 "Joins": ["User.Modify"]}
+        needs = [f"Realm.Allocate on {REALMS}", "User.Modify on /access/groups",
+                 "Realm.AllocateUser on /access/realm/pve"]
+        first = {"ldap": "send the logins of the realm corp to an LDAP server of its own",
+                 "openid": "delete the realm corp, add it again with an LDAP server of its own"}
+        end = (" and log in as ann@corp and set a new password for eve@pve, which gives it every "
+               "right")
+        sees, gone = entry("bob@pve", "PVEAuditor", "/access"), "if ann@corp has no second factor"
+        past = "if it gets past the second factor of ann@corp"
+
+        def full(kind, *more, factors=(), user="bob@pve", names=("ann@corp", "eve@pve"),
+                 sees=sees, groups=None, **settings):
+            realms = [{"realm": "pve", "type": "pve"}, {"realm": "corp", "type": kind, **settings}]
             fake = self.cluster(
-                entry("bob@pve", "PVEAuditor", "/access"), entry("eve@pve", "Administrator"),
-                entry("bob@pve", "Realms", "/access/realm", 0),
-                entry("ann@corp", "Change", "/access"), who=(), roles=roles,
-                **{"/access/domains": realms, "/access/users": [
-                    {"userid": name} for name in ("bob@pve", "ann@corp", "eve@pve")]})
-            found = fake.examine()["full_control"]
-            self.assertEqual(len(found), bool(words))
-            if words:
-                self.assertIn(words, found[0]["how"])
-            else:
-                self.assertNotIn(first, str(found))
+                sees, entry("eve@pve", "Administrator"), entry("bob@pve", "Realms", REALMS, 0),
+                entry("ann@corp", "Change", "/access"), *more, who=(), roles=roles, user=user,
+                groups=groups, **{
+                    "/access/domains": realms, "/access/tfa": factors, "/access/users": [
+                        {"userid": name} for name in ("bob@pve", *names)]})
+            return {step["how"]: step.get("only") for step in fake.examine()["full_control"]}
+
+        factor = [{"userid": "ann@corp", "entries": [{"id": "x"}]}]
+        off = [{"userid": "ann@corp", "entries": [{"id": "x", "enable": 0}]}]
+        broken = quenvelt.Refused(500, "broken")
+        for kind, words in first.items():
+            both = f"{gone} and if eve@pve has no second factor"
+            for factors, only in (((), None), (off, None), (factor, past), (broken, both)):
+                self.assertEqual(full(kind, factors=factors), {words + end: only})
+            # The second factor of the realm is a setting of the realm, but not that of the user.
+            strict = "switch off the second factor of the realm corp, " if kind == "ldap" else ""
+            for factors, only in (((), None), (factor, past)):
+                self.assertEqual(full(kind, factors=factors, tfa="oath"),
+                                 {strict + words + end: only})
+            # Whoever may change this user can remove it, but not with a token.
+            member = {"groups": {"x": {"ann@corp"}}}
+            change = entry("bob@pve", "Joins", "/access/groups/x")
+            self.assertEqual(full(kind, change, factors=factor, **member),
+                             {f"remove the second factor of ann@corp, {words}{end}": None})
+            token = [entry("bob@pve!t", role, path, stays) for role, path, stays in (
+                ("Joins", "/access/groups/x", 1), ("Realms", REALMS, 0),
+                ("PVEAuditor", "/access", 1))]
+            self.assertEqual(full(kind, change, *token, factors=factor, user="bob@pve!t",
+                                  **member), {words + end: past})
+            # It does not list the second factors of all users, whatever it may do later.
+            some, unsure = {**sees, "propagate": 0}, quenvelt.NOT_SWITCHED_OFF.format("ann@corp")
+            self.assertEqual(full(kind, sees=some, names=("eve@pve",)),
+                             {words + end: f"{unsure} and {gone}"})
+            joins = [entry("bob@pve", "Joins", f"/access/groups/{name}")
+                     for name in ("look", "ops")]
+            groups = {"look": set(), "ops": {"bob@pve"}}
+            joined = 'add bob@pve to the group "look" and '
+            for role, more in (("PVEAuditor", {}), ("Joins", {
+                    f"{joined}remove any second factor of ann@corp, {words}{end}": None})):
+                found = full(kind, *joins, entry("look", role, "/access/groups"), sees=some,
+                             names=("eve@pve",), groups=groups)
+                self.assertEqual(found.pop(words + end), f"{unsure} and {gone}")
+                self.assertEqual(found, more)
+        self.assertEqual(self.cluster(
+            sees, entry("eve@pve", "Administrator"), entry("bob@pve", "Realms", REALMS, 0),
+            entry("ann@corp", "Change", "/access"), who=(), roles=roles, **{
+                "/access/domains": [{"realm": "pve", "type": "pve"},
+                                    {"realm": "corp", "type": "ldap"}],
+                "/access/users": [{"userid": name} for name in ("bob@pve", "ann@corp", "eve@pve")]
+            }).examine()["full_control"][0]["needs"], needs)
 
     def test_a_group_from_a_provider(self):
         """Whoever adds a realm says in which groups its users are, if their names fit."""
@@ -7249,12 +7275,16 @@ class Changes(unittest.TestCase):
             self.assertEqual(full(group, realms=groups), [], group)
         # Every - can be the one between both names.
         self.assertIn("add the realm b-cd with", full("a-b-cd")[0]["how"])
-        # A realm that is there has to be of this kind.
+        # A realm that is there can get another server, but not one that is built in.
         office = {"realm": "office", "type": "openid"}
         self.assertEqual(how(full("staff-office", realms=[office])), [
             "send the logins of the realm office to an OpenID provider of its own and "
             + end.format("staff-office")])
         for kind in ("ldap", "ad"):
+            self.assertEqual(how(full("staff-office", realms=[{**office, "type": kind}])), [
+                "delete the realm office, add it again with an OpenID provider of its own and "
+                + end.format("staff-office")])
+        for kind in ("pam", "pve"):
             self.assertEqual(full("staff-office", realms=[{**office, "type": kind}]), [])
         # A group with fewer rights
         full("staff-office", role="Agent", acl=(sees, realm, entry("bob@pve", "See", "/vms")))
