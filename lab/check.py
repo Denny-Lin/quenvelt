@@ -925,16 +925,18 @@ def templates():
 def not_propagated():
     """Permissions.Modify without the tick at "Propagate"."""
     no_pools()
+    node("qm create 207 --name fresh --memory 256")  # one that no other entry in the permissions names
+    settle()
     me = user("stayer", ("/", "PVEAuditor"), ("/vms/101", "PVEAuditor"))
     node("pveum acl modify /vms --propagate 0 --users stayer@pve --roles Administrator")
     r, c = look(*me), Client(*me)
-    same("not propagated: claimed", ways(r, 102)[:1], ["give itself every right on it"])
+    same("not propagated: claimed", ways(r, 207)[:1], ["give itself every right on it"])
     same("not propagated: not with an entry of its own", ways(r, 101), [])
-    same("not propagated: not before", c("PUT", "/nodes/pve/qemu/102/config", description="x")[0], 403)
+    same("not propagated: not before", c("PUT", "/nodes/pve/qemu/207/config", description="x")[0], 403)
     same("not propagated: changes the entry", c("PUT", "/access/acl", path="/vms", users="stayer@pve", roles="Administrator", propagate=1)[0], 200)
-    same("not propagated: has it now", c("PUT", "/nodes/pve/qemu/102/config", description="x")[0], 200)
+    same("not propagated: has it now", c("PUT", "/nodes/pve/qemu/207/config", description="x")[0], 200)
     same("not propagated: but not 101", c("PUT", "/nodes/pve/qemu/101/config", description="x")[0], 403)
-    node("qm set 102 --delete description")
+    node("qm destroy 207")
 
     me = user("stayer2")
     node("pveum acl modify /vms --propagate 0 --users stayer2@pve --roles Administrator")
