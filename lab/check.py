@@ -1930,13 +1930,15 @@ def hotplug_switched_off():
     def sees(tries=1):
         for _ in range(tries):  # the kernel of a slow guest takes a while
             time.sleep(5)
-            new = len(re.findall(r"\bsd[a-z]", node("qm guest exec 100 -- ls /sys/block"))) - before
+            names = json.loads(node("qm guest exec 100 -- ls /sys/block"))["out-data"].split()
+            new = sum(name.startswith("sd") for name in names) - before
             if new:
                 break
         return new
 
     before = 0
     before = sees()
+    same("hotplug: sees the disk that it has", before, 1)
     r = look(*me)
     same("hotplug: off: claimed", ways(r, 353), [how.format("")])
     same("hotplug: off: with the next start", "once somebody restarts guest 100" in conditions(r, 353), True)
