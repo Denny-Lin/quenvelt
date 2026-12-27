@@ -54,7 +54,8 @@ Nothing is sent before the certificate is accepted. If it is not trusted, `quenv
 shows the fingerprint that it found.
 
 If the account has a second factor, `quenvelt` asks for the code of the authenticator app. Other
-kinds of second factor do not work yet.
+kinds of second factor do not work yet. An account from an OpenID Connect realm has no password
+that works here, so use an API token of it.
 
 Exit code: 0 done, 1 error, 2 wrong usage, 130 stopped with Ctrl-C.
 
@@ -85,15 +86,15 @@ the answer can be `MAYBE`, with the names of the groups and users that it can ta
 |---|---|
 | run commands or set a password with the guest agent | `VM.GuestAgent.Unrestricted`, on Proxmox VE 8 `VM.Monitor`. If the agent is off, also `VM.Config.Options` and `VM.PowerMgmt` |
 | write or read files with the guest agent, on Proxmox VE 9 | `VM.GuestAgent.FileWrite` or `VM.GuestAgent.FileRead`, and the same if the agent is off |
-| set a new password or SSH key with cloud-init | `VM.Config.Cloudinit`. Before qemu-server 9.2.11, `VM.Config.Network` is enough. `VM.PowerMgmt` to restart the guest, or it works after the next restart |
+| set a new password or SSH key with cloud-init | `VM.Config.Cloudinit`. Before qemu-server 9.2.11, `VM.Config.Network` is enough. If the guest has no cloud-init drive, `VM.Config.CDROM` to add one. `VM.PowerMgmt` to restart the guest, or it works after the next restart |
 | start a virtual machine from another CD | `VM.Config.CDROM`, `VM.PowerMgmt`, `VM.Console`, and `Datastore.Audit` or `Datastore.AllocateSpace` on a storage with a CD image. With `Datastore.AllocateTemplate` as well, it can bring its own |
 | start a virtual machine from a CD image that works without a console | `VM.Config.CDROM`, `VM.Config.Disk` for the boot order, `VM.PowerMgmt`, and `Datastore.AllocateTemplate` with one of the two rights above on a storage for CD images |
 | restart a virtual machine and start a root shell from its boot menu | `VM.Console` and `VM.PowerMgmt`. Works on many Linux guests, because few boot menus have a password. `VM.Console` alone is enough if the guest restarts on Ctrl+Alt+Del |
 | turn the console of a container into a root shell | `VM.Console`, `VM.Config.Options` and `VM.PowerMgmt` |
 | give a container another start command, which runs as root | `VM.Config.Options` and `VM.PowerMgmt`, on Proxmox VE 9 since pve-container 6.0.15 |
-| move the guest into a pool where the account may do more | `VM.Allocate` on the guest, and `Pool.Allocate` on this pool and on the one that the guest is in |
+| move the guest into a pool where the account may do more | `VM.Allocate` on the guest, and `Pool.Allocate` on this pool and on the one that the guest is in. With `Pool.Allocate` on `/pool` it can make a new pool for this |
 | restore a container over itself with a new root password | `VM.Backup` or `VM.Allocate`, `VM.PowerMgmt` and `VM.Console`, only on Proxmox VE 9. Without `VM.Console` it can set an SSH key instead, if the container keeps its network. This deletes its snapshots and everything that is not in the backup |
-| migrate the guest to a Proxmox VE that you control | `VM.Migrate`. On Proxmox VE 9 also `VM.Audit` and `VM.Config.Disk`, since qemu-server 9.2.13 and pve-container 6.1.15 |
+| migrate the guest to a Proxmox VE that you control | `VM.Migrate`, and `VM.Config.CDROM` to take out a CD first. On Proxmox VE 9 also `VM.Audit` and `VM.Config.Disk`, since qemu-server 9.2.13 and pve-container 6.1.15, and `VM.Config.Cloudinit` if cloud-init sets a password. Not for templates and their linked clones, and not for guests that have snapshots, replication, high availability, or devices or folders of the node |
 | copy the guest and open the copy | `VM.Clone`, or `VM.Backup`, on the guest |
 | open an existing backup as a new guest, also of a guest that is deleted | `VM.Backup` on the old guest, or `Datastore.Allocate` on the storage with the backup |
 | restore a backup over another guest that the account controls, whose data is then lost | the same, and `VM.Allocate` or `VM.Backup` on that guest |
@@ -108,6 +109,9 @@ The last four and a restore of a container over itself also need:
 
 - `Datastore.AllocateSpace` on a storage for the disks. Also on the one with the backup, unless the
   account has `Datastore.Allocate` there or restores the backup to its old number
+- for a clone of a running container, `VM.PowerMgmt` to stop it, or `VM.Snapshot`. For a clone of a
+  virtual machine, `Datastore.AllocateSpace` on the storage that is set for its memory, and
+  `Sys.Console` on `/` if it uses the CD drive of the node
 - `SDN.Use` on every network of the guest. With `VM.Config.Network` on the copy, a restore can
   also leave the network out, or on Proxmox VE 8 use another one
 - for a new guest, `VM.Allocate` and whatever opens it, on `/vms` or in a pool. `VM.PowerMgmt` to
@@ -165,6 +169,8 @@ again.
   Words in brackets after a way say what else has to be true.
   The agent of Red Hat Enterprise Linux and its relatives allows setting a password, but no
   commands and files, unless somebody changed that.
+- What a limited token may do with a new guest in a pool, if it only has some of the rights
+  through `/vms` and its user only has them through the pool, or the other way round.
 - Holes in old versions of Proxmox VE. It knows the rules of version 8.4 and 9.3. Where a rule
   changed during version 9, it names the package that has to be older or newer, or it goes by the
   stricter rule.
