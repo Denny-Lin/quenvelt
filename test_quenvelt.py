@@ -5001,7 +5001,8 @@ class Roots(unittest.TestCase):
         answers = {
             "/version": {"version": version}, "/nodes/one/storage": list(stores),
             "/cluster/resources": [guest(100, more.pop("kind", "qemu"), status=status)],
-            "/nodes/one/qemu/100/config": config or {"agent": 1, "scsi0": "x:vm-100-disk-0"},
+            "/nodes/one/qemu/100/config": config or {
+                "agent": 1, "memory": "2048", "scsi0": "x:vm-100-disk-0"},
             "/nodes/one/lxc/100/config": {"cmode": "shell"},
             **{f"/nodes/one/storage/{store['storage']}/content?{content}": []
                for store in stores for content in store["content"].split(",")},
@@ -5208,6 +5209,71 @@ class Roots(unittest.TestCase):
         self.assertEqual(self.folder(*self.INSIDE, "VM.Console", kind="lxc"), [])
         self.assertEqual(self.folder("VM.Config.Disk", "VM.PowerMgmt", "VM.GuestAgent.FileRead"),
                          [])
+
+    def test_a_folder_needs_a_size_of_the_memory(self):
+        """Older versions take it from the settings, where it can be missing."""
+        want = "share a folder of node one, such as /etc, with {} and change it as root in there"
+        since = "with qemu-server 9.2.16 or later"
+        memory, cpu = "VM.Config.Memory", "VM.Config.CPU"
+        given = " with memory=2048", " with numa=1", ""
+        config = {"agent": 1, "scsi0": "x:vm-100-disk-0"}
+        cases = (
+            ((), "8.4.1", []), ((memory,), "8.4.1", [0]), ((cpu,), "9.1.13", [1]),
+            ((memory, cpu), "8.4.1", [0]), ((), "9.2.29", [2]), ((memory,), "9.3.1", [2]),
+            ((), "9.2.10", [2]), ((memory,), "9.2.10", [0]),
+        )
+        for more, version, which in cases:
+            agent = "VM.Monitor" if version[0] == "8" else AGENT_RIGHT
+            mine = ["VM.Config.Disk", "VM.PowerMgmt", agent, *more]
+            packages = {} if version != "9.2.10" else {
+                "/nodes/one/apt/versions": quenvelt.Refused(403, "no")}
+            found = self.folder(*mine, version=version, config=config, **packages)
+            self.assertEqual(how(found), [
+                want.format(f"guest 100{given[n]}, restart it") for n in which], (more, version))
+            for step in found:
+                self.assertEqual(since in step["only"], version == "9.2.10" and which == [2])
+                self.assertEqual(any(right in step["needs"][-1] for right in more), which != [2])
+        for extra, count in (({"memory": 512}, 1), ({"numa": 1}, 1), ({"numa": 0}, 0)):
+            found = self.folder("VM.Config.Disk", "VM.PowerMgmt", "VM.Monitor", version="8.4.1",
+                                config={**config, **extra})
+            self.assertEqual(how(found), [want.format("guest 100, restart it")] * count)
+        # The same for a new guest, which has no settings yet
+        cds, new = {**BACKUPS, "storage": "cds", "content": "iso"}, [
+            "VM.Allocate", "VM.Config.Disk", "VM.Config.CDROM", "VM.PowerMgmt"]
+        rights = {"/storage/cds": ["Datastore.AllocateTemplate", "Datastore.AllocateSpace"]}
+        for more, version, which in cases:
+            found = self.folder(new=[*new, *more], stores=[cds], rights=rights, version=version,
+                                **{"/nodes/one/apt/versions": quenvelt.Refused(403, "no")})
+            self.assertEqual(how(found), [want.format(f"a new guest{given[n]}") for n in which])
+            self.assertEqual([step.get("only") for step in found],
+                             [since if version == "9.2.10" and which == [2] else None] * len(which))
+        found = self.folder(new=[ADMIN], stores=[cds], rights=rights, version="8.4.1")
+        self.assertEqual(how(found), [want.format("a new guest with memory=2048")])
+
+    def test_share_it_with_a_copy(self):
+        """It may not change the guest itself, but a clone of it."""
+        want = ("share a folder of node one, such as /etc, with a clone of guest 100{} and change "
+                "it as root in there")
+        new = ["VM.Allocate", "VM.Config.Disk", "VM.PowerMgmt", AGENT_RIGHT]
+        config = {"agent": 1, "scsi0": "disks:vm-100-disk-0"}
+        given = {"stores": [DISKS], "rights": {"/storage/disks": SPACE}, "new": new}
+        found = self.folder("VM.Clone", config=config, **given)
+        self.assertEqual(how(found), [want.format("")])
+        self.assertEqual(found[0]["needs"][2:], [
+            "VM.Clone", "Datastore.AllocateSpace on /storage/disks",
+            f"VM.Allocate, VM.PowerMgmt, {AGENT_RIGHT}, VM.Config.Disk on a clone of guest 100"])
+        self.assertEqual(found[0]["only"], "if the agent runs in the guest and allows it")
+        self.assertEqual(self.folder(config=config, **given), [])
+        for missing in new:
+            less = [right for right in new if right != missing]
+            self.assertEqual(self.folder("VM.Clone", config=config, **{**given, "new": less}), [])
+        # A clone has the size of its memory from the guest.
+        given["new"] = [right for right in new if right != AGENT_RIGHT] + ["VM.Monitor"]
+        for size, more, words in (({}, [], None), ({}, ["VM.Config.Memory"], " with memory=2048"),
+                                  ({"memory": 512}, [], "")):
+            more = {**given, "new": given["new"] + more}
+            found = self.folder("VM.Clone", version="8.4.1", config={**config, **size}, **more)
+            self.assertEqual(how(found), [] if words is None else [want.format(words)])
 
     def test_which_folders_it_can_change(self):
         """A permission stays when somebody deletes what it is for."""
@@ -5605,13 +5671,20 @@ class Disks(unittest.TestCase):
         """In a privileged one, it is the same user, so it does not matter whose files these are."""
         want = "attach its disk to guest 101{} and open it there"
         keep, since = " with idmap=passthrough", "with pve-container 6.1.6 or later"
+        able = "if root in guest 101 may open its files"
+        fits = f"{able}, or with the idmap that fits their owner"
         for its, other, version, words, only in (
             (1, 1, "8.4.1", "", None), (0, 0, "8.4.1", "", None), (1, 0, "8.4.1", "", None),
             (0, 1, "8.4.1", None, None), (0, 1, "9.1.12", keep, None), (0, 1, "9.1.2", keep, since),
-            (None, 1, "9.1.12", "", None), (None, 0, "8.4.1", "", None),
+            (None, 1, "9.1.12", "", fits), (None, 0, "8.4.1", "", None),
             (None, 1, "8.4.1", "", "if guest 100 is an unprivileged container"),
+            (None, 0, "9.3.1", "", None), (1, None, "9.3.1", "", fits),
+            (0, None, "9.3.1", "", fits), (0, None, "8.4.1", "", able),
+            (None, None, "8.4.1", "", able),
         ):
             given = {"/nodes/one/lxc/101/config": {"unprivileged": other}, "version": version}
+            if other is None:
+                given["/nodes/one/lxc/101/config"] = quenvelt.Refused(500, "broken")
             config = {"unprivileged": its}
             if its is None:  # only the storage shows that there is such a guest
                 disk = {"volid": "disks:vm-100-disk-0", "vmid": 100, "content": "rootdir"}
@@ -5767,6 +5840,58 @@ class Disks(unittest.TestCase):
         for path, mine in (("/vms/101", ["VM.Audit"]), ("/storage/images", [AUDIT])):
             less = {**rights, path: mine}
             self.assertEqual(self.in_new("VM.PowerMgmt", rights=less, **given), [], path)
+
+    def test_a_copy_can_be_on_the_node_with_the_disk(self):
+        """Its own disks are in a shared storage, but those of the other guest are not."""
+        new = ["VM.Allocate", "VM.Config.Disk", "VM.PowerMgmt", AGENT_RIGHT]
+        want = "attach its disk read-only to a clone of guest 101{} and open it there"
+        for node, home, words in (("two", "one", " on node two"), ("one", "two", " on node one"),
+                                  ("one", "one", ""), ("two", "two", "")):
+            for template, shared in ((1, 1), (0, 1), (1, 0)):
+                images = {**DISKS, "storage": "images", "shared": shared}
+                helper = {**guest(101, node=home, status="stopped"), "template": template}
+                found = self.in_new(rights={"/vms/101": ["VM.Audit", "VM.Clone"],
+                                            "/storage/images": SPACE}, new=new, **{
+                    "/nodes": [{"node": "one"}, {"node": "two"}],
+                    "/nodes/one/network": [], "/nodes/two/network": [],
+                    "/nodes/one/storage": [images], "/nodes/two/storage": [images],
+                    f"/nodes/{node}/storage": [images, DISKS],
+                    f"/nodes/{node}/storage/disks/content?images": [],
+                    "/cluster/resources": [guest(100, node=node), helper],
+                    f"/nodes/{node}/qemu/100/config": {"scsi0": "disks:vm-100-disk-0"},
+                    f"/nodes/{home}/qemu/101/config": {
+                        "scsi0": f"images:{'base' if template else 'vm'}-101-disk-0", "agent": 1}})
+                there = shared or node == home
+                self.assertEqual(how(found), [want.format(words)] if there else [],
+                                 (node, home, template, shared))
+
+    def test_which_users_a_restored_container_has(self):
+        """The lines with users of its own are lost, but not that it is a privileged one."""
+        new = ["VM.Allocate", "VM.Config.Disk", "VM.PowerMgmt", "VM.Console"]
+        ours = "attach its disk to a restored copy of guest 101{} and open it there"
+        lines = "lxc.idmap: u 0 200000 65536\nlxc.idmap: g 0 200000 65536\n"
+        for flag, version, words in (
+            ("unprivileged: 1\n", "8.4.1", ""), ("unprivileged: 1\n" + lines, "8.4.1", ""),
+            ("", "8.4.1", ""), (lines, "8.4.1", ""), ("", "9.3.1", ""),
+            ("unprivileged: 1\n", "9.3.1", ""),
+        ):
+            for its in (1, 0):
+                report = self.examine(
+                    {"/vms/100": ["VM.Audit"], "/vms/101": ["VM.Audit"], "/storage/bk": [
+                        "Datastore.Allocate", AUDIT], "/storage/disks": [*WHOLE_STORAGE, *SPACE]},
+                    new=new, more=[BACKUPS], kinds=("lxc", "lxc"), version=version,
+                    config={"rootfs": "disks:subvol-100-disk-0", "unprivileged": its},
+                    store={"type": "zfspool", "content": "rootdir"}, **{
+                        "/nodes/one/lxc/101/config": {"rootfs": "disks:subvol-101-disk-0"},
+                        "/nodes/one/storage/bk/content?backup": [{
+                            **backup(101, 1), "volid": "bk:backup/vzdump-lxc-101-x.tar.zst"}],
+                        SAVED: "rootfs: disks:subvol-101-disk-0\ncmode: shell\n" + flag})
+                found = next(e["ways"] for e in report["guests"] if e["id"] == 100)
+                root = "unprivileged" not in flag and version[0] == "8"
+                kept = " with idmap=passthrough" if not its and version[0] == "9" else words
+                possible = its or root or version[0] == "9"
+                self.assertEqual(how(found), [ours.format(kept)] * bool(possible),
+                                 (flag, version, its))
 
     def test_the_version_of_the_node_is_unknown(self):
         """It says which version it takes for every guest, not only for the first one."""
