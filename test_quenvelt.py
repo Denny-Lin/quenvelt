@@ -4720,6 +4720,38 @@ class Report(unittest.TestCase):
         report["maybe"] = {"groups": [], "users": [], "tokens": []}
         self.assertIn("Full control of Proxmox: no", quenvelt.show(report))
 
+    def test_other_rights(self):
+        """Rights that it does not follow are named, but not if there is full control."""
+        def others(rights, nodes=("one",), **answers):
+            answers["/nodes"] = [{"node": node} for node in nodes]
+            fake = Fake(rights, answers={f"/nodes/{node}/storage": [] for node in nodes} | answers)
+            report = quenvelt.examine(fake, "bob@pve")
+            return [(w["how"], w["needs"]) for w in report["others"]], quenvelt.show(report)
+
+        found, text = others({"/nodes/one": ["Sys.PowerMgmt", "Sys.Audit"]})
+        self.assertEqual(found, [("restart the node one or switch it off",
+                                  ["Sys.PowerMgmt on /nodes/one"])])
+        self.assertIn("\n\nWhat else it can do, which may lead further, but was not looked into:\n"
+                      "  - restart the node one or switch it off\n"
+                      "      with Sys.PowerMgmt on /nodes/one", text)
+        # Two nodes give one line, and only those where it has the right count.
+        for rights, names in (
+            (dict.fromkeys(("/nodes/one", "/nodes/two"), ["Sys.Console"]), "one, two"),
+            ({"/nodes/two": ["Sys.Console"]}, "two"),
+        ):
+            found = others(rights, ("one", "two"))[0]
+            self.assertEqual(found, [(f"open the login prompt of the node {names}",
+                                      [f"Sys.Console on {path}" for path in rights])])
+        for path, right in (("/storage", "Datastore.Allocate"), ("/mapping/dir", "Mapping.Modify"),
+                            ("/access/realm", "Realm.Allocate"), ("/sdn", "SDN.Allocate")):
+            self.assertEqual([needs for _, needs in others({path: [right]})[0]],
+                             [[f"{right} on {path}"]])
+            self.assertEqual(others({path: [right.replace("Modify", "Use").replace(
+                "Allocate", "Audit")]})[0], [])
+        found, text = others({"/": [ADMIN], "/nodes/one": ["Sys.PowerMgmt"]})
+        self.assertEqual(found, [])
+        self.assertNotIn("may lead further", text)
+
     def test_note_about_guests_that_are_not_listed(self):
         for privs, notes in ((["VM.Backup"], 1), (["Datastore.Audit"], 0), (["VM.Audit"], 0)):
             fake = Fake({}, {"/vms": privs})

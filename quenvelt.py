@@ -3228,8 +3228,40 @@ def examine(api, user):
         "unknown": unknown,
         "guests": guests,
         "backups": backup_reach(rights, storages, seen, states),
+        "others": [] if ways else other_rights(rights, nodes),
         "notes": notes,
     }
+
+
+# Rights that may lead further, but are not followed. {} is one of the nodes.
+OTHER_RIGHTS = (
+    ("Sys.Modify", "/", "change settings of the whole cluster, such as firewall and backup jobs"),
+    ("Sys.Console", "/", "start and stop guests through high availability"),
+    ("Sys.Modify", "/nodes/{}", "change the network, host names, services, certificates and "
+     "package sources of {}"),
+    ("Sys.Console", "/nodes/{}", "open the login prompt of {}"),
+    ("Sys.PowerMgmt", "/nodes/{}", "restart {} or switch it off"),
+    ("Datastore.Allocate", "/storage", "add storages, and change where the others are"),
+    ("SDN.Allocate", "/sdn", "change the networks of the cluster"),
+    ("Mapping.Modify", "/mapping/dir", "offer folders of the nodes to guests"),
+    ("Mapping.Modify", "/mapping/pci", "offer PCI devices of the nodes to guests"),
+    ("Mapping.Modify", "/mapping/usb", "offer USB devices of the nodes to guests"),
+    ("Realm.Allocate", "/access/realm", "change where users of other realms log in"),
+)
+
+
+def other_rights(rights, nodes):
+    """What else it may do that could lead further."""
+    ways = []
+    for privilege, path, does in OTHER_RIGHTS:
+        found = {}
+        for node in nodes.names if "{}" in path else [""]:
+            right = held(rights.ask(path.format(node)), privilege, path.format(node))
+            if right:
+                found[node] = right
+        if found:
+            ways.append(way(does.format(f"the node {', '.join(found)}"), *found.values()))
+    return ways
 
 
 def clean(text):
@@ -3329,6 +3361,9 @@ def show(report):
         if entry["unknown"]:
             what = " and ".join(entry["unknown"])
             lines.append(f"  {entry['storage']}: may have more backups, since {what}")
+    if report.get("others"):
+        lines += ["", "What else it can do, which may lead further, but was not looked into:"]
+        add(report["others"])
     for note in report["notes"]:
         lines += ["", "Note: " + note]
     return "\n".join(clean(line) for line in lines)
