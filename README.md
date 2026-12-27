@@ -97,7 +97,7 @@ the answer can be `MAYBE`, with the names of the groups and users that it can ta
 | copy the guest and open the copy | `VM.Clone`, or `VM.Backup`, on the guest |
 | open an existing backup as a new guest, also of a guest that is deleted | `VM.Backup` on the old guest, or `Datastore.Allocate` on the storage with the backup |
 | restore a backup over another guest that the account controls, whose data is then lost | the same, and `VM.Allocate` or `VM.Backup` on that guest |
-| on Proxmox VE 8, restore a backup over the same guest, which puts it into a pool of the account | `VM.Allocate` on the pool. The guest has to be off, not protected and in no pool, and the account needs the name of the backup |
+| on Proxmox VE 8, restore a backup over the same guest, which puts it into a pool of the account | `VM.Allocate` on the pool. The guest has to be off, not protected, and in no pool or in one that comes later in the alphabet. The account needs the name of the backup |
 
 Proxmox VE asks for no right on a backup that goes back to its old number, so the name of the
 backup is enough. It has the number of the guest and the time of the backup in it, and the log of

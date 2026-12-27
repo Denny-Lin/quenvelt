@@ -1615,6 +1615,9 @@ class Guests(unittest.TestCase):
         ])
         self.assertEqual(ways(version="9.3.1"), [])
         self.assertEqual(ways(pool="other"), [])
+        found = ways(pool="p2")  # the first pool in the alphabet counts
+        self.assertEqual(found[0]["only"].count("pool"), 0)
+        self.assertEqual(ways(pool="p2", version="9.3.1"), [])
         self.assertEqual(ways(template=1), [])
         self.assertEqual(ways(config={**config, "protection": 1}), [])
         self.assertEqual(ways(config={**config, "hostpci0": "0000:01:00.0"}), [])

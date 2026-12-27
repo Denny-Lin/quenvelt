@@ -1094,9 +1094,11 @@ class Guests:
     def pool_ways(self, guest, config, mine):
         """Restore a backup that it may not see over the same guest, into a pool of its own.
 
-        Version 8 asks only for the right to make a guest in this pool.
+        Version 8 asks only for the right to make a guest in this pool. If the guest is in
+        another pool, it is then in both, and the first one in the alphabet counts.
         """
-        if self.version >= (9,) or guest.get("template") or guest.get("pool"):
+        home = guest.get("pool")
+        if self.version >= (9,) or guest.get("template"):
             return []
         if guest.get("status") == "deleted" or is_on((config or {}).get("protection")):
             return []
@@ -1104,12 +1106,13 @@ class Guests:
         stop = runs and "VM.PowerMgmt" in mine
         known = also(
             KNOWS_BACKUP,
-            None if self.sees_pools else "if it is in no other pool",
+            None if home or self.sees_pools else "if it is in no other pool",
             "once somebody stops it" if runs and not stop else None,
         )
         places = [
             (f"over itself in the pool {name}", f"it in the pool {name}", mine | there)
             for name, there in self.pools.items()
+            if not home or name < home
         ]
         places = [(*place, "VM.Allocate", None, stop) for place in places]
         source = ("restore its backup", [], known, {guest.get("node")}, True)
