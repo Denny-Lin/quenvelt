@@ -415,8 +415,10 @@ class Api:
                 found = self._fingerprint()
                 raise Failure(
                     f"the certificate of {self.host} is not trusted ({error.verify_message}).\n"
-                    "Proxmox makes its own certificate, so this is common. The node shows the\n"
-                    "right fingerprint under System, Certificates. If it is this one, add\n"
+                    "Proxmox makes its own certificate, so this is common. To see the right\n"
+                    "fingerprint, open the node in the web interface, then System, Certificates,\n"
+                    "and view pveproxy-ssl.pem, or pve-ssl.pem if there is no such file. If it is\n"
+                    "this one, add\n"
                     f"--fingerprint {found}\n"
                     "With -k, any certificate is accepted, also that of somebody in between."
                 ) from None
@@ -2103,6 +2105,10 @@ def too_late(error):
     return isinstance(error, NoAnswer) or error.status >= 595
 
 
+# How two notes start, and what the result is without these storages: only a part of it.
+NO_STORAGES, HIDDEN_STORAGES = "the storages of node", "there may be more storages"
+
+
 def read_storages(nodes, rights, notes):
     """All storages the account can see, with the backups and CDs it may read."""
     storages, unread, down, unseen = {}, {}, {}, {}
@@ -2110,7 +2116,7 @@ def read_storages(nodes, rights, notes):
         try:
             entries = nodes.get(node, "/storage")
         except (Refused, NoAnswer) as error:
-            notes.append(f"the storages of node {node} are missing here: {error}")
+            notes.append(f"{NO_STORAGES} {node} are missing here: {error}")
             unseen[node] = str(error)
             continue
         for entry in entries:
@@ -2189,8 +2195,8 @@ def hidden_storages(rights, storages, notes):
         right = held(mine, "Datastore.Allocate", path)
         if right and not mine & {"Datastore.Audit", "Datastore.AllocateSpace"}:
             notes.append(
-                f"the account has {right}, but may not list what is there. Backups that it can "
-                "delete, guests that it can open from them, and CD images are missing here"
+                f"{HIDDEN_STORAGES}: the account has {right}, but may not list them. Backups that "
+                "it can delete, guests that it can open from them, and CD images are missing here"
             )
 
 
@@ -2833,6 +2839,7 @@ class Guests:
         self.sites = {}
         self.bridges = {}  # the nodes where each bridge is certain not to be such a network
         self.zones = self.find_zones()
+        self.trunks = {}  # see on_trunk
         try:
             self.replicated = {str(job["guest"]) for job in api.get("/cluster/replication")}
         except (Refused, NoAnswer):
@@ -3083,6 +3090,8 @@ class Guests:
         The server asks for the right on every VLAN. All those that no permission and no pool
         names have the same rights.
         """
+        if (path, trunks) in self.trunks:  # often, many guests have the same ones
+            return self.trunks[path, trunks]
         rights, name, known = self.rights, path.rpartition("/")[2], None
         parts = [f"{path}/{vlan}" for vlan in vlans(trunks)]
         few, world, asker = parts, rights.world, rights.now or rights
@@ -3095,7 +3104,9 @@ class Guests:
             known = f"if no permission takes the right to one of these VLANs of {name} away"
         each = [rights.ask(part) for part in few]
         each += [rights.below(path)] if len(few) < len(parts) else []
-        return held(set.intersection(*each), "SDN.Use", f"{path}/{trunks}"), few, known
+        right = held(set.intersection(*each), "SDN.Use", f"{path}/{trunks}")
+        self.trunks[path, trunks] = right, few, known
+        return right, few, known
 
     def unlisted(self, config, node=None):
         """The condition if a network is in no list of the server.
@@ -6039,7 +6050,9 @@ def show(report):
     lines += [f"  - {what}" for what in unknown]
     lines.append("")
 
-    guests, least = report["guests"], "at least " if unknown else ""
+    # Without the storages of a node, it knows no backups there, and not where a copy fits.
+    lacks = any(note.startswith((NO_STORAGES, HIDDEN_STORAGES)) for note in report["notes"])
+    guests, least = report["guests"], "at least " if unknown or lacks else ""
     if is_sure(control):
         lines.append("Guests and backups: all of them, because of the full control above")
         lines.append("Without it:")
@@ -6066,7 +6079,7 @@ def show(report):
     lines.append("")
 
     backups = report["backups"]
-    least = "at least " if unknown or any(entry["unknown"] for entry in backups) else ""
+    least = "at least " if least or any(entry["unknown"] for entry in backups) else ""
     more = sum(entry.get("maybe", 0) for entry in backups)
     lines.append(
         f"Backups it can delete: {least}{sum(b['deletable'] for b in backups)}"

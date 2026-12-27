@@ -4853,6 +4853,26 @@ class Backups(unittest.TestCase):
         for step in found[0]["ways"]:
             self.assertIn("could not be read", step["only"])
 
+    def test_the_counts_without_some_storages(self):
+        """They are only a part then, and the report says so."""
+        broken = quenvelt.Refused(500, "broken")
+        for rights, listed, note in (
+            ({"/storage/bk": SPACE}, [BACKUPS], None),
+            ({"/storage/bk": SPACE}, broken, "the storages of node one are missing here: 500"),
+            ({"/storage/x": ["Datastore.Allocate"]}, [],
+             "there may be more storages: the account has Datastore.Allocate on /storage/x, but"),
+        ):
+            fake = Fake(rights, {"/vms": ["VM.Audit"]}, answers={
+                "/cluster/resources": [guest(100)], "/nodes/one/qemu/100/config": {},
+                "/nodes/one/storage": listed, "/nodes/one/storage/bk/content?backup": []})
+            report = quenvelt.examine(fake, "bob@pve")
+            least = "at least " if note else ""
+            text = quenvelt.show(report)
+            self.assertIn(f"Guests it can take over: {least}0 of 1\n", text)
+            self.assertIn(f"Backups it can delete: {least}0 of 0", text)
+            self.assertEqual([line.startswith(note or "") for line in report["notes"]],
+                             [True] * bool(note))
+
     def test_the_kind_of_a_backup(self):
         """Only the start of the file name says it, not the storage or what follows the number."""
         date = "2026_01_01-01_00_00"
