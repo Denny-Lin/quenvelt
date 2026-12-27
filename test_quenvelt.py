@@ -6433,6 +6433,14 @@ class Waiting(unittest.TestCase):
         # A reset does not apply it.
         self.assertEqual(how(self.ways(mine[:2], now, later)), [shell.replace("restart", "reset")])
         self.assertEqual(self.ways(mine[:2], now, later, status="stopped"), [])
+        # While it is off, each way has to wait for a start, and not only one that names it.
+        mine = ["VM.Config.Cloudinit", "VM.Config.CDROM"]
+        want = ("withdraw its waiting change of ostype, add a cloud-init drive, set a new password "
+                "or SSH key with cloud-init")
+        for more in ([], ["VM.Console"]):
+            found = self.ways([*mine, *more], now, later, status="stopped", stores=[
+                {"storage": "disks", "type": "lvmthin", "content": "images"}])
+            self.assertIn(want, how(found))
         # One change helps after the restart, and the other one is in the way of something else.
         mine = ["VM.GuestAgent.FileRead", "VM.Config.Cloudinit", "VM.Config.CDROM"]
         self.storage = ["Datastore.AllocateSpace"]
@@ -12206,6 +12214,28 @@ class Together(unittest.TestCase):
                 ways = quenvelt.examine(fake, "bob@pve")["guests"][-1]["ways"]
                 copies = [step for step in ways if "copy its disk to guest 101" in step["how"]]
                 self.assertEqual([step["needs"][0] for step in copies], [want] if want else [])
+
+    def test_a_copy_of_a_disk_whose_owner_is_gone(self):
+        """The server only asks for the right on the path of the old owner. A guest that exists,
+        but that the account does not see, could also be on another node or be a container."""
+        for free, above, want in ((True, ["VM.Clone"], "VM.Clone on guest 200"), (True, [], None),
+                                  (False, ["VM.Clone"], None)):
+            rights = {"/vms/101": ["VM.Audit", "VM.Config.Disk", AGENT_RIGHT],
+                      "/vms/150": ["VM.Audit"], "/vms": above, "/storage/disks": [AUDIT, *SPACE]}
+            answer = {"/cluster/nextid?200": "200"} if free else {}
+            fake = Fake(rights, {"/vms": above}, answers={
+                "/nodes": [{"node": "one"}, {"node": "two"}],
+                "/nodes/one/storage": [{**DISKS, "shared": 1}],
+                "/cluster/resources": [guest(101), {**guest(150), "status": "stopped"}],
+                "/nodes/one/qemu/101/config": {"ostype": "win10", "agent": 1},
+                "/nodes/one/qemu/150/config": {
+                    "ostype": "win10", "scsi0": "disks:200/vm-200-disk-0.raw"}, **answer})
+            found = quenvelt.examine(fake, "bob@pve")["guests"]
+            ways = next(one["ways"] for one in found if one["id"] == 150)
+            copies = [step for step in ways if "copy its disk to guest 101" in step["how"]]
+            self.assertEqual([step["needs"][0] for step in copies], [want] if want else [])
+            only = "if its disk is not encrypted and if it gets into guest 101"  # no node is named
+            self.assertEqual([step["only"] for step in copies], [only] if want else [])
 
     def test_a_lock_only_keeps_it_from_more_than_the_files(self):
         """Nobody has to stop the owner of the disk, so the disk opens at once."""

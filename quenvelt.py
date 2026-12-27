@@ -2807,11 +2807,18 @@ def after_restart(direct, config, read_later, runs, power, sets=None, unsure=lam
         only = also(starts, step.get("only"), *only)
         return {**step, "only": only} if only else step
 
+    def effort(step):
+        """If the guest is off and it may not start it, all ways have to wait for that."""
+        waits = runs or again or LATER in step.get("only", "")
+        return rank(step if waits else {**step, "only": also(step.get("only"), LATER)})
+
     if later == config:
         return [started(step) if waits(step) or not runs else step for step in steps]
     for mixed, back in withdrawn(config, later) if sets else ():
         for step in direct(mixed):
-            if rank(step) < min(map(rank, steps), default=(4, 0)) and (waits(step) or not runs):
+            if effort(step) < min(map(effort, steps), default=(4, 0)) and (
+                waits(step) or not runs
+            ):
                 how = f"withdraw its waiting change of {' and '.join(back)}, {step['how']}"
                 listed = any(need.startswith("VM.Config.") for need in step["needs"])
                 needed = [*step["needs"], *([] if listed else [sets])]
@@ -5406,21 +5413,26 @@ class Guests:
             attached = needs
             if fixed or not self.is_for("qemu", disk.volume):
                 needs = None  # no system starts from that
-            # It takes no right on the storage to copy a disk, but its owner has to be there.
+            # It takes no right on the storage to copy a disk, but one on its owner, or on the path
+            # of an owner that does not exist any more.
             spaces, there, owner = {}, None, owner_of(disk.volume)
             other = owner != int(guest["vmid"])
             hidden = self.rights.unsure(f"/vms/{owner}", f"guest {owner}") if other else None
-            source = owners.get(owner) if other else None if gone else guest
-            clone, on = source and source["mine"], f" on guest {owner}" if other else ""
-            if source and str(owner) != owner_in_volume(disk.volume):  # no entry is for this path
+            source = owners.get(owner) if other else guest
+            left = gone if not other else owner and not source and self.is_free(owner)
+            clone, on = source["mine"] if source else (), f" on guest {owner}" if other else ""
+            if left and other:
+                clone = self.rights.ask(f"/vms/{owner}")
+            if (source or left) and str(owner) != owner_in_volume(disk.volume):
+                # No entry is for this path.
                 clone, on = self.rights.below("/vms"), f" on /vms/{owner_in_volume(disk.volume)}"
-            clone = source and held(clone, "VM.Clone")
+            clone = held(clone, "VM.Clone")
             if clone and disk.kind == "qemu" and self.takes("qemu", disk):
                 clone += on
-                where = nodes & {source["node"]} if source["visible"] else nodes
+                where = nodes if left or not source["visible"] else nodes & {source["node"]}
                 contents = "images", "vm-vol"
                 spaces = {node: storage_for(self.storages, node, *contents) for node in where}
-                if not source["visible"] and len(self.nodes.names) > 1:
+                if not left and not source["visible"] and len(self.nodes.names) > 1:
                     there = "if the guest is on node {}"
 
             def opened_in(machine):
