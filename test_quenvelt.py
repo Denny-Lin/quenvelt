@@ -39,8 +39,11 @@ class Fake:
     host = "pve.example.com"
 
     def __init__(self, rights, inherited=None, **answers):
-        self.rights = {path: dict.fromkeys(privs, 1) for path, privs in rights.items()}
         self.inherited = inherited or {}
+        self.rights = {
+            path: {name: int(name in self.inherited.get(path, ())) for name in privs}
+            for path, privs in rights.items()
+        }
         self.asked = []
         self.answers = {
             "/version": {"version": "9.3.1"},
@@ -339,7 +342,9 @@ class FullControl(unittest.TestCase):
         fake.rights["/access/groups"] = {ADMIN: 1}
         self.assertEqual(self.check(fake), ([], ["*"], ["*"]))
         self.assertEqual(self.check(fake, "bob@pve!t"), ([], ["*"], []))
-        fake.inherited["/access/realm"] = []
+        fake.inherited["/access/realm"] = []  # it can still give itself the realm
+        self.assertEqual(self.check(fake), ([], ["*"], ["*"]))
+        del fake.rights["/access"]
         self.assertEqual(self.check(fake), ([], ["*"], []))
         # A limited token gains from this if it has every right itself, which it cannot see.
         self.assertEqual(self.check(fake, "bob@pve!t"), ([], ["*"], []))
@@ -417,6 +422,9 @@ class FullControl(unittest.TestCase):
         ):
             fake = self.seeing(acl=[entry], **limits, **{"/access/groups": groups})
             self.assertEqual(self.check(fake, "bob@pve!t")[0], found)
+        fake = self.seeing(acl=[own, {**own, "roleid": "NoAccess"}], **limits,
+                           **{"/access/groups": groups})
+        self.assertEqual(self.check(fake, "bob@pve!t")[0], [])  # which beats the other role
 
     def test_a_group_that_the_list_leaves_out(self):
         """With NoAccess on a group, only the permissions show that it exists."""
@@ -1195,6 +1203,13 @@ class Guests(unittest.TestCase):
         self.assertIn("VM.Allocate, VM.Clone, VM.PowerMgmt", found[0]["needs"][-1])
         given["new"] = [ADMIN]
         self.assertEqual(how(self.copy(["VM.Backup"], {}, **given)), want)
+        # The restore cannot start the clone that is opened, also on version 8.
+        given["new"] = ["VM.Allocate", "VM.Console", "VM.Config.Options", "VM.Clone"]
+        self.assertEqual(self.copy(["VM.Backup"], {}, version="8.4.1", **given), [])
+        given["new"].append("VM.PowerMgmt")
+        found = self.copy(["VM.Backup"], {}, version="8.4.1", **given)
+        self.assertEqual(how(found), want)
+        self.assertIn("VM.PowerMgmt", found[0]["needs"][-1])
 
     def test_a_template_over_another_guest(self):
         privs = ["VM.Audit", "VM.PowerMgmt", "VM.Console", "VM.Config.Options", "VM.Clone"]
@@ -1777,6 +1792,15 @@ class Guests(unittest.TestCase):
         pool["/pool/p"] = ["VM.Allocate", "VM.Console", "Pool.Audit"]
         self.assertEqual(ways(pool="p2", version="9.3.1"), [])
         self.assertEqual(ways(template=1), [])
+        # It does not see the pools, but the name of one is enough.
+        given = {"stores": [DISKS], "version": "8.4.1", "paths": {"/storage/disks": SPACE}}
+        for home, words in ((None, "a pool"), ("Kunde", "a pool with a name before Kunde")):
+            found = self.ways([], config, inherited={"/pool": ["VM.Allocate", "VM.Console"]},
+                              guest={"status": "stopped", "pool": home}, **given)
+            want = [f"restore its backup over itself in {words} and open that"]
+            self.assertEqual(how(found), want)
+            self.assertIn("if it knows the name of a pool", found[0]["only"])
+            self.assertTrue(found[0]["needs"][-1].endswith("on it in that pool"))
         seen["inherited"]["/pool"] += ["Pool.Allocate", "VM.Allocate", "VM.Console"]
         for home, words in ((None, "a new pool"), ("Kunde", "a new pool with a name before Kunde"),
                             ("7", None)):
@@ -1922,6 +1946,42 @@ class Guests(unittest.TestCase):
         ):
             fake = Fake({"/vms/100": ["VM.Console"]}, answers={"/cluster/nextid": answer})
             self.assertEqual(len(quenvelt.examine(fake, "bob@pve")["guests"]), count)
+
+    def test_permissions_that_are_not_propagated(self):
+        """The account can make an entry that is."""
+        answers = {"/cluster/resources": [guest(100)], "/nodes/one/qemu/100/config": {}}
+        for rights, want in (
+            ({"/vms": [ADMIN]}, ["give itself every right on it"]),
+            ({"/vms": [ADMIN], "/vms/100": ["VM.Audit"]}, []),  # its own entry counts
+            ({"/vms": ["VM.Audit"]}, []),
+            ({"/nodes": [ADMIN]}, []),
+        ):
+            report = quenvelt.examine(Fake(rights, answers=answers), "bob@pve")
+            self.assertEqual(how(report["guests"][0]["ways"])[:1], want)
+
+    def test_a_right_that_is_propagated_but_taken_away_again(self):
+        """The server shows a path with NoAccess like one without any entry: not at all."""
+        fake = Fake({"/vms": [ADMIN], "/vms/100": []}, {"/vms": [ADMIN]})
+        rights = quenvelt.Rights(fake)
+        self.assertEqual(rights.ask("/vms/100"), set())
+        self.assertEqual(rights.ask("/vms/101"), {ADMIN})
+        for value in (0, "0"):
+            fake.rights["/vms"] = {ADMIN: value}
+            self.assertEqual(quenvelt.Rights(fake).ask("/vms/100"), {ADMIN})
+        fake.rights["/vms"] = {ADMIN: "1"}
+        self.assertEqual(quenvelt.Rights(fake).ask("/vms/100"), set())
+
+    def test_guests_that_it_may_not_list(self):
+        words = "the account {} on all guests, but may not list them"
+        for rights, above, want in (
+            ({"/vms": [ADMIN]}, {}, [words.format("can give itself every right")]),
+            ({}, {"/vms": ["VM.Console"]}, [words.format("has rights")]),
+            ({}, {"/vms": ["VM.Console", "VM.Audit"]}, []),
+            ({}, {"/vms": ["Pool.Audit"]}, []),
+            ({"/vms": ["VM.Console"]}, {}, []),
+        ):
+            fake = Fake(rights, above, answers={"/cluster/resources": []})
+            self.assertEqual(quenvelt.examine(fake, "bob@pve")["notes"], want)
 
     def test_one_question_for_all_guests_without_an_entry(self):
         fake = Fake({"/vms": ["VM.Audit"]}, {"/vms": ["VM.Audit"]})
