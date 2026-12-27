@@ -13,6 +13,7 @@ import collections
 import copy
 import datetime
 import errno
+import functools
 import getpass
 import hashlib
 import http.client
@@ -209,7 +210,12 @@ def order(version):
             # A tilde comes before the end, the end before letters, and those before the rest.
             key += [-1 if c == "~" else ord(c) + 256 * (not c.isalpha()) for c in letters]
             key += [0, int(digits or 0)]
-        return key
+        return functools.cmp_to_key(compare)(key)
+
+    def compare(one, other):
+        # Behind the end, there is only zero, so 9.2 and 9.2-0 are the same.
+        pairs = itertools.zip_longest(one, other, fillvalue=0)
+        return next((a - b for a, b in pairs if a != b), 0)
 
     epoch, _, rest = version.rpartition(":")
     upstream, _, revision = rest.rpartition("-") if "-" in rest else (rest, "", "")
@@ -2156,6 +2162,12 @@ def starts_from_cd(config):
     return bool(re.match("(legacy=)?d", boot))
 
 
+def on_one_of(nodes):
+    """The condition that a guest is on one of these nodes."""
+    names = nodes if len(nodes) < 6 else [*nodes[:4], f"one of {len(nodes) - 4} others"]
+    return f"if the guest is on node {' or '.join(names)}"
+
+
 def lock_of(guest):
     """The condition to change, copy, start or stop a guest, if something has locked it."""
     lock = guest.get("lock")
@@ -2556,6 +2568,7 @@ class Guests:
         self.read = {}  # the settings in the backups that it looked at
         self.older = 0  # how many of these are not the newest
         self.made = {}  # see new_machines
+        self.unseen = {}  # see unseen_ways
         self.templates = {}  # which storages have a template for a container
         self.maps = {}  # the mapped devices of every node
         self.here = {}  # the bridges and networks of every node that listed them
@@ -3245,7 +3258,8 @@ class Guests:
             return
         if not source.storage:
             if not guest["visible"]:
-                source = source._replace(only=also(source.only, NOT_CHANGED))
+                only = also(source.only, NOT_CHANGED, self.where_before(guest))
+                source = source._replace(only=only)
             yield source, config, guest.get("template")
             return
         storage, unread, seen = self.storages[source.storage], set(), []
@@ -3547,9 +3561,11 @@ class Guests:
         if guest["visible"]:
             return None
         name = "container" if guest["type"] == "lxc" else "virtual machine"
-        still = f"if it is still a {name} and not protected"
-        many = len(self.nodes.names) > 1
-        return also(still, f"if the guest is on node {guest['node']}" if many else None)
+        return also(f"if it is still a {name} and not protected", self.where_before(guest))
+
+    def where_before(self, guest):
+        """The condition if only a backup says on which node a guest is."""
+        return on_one_of([guest["node"]]) if len(self.nodes.names) > 1 else None
 
     def of_itself(self, guest, sources):
         """Where a backup can come from that goes back over the guest. It stays on its node."""
@@ -3702,18 +3718,7 @@ class Guests:
         kind, template = guest.get("type"), guest.get("template")
         version = self.release(guest.get("node"))
         if not guest["visible"] and guest.get("status") != "deleted":
-            # A guest is there, but only a backup may say what it is, maybe of another one that had
-            # the same number before.
-            cd, image = cd_for(self.storages, None), image_for(self.storages, None)
-            for name, found in (
-                ("virtual machine", vm_ways(mine, None, cd, version, image=image)),
-                ("container", container_ways(mine, None, version)),
-            ):
-                for step in found:
-                    later = "VM.PowerMgmt" in step["needs"] or LATER in step.get("only", "")
-                    what = f"a {name} and no template" if later else f"a {name} that runs"
-                    step["only"] = also(f"if it is {what}", step.get("only"))
-                    ways.append(step)
+            ways += self.unseen_ways(mine)
             if kind is None:
                 return ways
         # A backup in the mode "stop" restarts a guest that runs.
@@ -3814,6 +3819,32 @@ class Guests:
                 if "only" in keys and rank(keys) < min(map(rank, ways)):
                     ways.append(keys)
         return ways
+
+    def unseen_ways(self, mine):
+        """The ways into a guest that is there, but that the server does not list.
+
+        Only a backup may say what it is and where, maybe of another one that had the same number
+        before. So it can be of any kind and on every node.
+        """
+        key = frozenset(mine), self.versions()
+        if key not in self.unseen:
+            self.unseen[key] = ways = {}
+            for node in self.nodes.names:
+                version = self.release(node)
+                cd, image = cd_for(self.storages, node), image_for(self.storages, node)
+                for name, found in (
+                    ("virtual machine", vm_ways(mine, None, cd, version, image=image)),
+                    ("container", container_ways(mine, None, version)),
+                ):
+                    for step in found:
+                        later = "VM.PowerMgmt" in step["needs"] or LATER in step.get("only", "")
+                        what = f"a {name} and no template" if later else f"a {name} that runs"
+                        only = also(f"if it is {what}", step.get("only"))
+                        same = step["how"], tuple(step["needs"]), only, step.get("reads", False)
+                        ways.setdefault(same, []).append(node)
+        for (how, needs, only, reads), nodes in self.unseen[key].items():
+            where = None if len(nodes) == len(self.nodes.names) else on_one_of(nodes)
+            yield way(how, *needs, only=also(only, where), **({"reads": True} if reads else {}))
 
     def fixed(self, volume, kind="qemu"):
         """True for the disk of a template that no guest of this kind can write to."""

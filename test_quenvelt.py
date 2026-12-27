@@ -3620,6 +3620,44 @@ class Guests(unittest.TestCase):
                 seen.append(found)
             self.assertEqual(*seen)
 
+    def test_an_unseen_guest_can_be_on_any_node(self):
+        """So it needs a way on each of them, or the condition says on which."""
+        start = "give it another start command, which runs as root, and restart it"
+        iso = "upload a CD image that opens the disk by itself and start it from that"
+        names = [f"n{number}" for number in range(7)]
+
+        def ways(mine, versions, stores=None):
+            answers = {"/cluster/resources": [], "/version": {"version": "9.3.1"},
+                       "/nodes": [{"node": name} for name in names[:len(versions)]]}
+            for number, (name, version) in enumerate(zip(names, versions)):
+                answers[f"/nodes/{name}/version"] = {"version": version}
+                answers[f"/nodes/{name}/network"] = []
+                answers[f"/nodes/{name}/storage"] = [ISOS] if number in (stores or ()) else []
+                answers[f"/nodes/{name}/storage/cds/content?iso"] = []
+            fake = Fake({"/vms/100": mine, "/storage/cds": ["Datastore.AllocateTemplate", AUDIT,
+                                                           "Datastore.AllocateSpace"]},
+                        answers=answers)
+            return quenvelt.examine(fake, "bob@pve")["guests"][0]["ways"]
+
+        mine, new, old = ["VM.Config.Options", "VM.PowerMgmt"], "9.3.1", "8.4.1"
+        kind = "if it is a container and no template"
+        for versions, where in (
+            ([new], ""), ([new, new], ""), ([old, new], " and if the guest is on node n1"),
+            ([new, old, new], " and if the guest is on node n0 or n2"),
+            ([new] * 6 + [old], " and if the guest is on node n0 or n1 or n2 or n3 or one of 2 "
+                                "others"),
+        ):
+            found = ways(mine, versions)
+            self.assertEqual((how(found), found[0]["only"]), ([start], kind + where), versions)
+        self.assertEqual(ways(mine, [old, old]), [])
+        mine = ["VM.Config.CDROM", "VM.Config.Disk", "VM.PowerMgmt"]
+        for stores, where in (((0, 1), ""), ((1,), " and if the guest is on node n1"), ((), None)):
+            found = ways(mine, [new, new], stores)
+            self.assertEqual(how(found), [iso] if where is not None else [])
+            if found:
+                self.assertEqual(found[0]["only"], "if it is a virtual machine and no template and "
+                                                   f"if its disk is not encrypted{where}")
+
     def test_a_scheduled_backup(self):
         """The job runs as root, so nobody asks for a right on the guest."""
         new = ["VM.Allocate", "VM.PowerMgmt", "VM.Console"]
@@ -4884,6 +4922,11 @@ class Versions(unittest.TestCase):
                  "9.2.11", "10.0", "1:1.0"]
         self.assertEqual(sorted(names[::-1], key=quenvelt.order), names)
         self.assertEqual(quenvelt.order("9.02"), quenvelt.order("9.2"))
+        for same in ("9.2-0", "9.2-00", "0:9.2"):
+            self.assertEqual(quenvelt.order(same), quenvelt.order("9.2"), same)
+        names = ["9.2~~", "9.2~", "9.2-0~~a", "9.2-0~test1", "9.2-0", "9.2-0a", "9.2-0+a",
+                 "9.2-0.1"]
+        self.assertEqual(sorted(names[::-1], key=quenvelt.order), names)
 
     def test_rule(self):
         rule = quenvelt.Rule("x", "9.2.11", (9, 2, 29))
