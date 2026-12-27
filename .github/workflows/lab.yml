@@ -67,7 +67,12 @@ jobs:
           key: pve-${{ matrix.pve }}-${{ hashFiles('lab/*.sh') }}
       - name: Try everything
         run: |
-          bash lab/vm.sh start
+          # The node needs a source of random numbers that it can pass on to a guest.
+          mkdir -p work/bin
+          printf '#!/bin/sh\nexec /usr/bin/qemu-system-x86_64 "$@" -device virtio-rng-pci\n' > work/bin/qemu-system-x86_64
+          chmod +x work/bin/qemu-system-x86_64
+          PATH="$PWD/work/bin:$PATH" bash lab/vm.sh start
+          bash lab/vm.sh run 'cat /sys/devices/virtual/misc/hw_random/rng_current'
           python3 lab/check.py
       - if: always()
         uses: actions/upload-artifact@v7

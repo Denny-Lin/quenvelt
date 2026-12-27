@@ -1490,14 +1490,15 @@ def balancer():
     same("balancer: it is stopped here", "stopped" in node("pct status 200"), True)
     print(node("pct stop 930; pct destroy 930; pct unlock 200; pct start 200", check=False))
 
-    node("qm status 101 | grep -q running || qm start 101")
+    # A drive that somebody adds to a running machine only counts after its next start.
+    node("qm stop 101; qm set 101 --ide2 local:iso/alpine-virt.iso,media=cdrom; qm start 101")
     settle()
-    node("qm set 101 --ide2 local:iso/alpine-virt.iso,media=cdrom")
     machine = {"target_vmid": 931, "online": 1, **given}
     same("balancer: not with a CD: no claim", ways(look(*me), 101), [])
     same("balancer: not with a CD", c.task("POST", "/nodes/pve/qemu/101/remote_migrate", **machine) == "OK", False)
     node("qm unlock 101; qm destroy 931", check=False)
-    node("qm set 101 --delete ide2")
+    node("qm stop 101; qm set 101 --delete ide2; qm start 101")
+    settle()
     same("balancer: claims the machine", ways(look(*me), 101), [how])
     done = c.task("POST", "/nodes/pve/qemu/101/remote_migrate", **machine)
     same("balancer: sends the machine", done, "OK")
@@ -1581,21 +1582,19 @@ def snapshots():
                "pct stop 200; for p in '940 thin' '941 tank'; do set -- $p; pct clone 200 $1 --full 1 --storage $2 --hostname snap$1; pct start $1; pct snapshot $1 before; done; "
                "pct start 200; pct list; pvesm status", check=False))
     settle()
-    for number, storage, works in ((940, "thin", True), (941, "tank", False)):
+    for number, storage in ((940, "thin"), (941, "tank")):
         me = user("snapper", (f"/vms/{number}", "CtClone2"), ("/pool/farm", "PoolMaker"), ("/storage/disks", "PVEDatastoreUser"),
                   ("/sdn/zones/localnetwork/vmbr0", "PVESDNUser"))
         r, c = look(*me), Client(*me)
         step = next(g["ways"] for g in r["guests"] if g["id"] == number)
         same(f"snapshot on {storage}: claimed", [(w["how"], w["only"]) for w in step],
-             [("clone its snapshot before as a new guest in the pool farm and open that", "if its storage can copy a snapshot, which ZFS cannot")])
+             [("clone its snapshot before as a new guest in the pool farm and open that", "if its storage can copy a snapshot")])
         given = {"newid": 942, "pool": "farm", "full": 1, "storage": "disks"}
         same(f"snapshot on {storage}: not without it", c.task("POST", f"/nodes/pve/lxc/{number}/clone", **given) == "OK", False)
         node("pct destroy 942", check=False)
         done = c.task("POST", f"/nodes/pve/lxc/{number}/clone", snapname="before", **given)
-        same(f"snapshot on {storage}: clones it", done == "OK", works)
-        if not works:
-            print(done)
-        else:
+        same(f"snapshot on {storage}: clones it", done, "OK")
+        if done == "OK":
             same("snapshot: switches the console", c("PUT", "/nodes/pve/lxc/942/config", cmode="shell")[0], 200)
             same("snapshot: is root in the clone", open_copy("snapshot", c, 942), True)
         node(f"pct stop 942; pct destroy 942; pct stop {number}; pct destroy {number}", check=False)
@@ -1690,7 +1689,19 @@ def known_name():
     if not NINE:
         same("into its pool: switches the console", c("PUT", "/nodes/pve/lxc/342/config", cmode="shell")[0], 200)
         same("into its pool: is root in it", open_copy("into its pool", c, 342), True)
-        node("pct stop 342; pct set 342 --delete cmode; pvesh set /pools --poolid lab --vms 342 --delete 1")
+        # In two pools, the first one in the alphabet counts.
+        for other, wins in (("zoo", True), ("aaa", False)):
+            node(f"pct stop 342; pct set 342 --delete cmode; pvesh set /pools --poolid lab --vms 342 --delete 1; "
+                 f"pvesh create /pools --poolid {other}; pvesh set /pools --poolid {other} --vms 342", check=False)
+            settle()
+            r = look(*me)
+            same(f"from the pool {other}: claimed", any(h.startswith("restore its backup over itself in the pool lab") for h in ways(r, 342)), wins)
+            same(f"from the pool {other}: not before", c("PUT", "/nodes/pve/lxc/342/config", cmode="shell")[0], 403)
+            same(f"from the pool {other}: restores it", c.task("POST", "/nodes/pve/lxc", vmid=342, **old), "OK")
+            time.sleep(3)
+            same(f"from the pool {other}: has it", c("PUT", "/nodes/pve/lxc/342/config", cmode="shell")[0] == 200, wins)
+            node(f"pvesh set /pools --poolid {other} --vms 342 --delete 1; pvesh delete /pools --poolid {other}", check=False)
+        node("pct stop 342; pct set 342 --delete cmode; pvesh set /pools --poolid lab --vms 342 --delete 1", check=False)
 
     # Over itself, without any right on the storage with the backups
     key = node("rm -f /root/labkey*; ssh-keygen -q -t ed25519 -N '' -C of-nobody -f /root/labkey; cat /root/labkey.pub").strip()
