@@ -4691,7 +4691,9 @@ class Guests:
         It has to get into the guest itself. A copy of that does not have the disk. After some
         ways, the guest has other settings than now, for example those of a snapshot.
         """
-        machines, configs = [], {guest.get("vmid"): config for guest, config, _ in self.guests}
+        # Another guest may have had a number before, and only its backups are left.
+        now = [(guest["vmid"], config) for guest, config, _ in self.guests if guest["visible"]]
+        machines, configs = [], dict(now)
         for guest, ways in found:
             off = self.off(guest)  # this counts for all of them, see wait_for_node
             right, number = held(guest["mine"], "VM.Config.Disk"), guest["vmid"]
@@ -5346,11 +5348,12 @@ class Guests:
     def unlisted_backups(self):
         """Say which backups it may not list now, but once it has given itself another right."""
         every = self.rights.below("/vms")
-        whose, moved = [], []
+        whose, moved, seen = [], [], set()
         for guest, _ in self.found:
             number, home, mine = guest["vmid"], guest.get("pool"), guest["mine"]
-            if "VM.Backup" in mine:
+            if "VM.Backup" in mine or number in seen:
                 continue
+            seen.add(number)  # an earlier guest with this number comes after the one of now
             if "Permissions.Modify" in mine:
                 whose.append(str(number))
             elif held(mine, "VM.Allocate") and (not home or self.may_fill(home)):

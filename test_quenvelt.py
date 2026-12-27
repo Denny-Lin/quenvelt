@@ -4871,6 +4871,50 @@ class Backups(unittest.TestCase):
                     self.assertEqual(quenvelt.type_of({**item, **more}), its, (name, more))
                     self.assertEqual(quenvelt.backup_kind({**item, **more}), want, (name, more))
 
+    def test_a_number_that_another_guest_had(self):
+        """Its old backup changes nothing for the guest that has the number now."""
+        old = {**backup(100, 1), "volid": "old:backup/vzdump-lxc-100-2020_01_01-00_00_00.tar",
+               "subtype": "lxc"}
+        rights = {"/storage/bk": SPACE, "/storage/old": WHOLE_STORAGE, "/storage/disks": SPACE,
+                  "/vms/100": ["VM.Audit", "VM.Config.Disk", AGENT_RIGHT, "Permissions.Modify"],
+                  "/vms/101": ["VM.Audit", "Permissions.Modify"]}
+        for hotplug in ("1", "0"):
+            reports = []
+            for backups in ([], [old]):
+                fake = Fake(rights, answers={
+                    "/cluster/resources": [guest(100), guest(101)],
+                    "/nodes/one/storage": [BACKUPS, DISKS, {**BACKUPS, "storage": "old"}],
+                    "/nodes/one/storage/old/content?backup": backups,
+                    **{f"/nodes/one/qemu/{number}/config": {
+                        "agent": 1, "ostype": "l26", "hotplug": hotplug,
+                        "scsi0": f"disks:vm-{number}-disk-0"} for number in (100, 101)}})
+                reports.append(quenvelt.examine(fake, "bob@pve"))
+            self.assertEqual([entry["type"] for entry in reports[1]["guests"]],
+                             ["qemu", "lxc", "qemu"])
+            self.assertEqual(reports[1]["guests"][::2], reports[0]["guests"])
+            entry = next(one for one in reports[1]["backups"] if one["storage"] == "bk")
+            self.assertIn("it can give itself the right to see those of guests 100, 101",
+                          entry["unknown"])
+
+    def test_a_disk_in_a_guest_whose_number_another_one_had(self):
+        """The settings of the guest of now still count, and not that this one is gone."""
+        old = {**backup(101, 1), "volid": "bk:backup/vzdump-lxc-101-2020_01_01-00_00_00.tar",
+               "subtype": "lxc"}
+        rights = {"/storage/bk": WHOLE_STORAGE, "/storage/disks": WHOLE_STORAGE,
+                  "/vms/100": ["VM.Audit"], "/vms/101": ["VM.Audit", "VM.Config.Disk", AGENT_RIGHT]}
+        found = []
+        for backups in ([], [old]):
+            fake = Fake(rights, answers={
+                "/cluster/resources": [guest(100), guest(101)],
+                "/nodes/one/storage": [BACKUPS, DISKS],
+                "/nodes/one/storage/bk/content?backup": backups,
+                **{f"/nodes/one/qemu/{number}/config": {
+                    "agent": 1, "ostype": "l26", "scsi0": f"disks:vm-{number}-disk-0"}
+                   for number in (100, 101)}})
+            found.append(quenvelt.examine(fake, "bob@pve")["guests"][0]["ways"])
+        self.assertTrue(found[0])
+        self.assertEqual(found[1], found[0])
+
     def test_backups_that_it_can_give_itself(self):
         """It does not see them now, so the report says what is missing in the list."""
         move, start = ["VM.Allocate", "VM.Audit"], "it can give itself the right to see "
@@ -8736,6 +8780,17 @@ class Changes(unittest.TestCase):
     def ways(self, *acl, number=100, **more):
         report = self.cluster(*acl, **more).examine()
         return next((g["ways"] for g in report["guests"] if g["id"] == number), [])
+
+    def test_a_token_that_only_an_older_package_gives(self):
+        """Nobody knows if the server has it, so this is no way, but the report says so."""
+        for version, count in (("9.1.2", 1), ("9.2.10", 1), ("9.3.1", 0)):
+            report = self.cluster(**{"/version": {"version": version}}).examine()
+            package = f", but only with {quenvelt.OLD_PACKAGE}"
+            told = [line for line in report["unknown"] if line.endswith(package)]
+            self.assertEqual(len(told), count, version)
+            self.assertEqual(report["full_control"], [], version)
+            for line in told:
+                self.assertIn("make an API token for root@pam, which gives it every right", line)
 
     def test_the_rights_of_every_account(self):
         """The model gives the same answers as the server, for users, tokens and groups."""
