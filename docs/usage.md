@@ -60,7 +60,8 @@ Without installing it, write `python3 quenvelt.py` instead of `quenvelt`.
 
 `TARGET` is the name or address of any node of the cluster. `USER` is an account with its realm, such
 as `bob@pve` or `bob@pam`, or the full name of an API token, such as `'bob@pve!backup'`. Keep the
-single quotes: most shells treat `!` as something special.
+single quotes, because many shells treat `!` as something special. Only in the Windows Command
+Prompt, leave them out.
 
 | Option | Meaning |
 |---|---|
@@ -123,7 +124,7 @@ change the password of a real user. The text says so.
 | `full_control` | list of ways to full control. Empty if there is none |
 | `maybe` | leads that it could not settle: `groups` that it can put a user into and `users` that it can log in as, if it may not see what they are allowed to do, and users that it can make `tokens` for under the condition in `only`. `*` stands for names that it may not list |
 | `unknown` | why there may be a way to full control, or into more guests, that was not found. An empty `full_control` only means `no` if this and the lists in `maybe` are empty too |
-| `guests` | list with `id`, `name`, `type`, `status`, `template` and `ways`. `visible` is false if the server does not list the guest for this account. Then `name` is `null`, `status` is `deleted` if only backups or disks are left and `null` if not, and `type` comes from a backup or a disk, or is `null`. `template` is also false if it is not known. `unknown` says why ways may be missing |
+| `guests` | list with `id`, `name`, `type`, `status`, `template` and `ways`. `visible` is false if the server does not list the guest for this account. Then `name` is `null`, `status` is `deleted` if only backups or disks are left and `null` if not, and `type` comes from a backup or a disk, or is `null`. `template` is also false if it is not known. `unknown` says why ways may be missing. A number can be there twice, if a guest of the other kind had it before and has backups left |
 | `backups` | list with one entry for each storage that can hold backups: `storage`, its `type`, `ways`, `unknown`, and how many backups are `seen`, `opened` (it read their settings), `deletable`, and `maybe` deletable under a condition. `protected` is how many of the last two are protected, and `guests` has the numbers of their guests. In a storage of the type `pbs`, it can also read single files out of the `seen` ones, if the server allows it, which is certain for the `opened` ones |
 | `others` | rights that may lead further, in the same form as ways. Empty if full control is certain |
 | `notes` | what else you should know, such as what could not be read |
