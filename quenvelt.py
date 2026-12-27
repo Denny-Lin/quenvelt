@@ -1918,6 +1918,23 @@ class Guests:
             add(unseen, None, "a new pool", "Pool.Allocate")
         elif self.other_pool is not None:
             add(unseen, None, "a pool", known=KNOWS_POOL)
+        self.numbers = self.free_numbers()
+
+    def free_numbers(self):
+        """Places for a new guest with a number on which the account has rights of its own."""
+        listed = {str(guest["vmid"]) for guest in self.api.get("/cluster/resources", type="vm")}
+        others, found = self.rights.below("/vms"), {}
+        for path in sorted(self.rights.entries):
+            number, mine = path[len("/vms/") :], self.rights.ask(path)
+            if not re.fullmatch(r"/vms/\d+", path) or number in listed:
+                continue
+            if held(mine, "VM.Allocate") and not mine <= others and frozenset(mine) not in found:
+                if "VM.Audit" in mine or self.is_free(number):  # else the server would list it
+                    name = f"the new guest {number}"
+                    found[frozenset(mine)] = Place(
+                        f"as {name}", name, mine, ["VM.Allocate"], None, False, mine
+                    )
+        return list(found.values())
 
     def shows_pool_rights(self):
         """Does a guest in a pool have the rights of this pool, so that nothing denies them?"""
@@ -2217,9 +2234,9 @@ class Guests:
             one = "an older snapshot of it was"
             doubt(guest, f"{one if more == 1 else f'{more} older snapshots of it were'} not read")
 
-    def new_guests(self, node):
+    def new_guests(self, node=None):
         """Every place for a new guest."""
-        return self.places
+        return self.places + self.numbers
 
     def copy_ways(self, guest, config, sources, places, replace=False):
         """Copy the guest to one of these places, where the account then opens the copy.
@@ -2510,11 +2527,15 @@ class Guests:
             found += self.copy_ways(guest, config, [source], lambda node: [place], "itself")
         return best(found)
 
+    def elsewhere(self, guest):
+        """The condition if only a backup says on which node a guest is."""
+        if guest["visible"] or len(self.nodes.names) < 2:
+            return None
+        return f"if the guest is on node {guest.get('node')}"
+
     def of_itself(self, guest, sources):
         """Where a backup can come from that goes back over the guest. It stays on its node."""
-        node, there = guest.get("node"), None
-        if not guest["visible"] and len(self.nodes.names) > 1:
-            there = f"if the guest is on node {node}"
+        node, there = guest.get("node"), self.elsewhere(guest)
         if not any(source.storage and node in source.nodes for source in sources):
             # Nobody asks for a right on the backup of the same guest.
             sources = [*sources, Source(RESTORE, [], KNOWS_BACKUP, {node}, True)]
@@ -2836,13 +2857,16 @@ class Guests:
 
     def unseen_backups(self):
         """Say that a backup can be restored without a right on it, if this gets it anywhere."""
+        spaces = False
         for name, storage in self.storages.items():
             if "backup" in storage["content"]:
                 whole = held(storage["rights"], "Datastore.Allocate")
                 space = held(storage["rights"], "Datastore.AllocateSpace")
                 if whole or (space and "VM.Backup" in self.places[0].rights):
                     return  # it sees them all
-        for place in self.places:
+                spaces = spaces or bool(space)
+        own = [place for place in self.numbers if not (spaces and "VM.Backup" in place.rights)]
+        for place in [*self.places, *own]:
             for node in self.nodes.names:
                 for kind, *disks in (("qemu", "images", "vm-vol"), ("lxc", "rootdir", "ct-vol")):
                     if KNOWS_POOL in str(place.known):
@@ -2851,7 +2875,7 @@ class Guests:
                         continue
                     if self.open_copy(place, place.needs, None, node, kind, True):
                         which = "were deleted"
-                        if self.release(node) < (9,) and place != self.places[0]:
+                        if self.release(node) < (9,) and place in self.places[1:]:
                             which += (
                                 ", or are off, not protected, and in no pool or in one that "
                                 "comes later in the alphabet"
@@ -3050,7 +3074,7 @@ class Guests:
                     rights = [clone, spaces[node]]
                     known = also(there and there.format(node), hidden)
                     tries.append((f"start a copy of {words}", rights, known))
-                for (how, rights, only), place in itertools.product(tries, self.places):
+                for (how, rights, only), place in itertools.product(tries, self.new_guests()):
                     opened = self.open_copy(place, [*place.needs, *extra], new, node, "qemu", True)
                     if opened:
                         inside, more, condition = opened
@@ -3103,7 +3127,7 @@ class Guests:
             for guest, _ in found
             if guest["visible"] and guest["type"] == "qemu"
         }
-        makes = any(held(place.during, "VM.Config.Disk") for place in self.places)
+        makes = any(held(place.during, "VM.Config.Disk") for place in self.new_guests())
         attaches = any(held(guest["mine"], "VM.Config.Disk") for guest, _ in found)
         unseen = self.other_disks(found, configs) if makes or attaches else {}
         entries = []
@@ -3147,13 +3171,15 @@ class Guests:
 
         This is full control, as every node can change all permissions of the cluster.
         """
-        monitor = self.nodes.either(lambda: list(self.by_monitor()))
-        return best(monitor) + best(self.nodes.either(lambda: list(self.by_folder())))
+        # Another guest may have had a number before. Nothing of that one can be started.
+        there = [guest for guest, _ in self.found if guest.get("status") != "deleted"]
+        monitor = self.nodes.either(lambda: list(self.by_monitor(there)))
+        return best(monitor) + best(self.nodes.either(lambda: list(self.by_folder(there))))
 
     def new_machine(self, *wants):
         """What it takes to create and start a virtual machine with these rights on it, where."""
         wants = ["VM.Allocate", *wants, "VM.PowerMgmt"]
-        for place in self.places:
+        for place in self.new_guests():
             rights = place.rights
             every = "Permissions.Modify" in rights
             if every:
@@ -3163,15 +3189,16 @@ class Guests:
                 more = [need for need in place.needs if need not in rights]
                 yield [*more, f"{', '.join(inside)} on {place.name}"], place
 
-    def by_monitor(self):
+    def by_monitor(self, guests):
         """Version 8 lets the monitor of QEMU start any program, and QEMU runs as root."""
         if "Sys.Modify" not in self.rights.ask("/"):
             return
         whole, text = "Sys.Modify on /", "run commands as root on node {} with the monitor of {}"
-        for guest, _ in self.found:
-            node, number = guest.get("node"), guest["vmid"]
+        for guest in guests:
+            node, number, status = guest.get("node"), guest["vmid"], guest.get("status")
             right = held(guest["mine"], "VM.Monitor")
-            off, power = guest.get("status") != "running", held(guest["mine"], "VM.PowerMgmt")
+            off, power = status != "running", held(guest["mine"], "VM.PowerMgmt")
+            waits = "once somebody starts it" if status else "if it runs"
             if right and node and guest["type"] == "qemu" and not guest.get("template"):
                 if self.release(node) < (9,):
                     needs = [whole, f"{right} on guest {number}"]
@@ -3180,7 +3207,8 @@ class Guests:
                         text.format(node, f"guest {number}"),
                         *needs,
                         only=also(
-                            "once somebody starts it" if off and not power else None,
+                            waits if off and not power else None,
+                            self.elsewhere(guest),
                             self.rights.unsure(f"/vms/{number}", f"guest {number}"),
                         ),
                     )
@@ -3190,7 +3218,7 @@ class Guests:
                     how = text.format(node, "a new guest")
                     yield way(how, whole, *needs, only=place.known)
 
-    def by_folder(self):
+    def by_folder(self, guests):
         """Give a virtual machine a folder of its node, which the node opens for it as root."""
         top, pairs = "/mapping/dir", []
         for path in [top, *sorted(self.rights.entries)]:
@@ -3204,7 +3232,7 @@ class Guests:
         if not pair:
             return
         text = "share a folder of node {}, such as /etc, with {} and change it as root in there"
-        numbers = {f"guest {guest['vmid']}": guest for guest, _ in self.found}
+        numbers = {f"guest {guest['vmid']}": guest for guest in guests}
         for machine in self.machines(self.found):
             if machine.kind != "qemu" or self.release(machine.node) < SHARED_FOLDERS:
                 continue
@@ -3673,10 +3701,19 @@ def other_rights(rights, nodes):
     right = held(rights.ask(path), "Realm.AllocateUser", path)
     paths = [groups, *(path for path in rights.entries if path.startswith(f"{groups}/"))]
     over = next(filter(None, (held(rights.ask(p), "User.Modify", p) for p in paths)), None)
-    version = nodes.release()
-    if right and over and version.has(NO_LINUX_PASSWORDS) is not True:
-        how = "set the password of a Linux account of the node that is no user of Proxmox yet"
-        ways.append(way(how, right, over, only=version.before(NO_LINUX_PASSWORDS)))
+    # This happens on the node that somebody connects to, and only the older ones allow it.
+    refused = {
+        node: nodes.release(node).has(NO_LINUX_PASSWORDS)
+        for node in nodes.names
+        if node not in nodes.silent
+    }
+    for answer in (False, None) if right and over else ():
+        some = [node for node in refused if refused[node] is answer]
+        if some:
+            how = "set the password of a Linux account of the node that is no user of Proxmox yet"
+            where = None if len(some) == len(nodes.names) else f"if you connect to {one_of(some)}"
+            old = None if answer is False else nodes.release(some[0]).before(NO_LINUX_PASSWORDS)
+            ways.append(way(how, right, over, only=also(where, old)))
     return ways
 
 

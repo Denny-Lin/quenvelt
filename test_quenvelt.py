@@ -2439,6 +2439,32 @@ class Guests(unittest.TestCase):
         report = self.examine(paths, {}, stores=[BACKUPS, DISKS], **{listed: backups})
         self.assertIn("Datastore.Allocate on /storage/bk", report["guests"][1]["ways"][0]["needs"])
 
+    def test_a_copy_with_the_only_number_that_it_may_use(self):
+        new = ["VM.Allocate", "VM.PowerMgmt", "VM.Console", "VM.Config.Network"]
+        paths = {"/vms/100": ["VM.Backup"], "/vms/300": new, "/storage/bk": SPACE,
+                 "/storage/disks": SPACE}
+        given = {"stores": [BACKUPS, DISKS], "/nodes/one/storage/bk/content?backup": []}
+        config = {"ostype": "other", "scsi0": "x:vm-100-disk-0"}
+        for version in ("8.4.1", "9.3.1"):
+            given["/version"] = {"version": version}
+            report = self.examine(paths, config, **given, **{"/cluster/nextid": "300"})
+            ways = report["guests"][0]["ways"]
+            self.assertEqual(how(ways), ["back it up, restore it as the new guest 300 and open "
+                                         "that"])
+            self.assertTrue(ways[0]["needs"][-1].endswith("on the new guest 300"))
+            # The same goes for the backup of the guest that had this number.
+            notes = [note for note in report["notes"] if "knows the name of the backup" in note]
+            self.assertEqual(len(notes), 1)
+            self.assertIn("restore it as the new guest 300 and open it", notes[0])
+            self.assertTrue(notes[0].endswith("This works for guests that were deleted"))
+            for rights in (new[1:], [*new, "VM.Backup"]):  # it would see that backup
+                report = self.examine({**paths, "/vms/300": rights}, config, **given,
+                                      **{"/cluster/nextid": "300"})
+                self.assertNotIn("knows the name of the backup", str(report["notes"]))
+            taken = quenvelt.Refused(400, "x", "VM 300 already exists")
+            report = self.examine(paths, config, **given, **{"/cluster/nextid": taken})
+            self.assertEqual(report["guests"][0]["ways"], [])
+
     def test_a_backup_of_somebody_else_over_its_own_guest(self):
         listed = "/nodes/one/storage/bk/content?backup"
         backups = [{"volid": "bk:backup/vzdump-qemu-300-x.vma", "vmid": 300, "subtype": "qemu"}]
@@ -4163,6 +4189,57 @@ class Roots(unittest.TestCase):
         found = self.control(pool, "8.4.1", **{"/pools": [{"poolid": "lab"}]})
         self.assertIn("on a new guest in the pool lab", found[0]["needs"][-1])
         self.assertEqual(self.monitor(new=new, version="9.0.3"), [])
+
+    def test_a_guest_that_is_gone(self):
+        """The backup of a former guest is no guest that it can start."""
+        listed = "/nodes/one/storage/bk/content?backup"
+        item = {**backup(100, 1), "subtype": "qemu"}
+        whole = ["Datastore.Audit", "Datastore.Allocate"]
+        rights = {"/": ["Sys.Modify"], "/storage/bk": whole}
+        for power in ([], ["VM.PowerMgmt"]):
+            new = ["VM.Monitor", *power]
+            given = {"stores": [BACKUPS], listed: [item], SAVED: "scsi0: x:vm-100-disk-0\n"}
+            for left in (
+                {"/cluster/resources": [], "/cluster/nextid": "100"},
+                {"kind": "lxc"},  # a container has this number now
+            ):
+                there = ["VM.Audit"] if "kind" in left else []
+                found = self.control(rights, "8.4.1", new=new + there, **left, **given)
+                self.assertEqual(found, [], (power, left))
+                self.assertIn("Full control of Proxmox: no", self.text)
+            # It is there, but the server does not list it.
+            refused = quenvelt.Refused(400, "x", "VM 100 already exists")
+            hidden = {"/cluster/resources": [], "/cluster/nextid": refused, **given}
+            found = self.control(rights, "8.4.1", new=new, **hidden)
+            self.assertEqual(len(found), 1)
+            self.assertEqual(found[0].get("only"), None if power else "if it runs")
+            hidden.update({"/nodes": [{"node": "one"}, {"node": "two"}], "/nodes/two/storage": []})
+            found = self.control(rights, "8.4.1", new=new, **hidden)
+            self.assertIn("if the guest is on node one", found[0]["only"])
+
+    def test_a_number_that_is_free(self):
+        """Somebody may only create guests with a few numbers."""
+        want = "run commands as root on node one with the monitor of a new guest"
+        new = ["VM.Allocate", "VM.Monitor", "VM.PowerMgmt"]
+
+        def ask(mine=new, free="300", number=300, **more):
+            rights = {"/": ["Sys.Modify"], f"/vms/{number}": mine}
+            return self.control(rights, "8.4.1", **{"/cluster/nextid": free}, **more)
+
+        self.assertEqual(ask(), [{"how": want, "needs": [
+            "Sys.Modify on /", "VM.Allocate, VM.Monitor, VM.PowerMgmt on the new guest 300"]}])
+        for missing in new:
+            self.assertEqual(ask([right for right in new if right != missing]), [], missing)
+        self.assertEqual(ask([ADMIN])[0]["needs"][1], f"{ADMIN} on the new guest 300")
+        # The number is taken. With VM.Audit, the server would list the guest.
+        taken = quenvelt.Refused(400, "x", "VM 300 already exists")
+        self.assertEqual(ask(free=taken), [])
+        self.assertEqual(how(ask([*new, "VM.Audit"], free=taken)), [want])
+        self.assertNotIn("new guest", str(ask(["VM.Audit", *new], number=100, free=taken)))
+        # The rights on all of them are enough.
+        none = {"/cluster/resources": [], "/cluster/nextid": "300"}
+        found = self.control({"/": ["Sys.Modify"], "/vms/300": new}, "8.4.1", new=new, **none)
+        self.assertEqual(found[0]["needs"][1], f"{', '.join(new)} on a new guest")
 
     def test_a_node_that_does_not_say_its_version(self):
         found = self.monitor("VM.Monitor", version="")
@@ -5997,6 +6074,40 @@ class Report(unittest.TestCase):
         found, text = others({"/": [ADMIN], "/nodes/one": ["Sys.PowerMgmt"]})
         self.assertEqual(found, [])
         self.assertNotIn("may lead further", text)
+
+    def test_a_linux_password_on_one_of_the_nodes(self):
+        """It counts what the node allows that somebody connects to, not only the first one."""
+        package = "libpve-access-control"
+        rights = {"/access/realm/pam": ["Realm.AllocateUser"],
+                  "/access/groups/staff": ["User.Modify"], "/nodes": ["Sys.Audit"]}
+
+        def ask(versions, packages, first="one", **more):
+            answers = {"/nodes": [{"node": node, **more.get(node, {})} for node in versions],
+                       "/version": {"version": versions[first]},
+                       "/access/groups": [{"groupid": "staff", "users": ""}]}
+            for node, version in versions.items():
+                answers[f"/nodes/{node}/version"] = {"version": version}
+                answers[f"/nodes/{node}/storage"] = []
+                answers[f"/nodes/{node}/apt/versions"] = [
+                    {"Package": package, "OldVersion": packages[node]}] if node in packages else []
+            fake = Fake(rights, {"/nodes": ["Sys.Audit"]}, answers=answers)
+            found = quenvelt.examine(fake, "bob@pve")["others"]
+            self.assertTrue(all("password of a Linux account" in step["how"] for step in found))
+            return [step.get("only") for step in found]
+
+        mixed, old = {"one": "9.3.1", "two": "8.4.1"}, f"with {package} older than 9.2.4"
+        for first in mixed:
+            self.assertEqual(ask(mixed, {"one": "9.2.4"}, first), ["if you connect to node two"])
+        new = dict.fromkeys(("one", "two"), "9.3.1")
+        self.assertEqual(ask(new, {"one": "9.2.4", "two": "9.2.4"}), [])
+        self.assertEqual(ask(new, {"one": "9.2.4", "two": "9.2.3"}), ["if you connect to node two"])
+        self.assertEqual(ask(new, {"one": "9.2.3", "two": "9.2.3"}), [None])
+        self.assertEqual(ask(new, {}), [old])
+        self.assertEqual(ask(new, {"one": "9.2.4"}), [f"if you connect to node two and {old}"])
+        self.assertEqual(ask(mixed, {}), ["if you connect to node two",
+                                          f"if you connect to node one and {old}"])
+        # Nobody can connect to one that is off.
+        self.assertEqual(ask(mixed, {"one": "9.2.4"}, two={"status": "offline"}), [])
 
     def test_note_about_guests_that_are_not_listed(self):
         for privs, notes in ((["VM.Backup"], 1), (["Datastore.Audit"], 0), (["VM.Audit"], 0)):
