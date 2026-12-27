@@ -73,7 +73,7 @@ class Client:
         while time.time() < end:
             status, now = self("GET", f"/nodes/pve/tasks/{urllib.parse.quote(upid, safe='')}/status")
             if status == 200 and now["status"] == "stopped":
-                if ("migrat" in path or "vzdump" in path) and now["exitstatus"] != "OK":
+                if ("migrat" in path or "vzdump" in path or "start" in path) and now["exitstatus"] != "OK":
                     lines = self("GET", f"/nodes/pve/tasks/{urllib.parse.quote(upid, safe='')}/log", limit=60)[1]
                     print("\n".join("      | " + str(line.get("t")) for line in lines))
                 return now["exitstatus"]
@@ -526,6 +526,8 @@ def backup_user():
     server = "proxmox-backup-manager acl update /datastore/main {} --auth-id pve@pbs"
     for allowed in (False, True):
         node((server.format("DatastoreAdmin --delete") + "; " + server.format("DatastoreBackup")) if not allowed else server.format("DatastoreAdmin"))
+        time.sleep(10)
+        print(node("proxmox-backup-manager acl list", check=False))
         file = c("GET", "/nodes/pve/storage/vault/content", content="backup", vmid=350)[1][0]["volid"]
         done = c.task("DELETE", "/nodes/pve/storage/vault/content/" + urllib.parse.quote(file, safe=""))
         print("    deletes it on the backup server:", allowed, done)
@@ -615,6 +617,17 @@ def backups_of_the_same_time():
     left = [f["volid"] for f in c("GET", base + "/content", content="backup")[1]]
     print(" ", left)
     same("same time: as many are gone", 4 - len(left), 2)
+    node("cd /srv/twins/dump; rm -f *; echo x > x; for f in 200-2026_12_01-00_00_00.tar 200-2026_12_02-00_00_00.tar.zst 200-2026_12_03-00_00_00-old.tar.zst "
+         "200-2026_13_01-00_00_00.tar; do cp x vzdump-lxc-$f; done; rm x; ls")
+    r, c = look(*me), Client(*me)
+    before = {f["volid"] for f in c("GET", base + "/content", content="backup")[1]}
+    said = next(b for b in r["backups"] if b["storage"] == "twins")
+    print("  before", sorted(before))
+    same("other names: prunes", c.task("DELETE", base + "/prunebackups", prune_backups="keep-last=1"), "OK")
+    left = {f["volid"] for f in c("GET", base + "/content", content="backup")[1]}
+    print("  left", sorted(left))
+    same("other names: claimed as many as are gone", said["deletable"], len(before - left))
+    same("other names: only the older one with a whole name", [name.rpartition("/")[2] for name in before - left], ["vzdump-lxc-200-2026_12_01-00_00_00.tar"])
     node("pvesm remove twins; rm -rf /srv/twins", check=False)
 
 
@@ -725,6 +738,37 @@ def container_cloner():
     same("container cloner: switches the console", c("PUT", "/nodes/pve/lxc/902/config", cmode="shell")[0], 200)
     same("container cloner: is root in the copy", open_copy("container cloner", c, 902), True)
     node("pct stop 902; pct destroy 902; pct start 200")
+
+
+def own_number():
+    """It may only create the guest 940, which is not there yet."""
+    role("CtClone", "VM.Audit VM.Clone VM.PowerMgmt")
+    role("NumberMaker", "VM.Audit VM.Allocate VM.PowerMgmt VM.Console VM.Config.Options")
+    me = user("ownnumber", ("/vms/200", "CtClone"), ("/vms/940", "NumberMaker"), ("/storage/disks", "PVEDatastoreUser"), ("/sdn/zones/localnetwork/vmbr0", "PVESDNUser"))
+    c, clone = Client(*me), {"full": 1, "storage": "disks"}
+    c.task("POST", "/nodes/pve/lxc/200/status/stop")
+    settle()
+    same("own number: claimed", ways(look(*me), 200), ["clone it as the new guest 940 and open that"])
+    same("own number: not with another one", c("POST", "/nodes/pve/lxc/200/clone", newid=941, **clone)[0], 403)
+    same("own number: clones", c.task("POST", "/nodes/pve/lxc/200/clone", newid=940, **clone), "OK")
+    same("own number: switches the console", c("PUT", "/nodes/pve/lxc/940/config", cmode="shell")[0], 200)
+    same("own number: is root in the copy", open_copy("own number", c, 940), True)
+    settle()
+    same("own number: once it is taken, the way is into this one", [how for how in ways(look(*me), 200) if "940" in how and "new guest" in how], [])
+    node("pct stop 940; pct destroy 940; pct start 200; pveum user delete ownnumber@pve", check=False)
+    # A right on a guest that is gone, whose backup is still there
+    role("OldMonitor", "VM.Audit VM.PowerMgmt VM.Backup Sys.Audit" if NINE else "VM.Audit VM.PowerMgmt VM.Backup VM.Monitor")
+    node("qm create 942 --name gone --memory 64 --scsi0 disks:1; vzdump 942 --storage nightly --compress zstd; qm destroy 942", check=False)
+    me = user("onlyold", ("/vms/942", "OldMonitor"), ("/storage/nightly", "PVEDatastoreUser"))
+    role("OnlyModify", "Sys.Modify")
+    node("pveum acl modify / --users onlyold@pve --roles OnlyModify --propagate 0")
+    settle()
+    r, c = look(*me), Client(*me)
+    same("gone guest: its backup is listed", [(g["status"], g["visible"]) for g in r["guests"] if g["id"] == 942], [("deleted", False)])
+    same("gone guest: no full control", full(r), [])
+    same("gone guest: has no monitor", c("POST", "/nodes/pve/qemu/942/monitor", command="info version")[0] == 200, False)
+    same("gone guest: does not start", c.task("POST", "/nodes/pve/qemu/942/status/start") == "OK", False)
+    node("for f in $(pvesm list nightly --vmid 942 | awk 'NR>1{print $1}'); do pvesm free $f; done; pveum user delete onlyold@pve", check=False)
 
 
 def cloner():
@@ -1270,7 +1314,13 @@ def cpu_model():
     r, c = look(*me), Client(*me)
     same("CPU model: claimed with the right", ways(r, 101), want)
     same("CPU model: clones it", c.task("POST", "/nodes/pve/qemu/101/clone", **given), "OK")
-    node("qm destroy 915; qm set 101 --cpu qemu64; rm /etc/pve/virtual-guest/cpu-models.conf")
+    node("qm destroy 915; qm set 101 --cpu flags=+aes,cputype=custom-labcpu; qm config 101 | grep ^cpu")
+    me = user("cpus", *rights)
+    r, c = look(*me), Client(*me)
+    same("CPU model in another order: claimed on 8 only", ways(r, 101), [] if NINE else want)
+    same("CPU model in another order: clones it on 8 only", c.task("POST", "/nodes/pve/qemu/101/clone", **given) == "OK", not NINE)
+    node("qm destroy 915", check=False)
+    node("qm set 101 --cpu qemu64; rm /etc/pve/virtual-guest/cpu-models.conf")
 
 
 def hidden_things():
@@ -2281,7 +2331,7 @@ def disks_of_others():
     reads(c, "one that is not in use", True, scsi5="disks:360/vm-360-disk-1.qcow2")
     node("qm stop 360")
     reads(c, "one of a guest that is off", True, scsi5=name[360])
-    same("disks: claimed for a hidden guest", ways(r, 364), [f"attach its disk to {on}"])
+    same("disks: claimed for a hidden guest", ways(r, 364), [f"attach its disk read-only to {on}"])
     reads(c, "one of a hidden guest", True, scsi5=name[364])
     same("disks: claimed for a deleted guest", ways(r, 363), [f"attach its disk to {on}"])
     reads(c, "one of a deleted guest", True, scsi5="disks:363/vm-363-disk-0.qcow2")
@@ -2310,7 +2360,7 @@ def disks_of_others():
     role("DiskOnly", "VM.Config.Disk")
     me = user("disklist", ("/vms/100", "Target"), ("/vms/364", "DiskOnly"), ("/storage/disks", "PVEAuditor"))
     r, c = look(*me), Client(*me)
-    same("disks: listed only", ways(r, 364), [f"attach its disk to {on}"])
+    same("disks: listed only", ways(r, 364), [f"attach its disk read-only to {on}"])
     reads(c, "listed only", True, scsi5=name[364])
     node("for i in 360 361 362 364; do qm stop $i; qm destroy $i --purge 1; done; rm -rf /srv/disks/images/362 /srv/disks/images/363", check=False)
 
@@ -2360,7 +2410,8 @@ def changes_in_a_row():
     if NINE:
         same("steps: hidden pool: says so", (f'add joiner@pve to the group "cagent" and {run}' in ways(r, 100), "if it is not in the pool dark" in conditions(r, 100)), (True, True))
     else:  # another member of the group is already allowed to do it
-        same("steps: hidden pool: takes another user", (ways(r, 100), conditions(r, 100)), ([f"make an API token for leaver@pve and {run}"], ""))
+        same("steps: hidden pool: takes another user", (ways(r, 100), conditions(r, 100)), ([f"make an API token for leaver@pve and {run}"],
+             "if it is a virtual machine that runs and if the agent runs in the guest and allows it"))
         same("steps: hidden pool: that one is root", "uid=0(root)" in run_in(Client(*token("leaver@pve", "taken", 0)), 100), True)
     same("steps: hidden pool: joins", c("PUT", "/access/users/joiner@pve", groups="cagent", append=1)[0], 200)
     same("steps: hidden pool: denied", "uid=0(root)" in run_in(c, 100), False)
@@ -2428,18 +2479,30 @@ def folder_of_the_node():
     share = "share a folder of node pve, such as /etc, with {} and change it as root in there"
     role("FolderVm", f"VM.Audit VM.PowerMgmt VM.Config.Disk {AGENT}")
     role("OneFolder", "Mapping.Audit Mapping.Modify Mapping.Use")
+    role("AddsFolders", "Mapping.Modify")
     node("mkdir -p /srv/docs; pvesh create /cluster/mapping/dir --id docs --map node=pve,path=/srv/docs")
     allows = "guest 100, restart it"
     inside = "modprobe virtiofs; mkdir -p /mnt/n; mount -t virtiofs {0} /mnt/n && head -c 60 /mnt/n/shadow; id > /mnt/n/by-lab; umount /mnt/n"
     for what, rights, fine, name in (
         ("user of mappings", ("/mapping", "PVEMappingUser"), False, "lab4"),
+        ("changes one that is gone", ("/mapping/dir/gone", "OneFolder"), False, "gone"),
         ("makes one", ("/mapping", "PVEMappingAdmin"), True, "lab4"),
         ("changes one", ("/mapping/dir/docs", "OneFolder"), True, "docs"),
+        ("makes one again", ("/mapping/dir/docs", "PVEMappingUser"), True, "docs"),
+        ("makes the one that it may use", ("/mapping/dir/share", "PVEMappingUser"), True, "share"),
     ):
         me = user("folders", ("/vms/100", "FolderVm"), rights)
+        again = what.startswith("makes") and rights[0] != "/mapping"
+        if again:
+            node("pveum acl modify /mapping/dir --users folders@pve --roles AddsFolders")
         r, c = look(*me), Client(*me)
-        same(f"folder: {what}: claimed", full(r), [share.format(allows)] if fine else [])
-        if name == "docs":
+        same(f"folder: {what}: claimed", [how.replace(", start it", ", restart it") for how in full(r)], [share.format(allows)] if fine else [])
+        if name == "gone":
+            same(f"folder: {what}: cannot", c("PUT", "/cluster/mapping/dir/gone", map="node=pve,path=/etc")[0] == 200, False)
+        if again and name == "docs":
+            same(f"folder: {what}: may not change it", c("PUT", "/cluster/mapping/dir/docs", map="node=pve,path=/etc")[0], 403)
+            same(f"folder: {what}: deletes it", c("DELETE", "/cluster/mapping/dir/docs")[0], 200)
+        if name == "docs" and not again:
             same(f"folder: {what}: cannot make one", c("POST", "/cluster/mapping/dir", id="lab5", map="node=pve,path=/etc")[0], 403)
             done = c("PUT", "/cluster/mapping/dir/docs", map="node=pve,path=/etc")
         else:
@@ -2465,11 +2528,11 @@ def folder_of_the_node():
     role("NewCd", "VM.Allocate VM.PowerMgmt VM.Audit VM.Config.Disk VM.Config.CDROM")
     role("NewDisk", "VM.Allocate VM.PowerMgmt VM.Audit VM.Config.Disk")
     role("NewConsole", "VM.Allocate VM.PowerMgmt VM.Audit VM.Config.Disk VM.Config.CDROM VM.Console")
-    new = share.format("a new guest")
+    new, hidden = share.format("a new guest"), "if no entry on /vms takes its rights away"
     for what, rights, files, given, only in (
-        ("own CD", "NewCd", "Files", {"ide2": "local:iso/folder.iso,media=cdrom"}, None),
-        ("own image", "NewDisk", "Files", {"scsi0": "disks:0,import-from=local:import/folder.raw", "boot": "order=scsi0"}, None),
-        ("other CD", "NewConsole", "PVEAuditor", {"ide2": "local:iso/alpine-virt.iso,media=cdrom"}, "if one of the CD images starts Linux"),
+        ("own CD", "NewCd", "Files", {"ide2": "local:iso/folder.iso,media=cdrom"}, hidden),
+        ("own image", "NewDisk", "Files", {"ide0": "disks:0,import-from=local:import/folder.raw", "boot": "order=ide0"}, hidden),
+        ("other CD", "NewConsole", "PVEAuditor", {"ide2": "local:iso/alpine-virt.iso,media=cdrom"}, hidden + " and if one of the CD images starts Linux"),
         ("no CD", "NewDisk", "PVEAuditor", None, None),
     ):
         me = user("folders", ("/pool/farm", rights), ("/mapping", "PVEMappingAdmin"), ("/storage/local", files), ("/storage/disks", "PVEDatastoreUser"))
@@ -2480,7 +2543,7 @@ def folder_of_the_node():
         same(f"folder: new guest, {what}: makes it", c.task("POST", "/nodes/pve/qemu", vmid=931, pool="farm", virtiofs0="dirid=lab4", **given), "OK")
         node("qm set 931 --kvm 0 --cpu qemu64 --serial0 socket")  # the test node has no hardware virtualisation
         same(f"folder: new guest, {what}: starts it", c.task("POST", "/nodes/pve/qemu/931/status/start"), "OK")
-        if only:
+        if what == "other CD":
             time.sleep(240)
             shown = c.shell("/nodes/pve/qemu/931", [("\n", 5), ("root\n", 8), ("modprobe virtiofs; mount -t virtiofs lab4 /mnt && id > /mnt/by-lab; umount /mnt; sync\n", 15)])
             print(shown[-500:])
@@ -2489,7 +2552,7 @@ def folder_of_the_node():
             time.sleep(10)
         same(f"folder: new guest, {what}: was root on the node", "uid=0(root)" in node("cat /etc/by-lab", check=False), True)
         node("rm -f /etc/by-lab; qm stop 931; qm destroy 931 --purge 1", check=False)
-    node("qm start 100; for i in lab4 docs; do pvesh delete /cluster/mapping/dir/$i; done; rm -f /var/lib/vz/import/folder.raw /var/lib/vz/template/iso/folder.iso; pveum user delete folders@pve", check=False)
+    node("qm start 100; for i in lab4 docs share; do pvesh delete /cluster/mapping/dir/$i; done; rm -f /var/lib/vz/import/folder.raw /var/lib/vz/template/iso/folder.iso; pveum user delete folders@pve", check=False)
     same("folder: guest 100 is up again", agent_up(100), True)
 
 
@@ -2582,7 +2645,7 @@ def realm_of_others():
     same("realm: a right on one realm: claimed", full(r), [])
     same("realm: a right on one realm: changes it", c("PUT", "/access/domains/corp", server1="127.0.0.1", port=3890)[0], 403)
     me = user("realms", ("/access/realm", "Realms"), ("/access", "PVEAuditor"))
-    for what, me in (("user", me), ("token", token(me[0], "t", 1, ("/access/realm", "Realms"), ("/access", "PVEAuditor")))):
+    for what, me in (("user", me), ("token", token(me[0], "tok", 1, ("/access/realm", "Realms"), ("/access", "PVEAuditor")))):
         node("pveum realm modify corp --port 3891; pveum realm modify sso --issuer-url http://127.0.0.1:3899 --client-id theirs")
         r, c = look(*me), Client(*me)
         same(f"realm: {what}: claimed", [w in full(r) for w in want], [True, True])
@@ -2614,7 +2677,7 @@ def linux_accounts():
     said = [(w["how"], w.get("only")) for w in r["others"] if "Linux account" in w["how"]]
     how = "set the password of a Linux account of the node that is no user of Proxmox yet"
     same("linux: claimed", said, [(how, "with libpve-access-control older than 9.2.4" if NINE else None)])
-    t = token(me[0], "t", 1, *rights)
+    t = token(me[0], "tok", 1, *rights)
     for number, (what, me) in enumerate((("user", me), ("token", t))):
         name, c = "linuxadm" + ("2" if number else ""), Client(*me)
         done = c("POST", "/access/users", userid=f"{name}@pam", password="set-by-lab-1", groups="pamgroup")
@@ -2635,26 +2698,104 @@ def template_back():
     """Turn a template back into a guest and start it, in a storage with files and in one with ZFS."""
     print(node("modprobe zfs; truncate -s 6G /root/z.img; zpool create -f labz /root/z.img; pvesm add zfspool labz --pool labz --content images,rootdir; zpool status labz | head -5", check=False))
     role("Back", "VM.Audit VM.PowerMgmt VM.Allocate VM.Config.Options VM.Console " + AGENT)
-    turned = "turn it back into a normal guest, start it and "
-    for storage in ("disks", "labz"):
-        node(f"qm clone 102 370 --full 1 --name tpl --storage {storage}; qm template 370; pct stop 200; pct clone 200 371 --full 1 --hostname tplc --storage {storage}; pct template 371; pct start 200", check=False)
+    role("BackDisk", "VM.Audit VM.PowerMgmt VM.Allocate VM.Config.Options VM.Config.Disk VM.Console " + AGENT)
+    turned, moved = "turn it back into a normal guest, start it and ", "turn it back into a normal guest, move its disk"
+
+    def make(storage):
+        print(node(f"qm clone 102 370 --full 1 --name tpl --storage {storage}; qm set 370 --delete ide2; qm template 370; pct stop 200; "
+                   f"pct clone 200 371 --full 1 --hostname tplc --storage {storage}; pct template 371; pct start 200; qm config 370; pct config 371", check=False)[-900:])
         settle()
-        me = user("back", ("/vms/370", "Back"), ("/vms/371", "Back"))
-        r, c = look(*me), Client(*me)
-        fine = storage == "labz"
-        same(f"template on {storage}: claimed", [[how.startswith(turned) for how in ways(r, n)] for n in (370, 371)], [[True]] * 2 if fine else [[], []])
+
+    def back(c, storage, fine, move=None):
         for kind, number in (("qemu", 370), ("lxc", 371)):
             base = f"/nodes/pve/{kind}/{number}"
             more = {"cmode": "shell"} if kind == "lxc" else {}
             same(f"template on {storage}: {number} is none any more", c("PUT", base + "/config", template=0, **more)[0], 200)
+            if move and kind == "qemu":
+                same(f"template on {storage}: moves the disk of {number}", c.task("POST", base + "/move_disk", disk="scsi0", storage=move, format="qcow2" if move == "disks" else "raw"), "OK")
+            elif move:
+                same(f"template on {storage}: moves the disk of {number}", c.task("POST", base + "/move_volume", volume="rootfs", storage=move), "OK")
             same(f"template on {storage}: {number} starts", c.task("POST", base + "/status/start") == "OK", fine)
         if fine:
             same("template: the agent answers", agent_up(370, 400), True)
             same("template: is root in it", "uid=0(root)" in run_in(c, 370), True)
             shown = c.shell("/nodes/pve/lxc/371", [("\n", 5), ("id\n", 4)])
             same("template: is root in the container", "uid=0(root)" in shown, True)
-        node("qm stop 370; pct stop 371; chattr -i /srv/disks/images/37*/*; qm destroy 370 --purge 1; pct destroy 371 --purge 1", check=False)
-    node("pvesm remove labz; zpool destroy labz; rm -f /root/z.img; pveum user delete back@pve", check=False)
+
+    gone = "qm stop 370; pct stop 371; chattr -i /srv/disks/images/37*/*; qm destroy 370 --purge 1; pct destroy 371 --purge 1"
+    for storage in ("disks", "labz"):
+        make(storage)
+        if storage == "labz":  # it does not see what kind of storage this is
+            hidden = look(*user("backblind", ("/vms/370", "Back"), ("/vms/371", "Back")))
+            for number, able in ((370, "ZFS or Ceph RBD"), (371, "ZFS")):
+                same(f"template on a hidden storage: {number}: claimed", ([how.startswith(turned) for how in ways(hidden, number)],
+                     f"if the storage labz, which it may not list, is one with {able}" in conditions(hidden, number)), ([True], True))
+        me = user("back", ("/vms/370", "Back"), ("/vms/371", "Back"), ("/storage", "PVEAuditor"))
+        r, c = look(*me), Client(*me)
+        fine = storage == "labz"
+        same(f"template on {storage}: claimed", [[how.startswith(turned) for how in ways(r, n)] for n in (370, 371)], [[True]] * 2 if fine else [[], []])
+        same(f"template on {storage}: without a condition for the storage", "storage" in conditions(r, 370) + conditions(r, 371), False)
+        back(c, storage, fine)
+        node(gone, check=False)
+    # A copy of a disk that is read-only is not.
+    make("disks")
+    me = user("back", ("/vms/370", "BackDisk"), ("/vms/371", "BackDisk"), ("/storage", "PVEDatastoreUser"))
+    r, c = look(*me), Client(*me)
+    same("template: claimed with a move", [[how.startswith(moved) for how in ways(r, n)] for n in (370, 371)], [[True]] * 2)
+    back(c, "disks, moved to ZFS", True, "labz")
+    node(gone, check=False)
+    # A folder on another server cannot keep root from writing.
+    print(node("apt-get install -qy nfs-kernel-server >/dev/null 2>&1; mkdir -p /srv/nfs; echo '/srv/nfs 127.0.0.1(rw,no_root_squash,no_subtree_check,insecure)' > /etc/exports; exportfs -ra; systemctl restart nfs-server; "
+               "pvesm add nfs labn --server 127.0.0.1 --export /srv/nfs --content images,rootdir; sleep 5; pvesm status", check=False)[-900:])
+    if "active" in node("pvesm status --storage labn | grep labn", check=False):
+        make("labn")
+        me = user("back", ("/vms/370", "Back"), ("/vms/371", "Back"), ("/storage", "PVEAuditor"))
+        r, c = look(*me), Client(*me)
+        print("    claimed on a folder of a server:", [(ways(r, n), conditions(r, n)) for n in (370, 371)])
+        print(node("ls -la /srv/nfs/images/37*; lsattr /srv/nfs/images/37*/*", check=False))
+        same("template on NFS: has a condition", "if the storage labn lets root write to the disk of a template" in conditions(r, 370), True)
+        for kind, number in (("qemu", 370), ("lxc", 371)):
+            base = f"/nodes/pve/{kind}/{number}"
+            print("   ", c("PUT", base + "/config", template=0)[0], "starts:", c.task("POST", base + "/status/start"))
+        print("    the agent answers:", agent_up(370, 300))
+        node("chattr -i /srv/nfs/images/37*/*; " + gone, check=False)
+    node("pvesm remove labn; umount /mnt/pve/labn; systemctl stop nfs-server; rm -rf /srv/nfs; pvesm remove labz; zpool destroy labz; rm -f /root/z.img; pveum user delete back@pve; pveum user delete backblind@pve", check=False)
+
+
+def own_entry():
+    """An entry of its own gives it less than those above, and it may remove it."""
+    role("Less", "VM.Audit VM.Allocate")
+    role("More", f"VM.Audit VM.Allocate {AGENT}")
+    run = "run commands or set a password as root or SYSTEM with the guest agent"
+    me = user("lesser", ("/access", "PVEAuditor"), ("/vms", "More"), ("/vms/100", "Less"), ("/vms/102", "PVEVMUser"))
+    r, c = look(*me), Client(*me)
+    same("own entry: claimed", ways(r, 100), [f"remove the permissions of lesser@pve on /vms/100 and {run}"])
+    same("own entry: not where it holds less", any("remove the permissions" in how for how in ways(r, 102)), False)
+    same("own entry: not yet", "uid=0(root)" in run_in(c, 100), False)
+    same("own entry: may not give itself more", c("PUT", "/access/acl", path="/vms/100", roles="Administrator", users="lesser@pve")[0], 403)
+    same("own entry: removes it", c("PUT", "/access/acl", path="/vms/100", roles="Less", users="lesser@pve", delete=1)[0], 200)
+    same("own entry: is root", "uid=0(root)" in run_in(c, 100), True)
+    same("own entry: cannot remove the other one", c("PUT", "/access/acl", path="/vms/102", roles="PVEVMUser", users="lesser@pve", delete=1)[0], 403)
+    node("pveum user delete lesser@pve", check=False)
+
+
+def locked_guest():
+    """A guest with a lock: nobody but root changes, copies, starts or stops it."""
+    role("Opens", "VM.Audit VM.PowerMgmt VM.Console VM.Config.Options VM.Clone VM.Backup")
+    me = user("waiter", ("/vms/200", "Opens"), ("/vms/100", "PVEVMAdmin"), ("/storage", "PVEDatastoreUser"))
+    node("pct set 200 --lock backup; qm set 100 --lock backup")
+    settle()
+    r, c = look(*me), Client(*me)
+    gone = "once it is not locked any more (backup)"
+    print("    claimed:", [(ways(r, n), conditions(r, n)) for n in (100, 200)])
+    only = [w.get("only", "") for g in r["guests"] if g["id"] == 200 for w in g["ways"]]
+    same("locked: every way into the container waits", (bool(only), all(gone in text for text in only)), (True, True))
+    same("locked: the agent does not wait", [gone in w.get("only", "") for g in r["guests"] if g["id"] == 100 for w in g["ways"] if "agent" in w["how"] and "restart" not in w["how"]], [False])
+    same("locked: not changed", c("PUT", "/nodes/pve/lxc/200/config", cmode="shell")[0] == 200, False)
+    same("locked: not stopped", c.task("POST", "/nodes/pve/lxc/200/status/stop") == "OK", False)
+    same("locked: no backup", c.task("POST", "/nodes/pve/vzdump", vmid=200, storage="nightly") == "OK", False)
+    same("locked: the agent still runs commands", "uid=0(root)" in run_in(c, 100), True)
+    node("pct unlock 200; qm unlock 100; pveum user delete waiter@pve", check=False)
 
 
 def started_by_a_restore():
@@ -2681,6 +2822,31 @@ def started_by_a_restore():
             same("start by a restore: the agent answers", agent_up(101, 600), True)
             same("start by a restore: is root", "uid=0(root)" in run_in(c, 101), True)
     node("qm stop 101; qm set 101 --delete agent; pct stop 201; pct set 201 --delete cmode; pct start 201; pveum user delete overself@pve", check=False)
+
+
+def older_settings_of_itself():
+    """A guest that is restored over itself gets the settings back that it had in the backup."""
+    node("qm stop 101; qm set 101 --agent 1; for f in $(pvesm list nightly --vmid 101 | awk 'NR>1{print $1}'); do pvesm free $f; done; "
+         "vzdump 101 --storage nightly --compress zstd --mode stop; qm set 101 --delete agent; qm start 101", check=False)
+    settle()
+    role("Renews", f"VM.Audit VM.Backup VM.PowerMgmt {AGENT}")
+    me = user("renews", ("/vms/101", "Renews"), ("/storage/disks", "PVEDatastoreUser"), ("/storage/nightly", "PVEDatastoreUser"), ("/sdn/zones/localnetwork", "PVESDNUser"))
+    r, c = look(*me), Client(*me)
+    want = "restore its backup over itself, which deletes everything newer than the backup, and open that"
+    same("settings of itself: claimed", (ways(r, 101), conditions(r, 101)), ([want], "if the agent runs in the guest and allows it"))
+    same("settings of itself: no agent now", c("POST", "/nodes/pve/qemu/101/agent/exec", command="id")[0] == 200, False)
+    same("settings of itself: may not switch it on", c("PUT", "/nodes/pve/qemu/101/config", agent=1)[0], 403)
+    same("settings of itself: stops it", c.task("POST", "/nodes/pve/qemu/101/status/stop"), "OK")
+    same("settings of itself: restores it", c.task("POST", "/nodes/pve/qemu", vmid=101, force=1, storage="disks", archive=newest_backup(c, 101)), "OK")
+    same("settings of itself: the agent is on", str(c("GET", "/nodes/pve/qemu/101/config")[1].get("agent")), "1")
+    same("settings of itself: starts it", c.task("POST", "/nodes/pve/qemu/101/status/start"), "OK")
+    same("settings of itself: the agent answers", agent_up(101, 600), True)
+    same("settings of itself: is root in it", "uid=0(root)" in run_in(c, 101), True)
+    # The same rights, but the backup has no agent either
+    node("qm stop 101; qm set 101 --delete agent; for f in $(pvesm list nightly --vmid 101 | awk 'NR>1{print $1}'); do pvesm free $f; done; "
+         "vzdump 101 --storage nightly --compress zstd --mode stop", check=False)
+    same("settings of itself: not with a backup without them", ways(look(*me), 101), [])
+    node("pveum user delete renews@pve", check=False)
 
 
 def own_disk_image():
@@ -2770,7 +2936,7 @@ def what_the_agent_allows():
             ("guest-exec,guest-set-user-password", [writes], ""),
             ("guest-exec,guest-set-user-password,guest-file-close", ["read any file with the guest agent"], ""),
             ("guest-set-user-password", ["run commands as root or SYSTEM with the guest agent"], "")):
-        node("qm guest exec 100 -- sh -c 'mkdir -p /etc/qemu; printf \"[general]\\nblock-rpcs=" + commands.replace(",", ";") + "\\nblacklist=" + commands.replace(",", ";")
+        node("qm guest exec 100 -- sh -c 'mkdir -p /etc/qemu; printf \"[general]\\nblock-rpcs=" + commands + "\\nblacklist=" + commands
              + "\\n\" > /etc/qemu/qemu-ga.conf; (sleep 3; rc-service qemu-guest-agent restart) >/dev/null 2>&1 &'", check=False)
         time.sleep(12)
         r = look(*me)
@@ -2811,7 +2977,7 @@ def second_factor_of_another():
     node(f"pvesh create /access/tfa/chief@pve --type totp --description lab --totp '{uri}' --value {code}")
     me = user("keys", ("/access/groups/chiefs", "PVEUserAdmin"), ("/access/realm/pve", "PVEUserAdmin"))
     r, c = look(*me), Client(*me)
-    want = "remove the second factor of chief@pve and set a new password for this user"
+    want = "remove the second factor of chief@pve and set a new password for this user" if NINE else "make an API token for chief@pve"
     same("second factor of another: claimed", (r["full_control"], r["maybe"]["users"]), ([], ["chief@pve"]))
     me = user("keys", ("/access/groups/chiefs", "PVEUserAdmin"), ("/access/realm/pve", "PVEUserAdmin"), ("/access", "PVEAuditor"))
     r, c = look(*me), Client(*me)
@@ -2839,7 +3005,7 @@ def waiting_drive():
     """The agent allows nothing that helps, but a cloud-init drive waits for the next start."""
     node("qm clone 102 380 --full 1 --name waits; qm set 380 --delete ide2,cipassword; qm start 380")
     same("waiting drive: the guest is up", agent_up(380), True)
-    names = "guest-exec;guest-set-user-password;guest-file-open"
+    names = "guest-exec,guest-set-user-password,guest-file-open"
     node(f"qm guest exec 380 -- sh -c 'mkdir -p /etc/qemu; printf \"[general]\\nblock-rpcs={names}\\nblacklist={names}\\n\" > /etc/qemu/qemu-ga.conf; sync; (sleep 3; rc-service qemu-guest-agent restart) >/dev/null 2>&1 &'", check=False)
     time.sleep(12)
     settle()
@@ -3414,7 +3580,7 @@ def main():
                  privileged_container, tpm_and_devices, editor_of_users, hidden_group,
                  mover, pool_by_name, groups_without_access, what_a_restore_deletes, start_with_a_restore, clone_needs_more,
                  start_command, own_cd, balancer, sent_elsewhere, token_of_root, network_of_the_old_pool, disk_of_another, disks_of_others, changes_in_a_row, monitor, folder_of_the_node, realm_of_others,
-                 linux_accounts, template_back, started_by_a_restore, own_disk_image, scheduled_backups, what_the_agent_allows, second_factor_of_another, waiting_drive, older_settings, hidden_pool_of_backups, replaced_devices, target_that_runs, later, snapshots,
+                 own_number, linux_accounts, template_back, own_entry, locked_guest, started_by_a_restore, older_settings_of_itself, own_disk_image, scheduled_backups, what_the_agent_allows, second_factor_of_another, waiting_drive, older_settings, hidden_pool_of_backups, replaced_devices, target_that_runs, later, snapshots,
                  known_name, settings_of_deleted_guests, cloud_drive, own_pool, lost_with_the_pool, only_in_the_backup, older_backup,
                  renamed_backup, member_with_less, not_propagated, unseen_pool, back_into_a_pool, names_of_pools,
                  drive_after_a_restore, switched_on_later,
