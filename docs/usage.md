@@ -92,9 +92,10 @@ Exit code: 0 done, whatever it found, 1 error, 2 wrong usage, 130 stopped with C
 - **`YES`**, or a way without a condition: the permissions and settings allow it, and `quenvelt`
   knows of nothing else that is needed. It does not try it.
 - **`Without it:`** comes after certain full control. The account has all guests and backups then.
-  The lists below show what it could do without that. They are not complete: ways that take another
-  step first, such as joining a group, are missing, or only some of them are there. To see them all,
-  take the full control away and run it again.
+  The lists below show what it could do without that, with the rights that it has now. Some of these
+  can come from the same role as the full control. The lists are not complete: ways that take another
+  step first, such as joining a group, are missing, or only some of them are there. To see what is
+  left, take the full control away and run it again.
 - The line that starts with **`with`** below a way lists the privileges that this way needs. If the
   way logs in as another account, the privileges of your account come first, then those of the other
   account.
@@ -145,8 +146,9 @@ These words can also be in the answer:
 | `which applies its waiting changes` | the restart also puts these changes into effect |
 | `resume it` | start a virtual machine that is suspended to disk |
 | `template=0`, `hotplug=1`, `idmap=...` and others | settings to use in this step |
-| `unprivileged=1`, `allow-identity-mismatch=1` | options for the restore. Newer versions refuse it without them. All versions know `unprivileged`, but older ones do not know `allow-identity-mismatch`. If `quenvelt` cannot read the version, it adds `if the server asks for it` to this one |
+| `unprivileged=1`, `allow-identity-mismatch=1` | options for the restore. Newer versions can refuse it without them. All versions know `unprivileged`, but older ones do not know `allow-identity-mismatch`. If `quenvelt` cannot read the version, it adds `if the server asks for it` to this one |
 | `not-listed` in a path | a zone that the account may not list |
+| `if it also has VM.Monitor on node two` | a privilege on the guest that only this node knows, as it runs another version. Run `quenvelt` with the address of that node too |
 
 A line can have several steps, such as `take bob@pve out of the group "guests" and run commands
 ...`. The account does them in this order, and the privileges below are for all of them.

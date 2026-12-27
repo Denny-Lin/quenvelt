@@ -46,23 +46,24 @@ Most ways need more than this table says, such as `VM.PowerMgmt` for a restart, 
 | attach its disk to another guest and open it there, or copy it into that one. This can also be a new guest or a clone | `VM.Config.Disk` on the guest that gets the disk, and one of these: `Datastore.Allocate` on the storage; `VM.Config.Disk` on the guest that the disk belongs to and `Datastore.Audit` on the storage; for a copy, `VM.Clone` on the guest that the disk belongs to |
 | move it into a pool where the account may do more, or restore it over itself into such a pool | To move it: `VM.Allocate` on the guest and `Pool.Allocate` on the new pool, and also on the pool where it is now. To restore it: `VM.Backup` or `VM.Allocate` on the guest or, before qemu-server 9.2.13 and pve-container 6.1.15, `VM.Allocate` on the pool. This takes `Pool.Allocate` only if the account makes the pool first |
 | remove an entry in the permissions, if the account has more rights without it | `VM.Allocate` on the guest, or `Pool.Allocate` on a pool, `Datastore.Allocate` on a storage, or `SDN.Allocate` on a network since libpve-access-control 9.2.3 |
-| migrate it to a Proxmox VE that you control | `VM.Migrate`. Since qemu-server 9.2.13 and pve-container 6.1.15, also `VM.Audit` and `VM.Config.Disk`, and `VM.Config.Cloudinit` for a virtual machine with a password for cloud-init or `cicustom` |
+| migrate it to a Proxmox VE that you control | `VM.Migrate`. Since qemu-server 9.2.13 and pve-container 6.1.15, also `VM.Audit` and `VM.Config.Disk`, and `VM.Config.Cloudinit` for a virtual machine that has a password for cloud-init or the setting `cicustom` |
 | turn a template back into a guest | `VM.Config.Options`. For virtual machines since qemu-server 9.2.25, `VM.Allocate` and any `VM.Config.*` instead. In most storages the disks of a template are read-only, and it also has to move them, with `VM.Config.Disk` and space in a storage |
 | read the memory of a virtual machine, or reset it and type into its boot menu | `Sys.Audit` or `Sys.Modify` on it, and `Sys.Modify` on `/`, on Proxmox VE 9 |
 
 ### Starts
 
 - Before qemu-server 9.1.10 and pve-container 6.1.12, going back to a snapshot or restoring a guest
-  over itself also starts it without `VM.PowerMgmt`.
+  over itself also starts it without `VM.PowerMgmt`. A restore only works while the guest is stopped.
 - Since qemu-server 9.2.16 and pve-container 6.1.21, this works again for going back to a snapshot,
   but only if the guest is running. It is restarted then. To start a stopped guest, the account
   needs `VM.PowerMgmt`.
 - A snapshot with the memory of a virtual machine goes on from there, without a start. Before
   qemu-server 9.2.16, going back to it never needs `VM.PowerMgmt`, even if the machine is stopped.
   Since then, it only needs none if the machine is running.
-- With `VM.Snapshot`, the account can also take a new snapshot and go back to it at once. In these
-  versions, that is a restart. It takes disks that can have snapshots. In a folder, for example, only
-  those in qcow2 files can.
+- With `VM.Snapshot`, the account can also take a new snapshot and go back to it at once. Where going
+  back takes no `VM.PowerMgmt`, see the first two points, that is a restart. In the newer versions,
+  it drops the changes that wait for the next restart. All disks of the guest have to be able to
+  have snapshots. In a folder, for example, only qcow2 files can.
 
 ### Copies
 
