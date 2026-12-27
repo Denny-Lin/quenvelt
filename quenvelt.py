@@ -167,7 +167,8 @@ MANY_VLANS = 500  # or than this, if it does not see all permissions
 OLDER = 5  # how many older backups of a guest it reads in every storage, to find a better way
 OLDER_IN_ALL = 500  # and how many of all guests
 ENCRYPTED = "if its disk is not encrypted"
-SMALL = 4 << 20  # a disk of this size only has settings of the firmware
+SMALL = 4 << 20  # the settings of the firmware need no larger disk than this
+FIRMWARE = "if it is not just for the settings of the firmware"
 UNREAD = "if its settings, which could not be read, neither prevent it nor need another right"
 SAME = "if the backup, which could not be read, has the same settings"
 NOT_CHANGED = "if it still has the settings of its last backup"  # when it may not see the guest
@@ -197,16 +198,19 @@ Machine = collections.namedtuple(
 # settings that the guest has afterwards, None if nobody knows them.
 INSIDE = ("copy", "machine", "then")
 DISK_ELSEWHERE = (
-    "it can start the disk of another guest as a new guest, but whether it can open the disk of "
-    "this one there was not looked into"
+    "it can start the disk of another guest, or a copy of it, as a new guest, but whether it can "
+    "open the disk of this one there was not looked into"
 )
+STARTS_A_DISK = re.compile(r"\bstart (a copy of )?its disk\b")  # as a new guest, see disk_ways
 CLONE_ELSEWHERE = (
     "it may restore a template from its backup, but whether it can clone that to a number with "
     "other rights was not looked into"
 )
 # A disk: where it is in the settings, the volume, the node with it, the kind of its guest, if it
-# is not in use, and for a container see root_of.
-Disk = collections.namedtuple("Disk", "name volume node kind idle root", defaults=[False, None])
+# is not in use, for a container see root_of, and if it is so small that it may be for the firmware.
+Disk = collections.namedtuple(
+    "Disk", "name volume node kind idle root small", defaults=[False, None, False]
+)
 # The users and groups in an unprivileged container start with this one on the node.
 USERS = (("u", 0, 100000, 65536), ("g", 0, 100000, 65536))
 # A file among the backups without the name of a guest. Only a right on the storage counts.
@@ -4598,19 +4602,20 @@ class Guests:
                         continue
                     if volume in volumes if storage["shared"] else (volume, node) in used:
                         continue
-                    # The memory of a snapshot, settings for cloud-init, or those of the firmware
+                    # The memory of a snapshot, or settings for cloud-init
                     if re.search(r"[:/]vm-\d+-state-", volume) or is_cloud_init(volume):
                         continue
-                    if int(item.get("size") or SMALL + 1) <= SMALL:
-                        continue
                     kind = "lxc" if content == "rootdir" else "qemu"
+                    small = kind == "qemu" and int(item.get("size") or SMALL + 1) <= SMALL
                     words = re.split("[:/]", volume)[-1]
                     if not storage["shared"] and len(self.nodes.names) > 1:
                         words += f" on node {node}"
                     found.setdefault(number, []).append(
-                        Disk(words, volume, node, kind, number in configs)
+                        Disk(words, volume, node, kind, number in configs, small=small)
                     )
-        return found
+        return {
+            number: sorted(disks, key=lambda disk: disk.small) for number, disks in found.items()
+        }
 
     def attach(self, guest, disk):
         """What it takes to attach a disk of this guest to another one, on which nodes, and a
@@ -4794,7 +4799,10 @@ class Guests:
             # Without the settings, it does not know which one it starts from.
             main = not disk.idle and disk is disks[0]
             boots = disk.kind == "qemu" and (config is None or main or disk.idle)
-            named = len(disks) > 1 if config is None else not main
+            boots = boots and not disk.small
+            named = not main
+            if config is None and not disk.small:
+                named = len([other for other in disks if not other.small]) > 1
             words = "its disk" + (f" {disk.name}" if named else "")
             system = "if a system is on it" if named else None
             # A template never runs, and it does not matter for a disk that is not in use.
@@ -4809,6 +4817,7 @@ class Guests:
             shared = self.storages.get(disk.volume.partition(":")[0], {}).get("shared")
             at = disk.node if guest["visible"] or not shared else None  # where it is in use
             secret = ENCRYPTED if disk.kind == "qemu" else None  # a node has to read the others
+            secret = also(secret, FIRMWARE if disk.small else None) or None
             attached = needs
             if fixed or not self.is_for("qemu", disk.volume):
                 needs = None  # no system starts from that
@@ -5155,7 +5164,7 @@ class Guests:
         starts = {
             guest["vmid"]
             for guest, ways, _ in entries
-            if any(step.get("copy") and "start its disk" in step["how"] for step in ways)
+            if any(step.get("copy") and STARTS_A_DISK.search(step["how"]) for step in ways)
         }
         for guest, ways, disks in entries:
             if starts - {guest["vmid"]} and not ways:
@@ -5324,7 +5333,7 @@ class Guests:
         """What could lead to full control as well, but is not worked out, in words."""
         # Known gap: this only says so, see by_folder for the guests that it works out.
         steps = (step["how"] for _, ways in self.found for step in ways)
-        if any(re.search(r"\bstart (a copy of )?its disk\b", how) for how in steps):
+        if any(map(STARTS_A_DISK.search, steps)):
             if self.folder()[0]:
                 yield (
                     "it can start the disk of a guest, or a copy of it, as a new guest and offer "
