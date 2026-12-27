@@ -2412,10 +2412,13 @@ class Server(http.server.BaseHTTPRequestHandler):
     seen = []
     text = None
     status = 200
+    refused = ()
 
     def answer(self, body=""):
         self.seen.append((self.command, self.path, dict(self.headers), body))
         status, data = self.status, {}
+        if self.headers["Authorization"] in self.refused:
+            status = 401
         if self.path.endswith("/access/ticket"):
             status = 401 if "wrong" in body else status
             data = {"ticket": "PVE:x:y", "CSRFPreventionToken": "z"}
@@ -2479,6 +2482,22 @@ class Login(unittest.TestCase):
         self.api.login("bob@pve!t", "secret", None)
         self.api.get("/version")
         self.assertEqual(Server.seen[0][2]["Authorization"], "PVEAPIToken=bob@pve!t=secret")
+        self.assertEqual(len(Server.seen), 1)
+
+    def test_token_of_a_name_with_an_umlaut(self):
+        """The server has the name in one of two codes and refuses the other one."""
+        names = "PVEAPIToken=j%C3%B6rg@pve!t=secret", "PVEAPIToken=j%F6rg@pve!t=secret"
+        for wrong, right in (names, names[::-1]):
+            with mock.patch.object(Server, "refused", (wrong,)):
+                self.api.login("j\u00f6rg@pve!t", "secret", None)
+                self.assertEqual(self.api.headers["Authorization"], right)
+        with mock.patch.object(Server, "refused", names):
+            self.api.login("j\u00f6rg@pve!t", "secret", None)
+            with self.assertRaisesRegex(quenvelt.Refused, "401"):
+                self.api.get("/version")
+        with mock.patch.object(Server, "status", 500):  # says nothing about the name
+            self.api.login("j\u00f6rg@pve!t", "secret", None)
+            self.assertEqual(self.api.headers["Authorization"], names[0])
 
     def test_wrong_password(self):
         with self.assertRaisesRegex(quenvelt.Failure, "refused the login of bob@pve"):

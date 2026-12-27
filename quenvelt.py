@@ -185,14 +185,25 @@ class Api:
     def get(self, where, **params):
         return self._request("GET", where, params)
 
+    def accepts_login(self):
+        try:
+            self.get("/version")
+        except Refused as error:
+            return error.status != 401
+        return True
+
     def login(self, user, secret, ask_code):
         """Log in and return the name of the account as the server writes it."""
         if token_of(user):
             secret = secret.strip()
             if not re.fullmatch("[!-~]+", secret):
                 raise Failure("the secret has a letter that no secret of a token has")
-            name = urllib.parse.quote(user, safe="@!")
-            self.headers["Authorization"] = f"PVEAPIToken={name}={secret}"
+            for code in ("utf-8", "latin-1"):
+                name = urllib.parse.quote(user, safe="@!", encoding=code, errors="replace")
+                self.headers["Authorization"] = f"PVEAPIToken={name}={secret}"
+                # The server compares bytes, and a name with an umlaut can be saved in either code.
+                if user.isascii() or self.accepts_login():
+                    break
             return user
         try:
             data = self._request("POST", "/access/ticket", {"username": user, "password": secret})
