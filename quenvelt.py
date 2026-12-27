@@ -2285,6 +2285,28 @@ def parts_of(setting, first=""):
     return parts
 
 
+def pci_devices(config):
+    """The devices of the node that this virtual machine has for itself, and if they are mapped."""
+    found = []
+    for name, value in sorted((config or {}).items()):
+        parts = parts_of(value, "host") if re.fullmatch(r"hostpci\d+", name) else {}
+        if "mdev" in parts:  # it only has a part of the device
+            continue
+        if parts.get("mapping"):
+            found.append((parts["mapping"], True))
+        elif parts.get("host"):
+            found += [(one, False) for one in parts["host"].split(";")]
+    return found
+
+
+def same_device(one, other):
+    """Is this the same PCI device, such as 01:00.0? Without the last part, it is all of them."""
+    (slot, _, part), (other_slot, _, other_part) = (
+        name.removeprefix("0000:").partition(".") for name in (one, other)
+    )
+    return slot == other_slot and (part == other_part or not part or not other_part)
+
+
 def file_of(value):
     """The volume, folder or device in the setting of a disk or drive."""
     parts = parts_of(value)
@@ -3240,6 +3262,24 @@ class Guests:
                 return None
         return needs, settings, also(*unsure)
 
+    def taken(self, config, node, stops):
+        """The condition if another guest that may run now uses a device that this one needs.
+
+        Only one at a time can have a PCI device, unless the node divides it. stops is the name of
+        the guest that does not run then.
+        """
+        devices, used, busy = pci_devices(config), [], []
+        for other, settings in self.looked if devices else ():
+            if other["visible"] and other["node"] == node and may_run(other):
+                if f"guest {other['vmid']}" != stops:
+                    used += pci_devices(settings)
+        for name, mapped in devices:
+            # A mapped device and one that is not can be the same, but it may not see the mapping.
+            same = (one for one, also_mapped in used if mapped == also_mapped)
+            if any(one == name if mapped else same_device(one, name) for one in same):
+                busy.append(f"if the device {name} is free")
+        return also(*busy) or None
+
     def sources(self, guest, config, mine):
         """Where it can get a copy from."""
         node, template, status = guest.get("node"), guest.get("template"), guest.get("status")
@@ -3694,7 +3734,7 @@ class Guests:
 
         for node in sorted(filter(targets.get, nodes), key=order_of):
             target, version = targets[node], self.release(node)
-            runs = may_run(guest) and node == home and not replace
+            runs = may_run(guest) and node == home and replace != "itself"
             found = self.devices(config or {}, node, runs)
             if found is None or (found[1] and not restored):
                 continue
@@ -3741,7 +3781,9 @@ class Guests:
                 if not found:
                     continue
                 inside, more, condition = found
-                condition = also(place.known, since, free, sent, condition)
+                stops = f"guest {guest['vmid']}" if replace == "itself" else place.name
+                free_too = self.taken(config, node, stops)
+                condition = also(place.known, since, free, free_too, sent, condition)
                 if config is None and UNREAD not in condition:
                     condition = also(condition, UNREAD)
                 known, needed = also(only, condition), [*needs, target, *devices, *more]
@@ -4249,7 +4291,9 @@ class Guests:
             )
             if kind == "lxc" and not found:
                 found = self.overwrite_ways(guest, config, mine)
-            for step in found if guest.get("status") in ("stopped", "unknown") else ():
+            off = guest.get("status") in ("stopped", "unknown")
+            busy = self.taken(config, guest["node"], f"guest {guest['vmid']}") if off else None
+            for step in found if off else ():
                 if "VM.PowerMgmt" not in mine and stopped:
                     only = step.get("only", "").removesuffix(LATER).removesuffix(" and ")
                     step["only"] = also(only, "once somebody starts it")
@@ -4257,6 +4301,8 @@ class Guests:
                     step["only"] = also(step.get("only"), "once it runs")
                 elif "VM.PowerMgmt" not in step["needs"]:
                     step["needs"].append("VM.PowerMgmt")
+                if busy:
+                    step["only"] = also(step.get("only"), busy)
             ways += [unlocked(guest, step) for step in found]
             self.wait_for_node(guest, ways)
         # What the backup says, if it cannot see the guest

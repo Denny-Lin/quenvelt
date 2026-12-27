@@ -7046,6 +7046,66 @@ class Mapped(unittest.TestCase):
             busy = [self.ways(kind, a, a, status="running")[0]["only"] for a in (one, both)]
             self.assertEqual(["is free" in only for only in busy], [kind == "pci", False])
 
+    def test_a_device_that_another_guest_uses(self):
+        """Only one guest at a time can have it. Here, a stopped one that starts needs it."""
+        mine = ["VM.Audit", "VM.PowerMgmt", "VM.Console", "VM.Config.Cloudinit"]
+        wait = "if the device {} is free"
+        for own, others, status, want in (
+            ("mapping=x", "mapping=x", "running", "x"), ("mapping=x", "mapping=x", "unknown", "x"),
+            ("mapping=x", "mapping=x", "stopped", None),
+            ("mapping=x", "mapping=y", "running", None),
+            ("mapping=x,mdev=a", "mapping=x,mdev=a", "running", None),
+            ("mapping=x", "mapping=x,mdev=a", "running", None),
+            ("0000:01:00.0", "host=01:00.0,pcie=1", "running", "0000:01:00.0"),
+            ("01:00", "0000:01:00.1", "running", "01:00"),
+            ("01:00.1", "01:00", "running", "01:00.1"),
+            ("01:00.0", "01:00.1", "running", None), ("01:00.0", "02:00.0", "running", None),
+            ("03:00;01:00", "01:00", "running", "01:00"),
+        ):
+            for node, count in (("one", 1), ("two", 0)):
+                config = {"ostype": "l26", "scsi0": "disks:vm-100-disk-0",
+                          "ide2": "disks:vm-100-cloudinit,media=cdrom"}
+                fake = Fake({"/vms/100": mine, "/vms/101": ["VM.Audit"]}, answers={
+                    "/nodes": [{"node": "one"}, {"node": "two"}],
+                    "/cluster/resources": [
+                        guest(100, status="stopped"), guest(101, status=status, node=node)],
+                    "/nodes/one/qemu/100/config": {**config, "hostpci0": own},
+                    f"/nodes/{node}/qemu/101/config": {"hostpci3": others},
+                    f"/nodes/{node}/qemu/101/status/current": {"status": status}})
+                found = quenvelt.examine(fake, "bob@pve")["guests"][0]["ways"]
+                self.assertTrue(found)
+                told = [wait.format(want) in step.get("only", "") for step in found]
+                self.assertEqual(set(told), {bool(want and count)}, (own, others, status, node))
+                if not (want and count):
+                    self.assertNotIn("only", found[0])
+
+    def test_a_copy_over_another_guest(self):
+        """This one stops, but not the guest of the backup, which may use the device alone."""
+        config = {"ostype": "l26", "scsi0": "disks:vm-100-disk-0", "hostpci0": "mapping=x",
+                  "ide2": "disks:vm-100-cloudinit,media=cdrom"}
+        over = ["VM.Audit", "VM.Backup", "VM.Console", "VM.PowerMgmt", "VM.Config.Cloudinit"]
+        for status, uses, there, want in (
+            ("running", None, "stopped", True), ("unknown", None, "stopped", True),
+            ("stopped", None, "stopped", False), ("stopped", "mapping=x", "running", False),
+            ("running", None, "running", True),
+        ):
+            fake = Fake({"/vms/100": ["VM.Audit"], "/vms/101": over, "/storage/disks": SPACE,
+                         "/storage/bk": WHOLE_STORAGE, "/mapping/pci/x": ["Mapping.Use"]}, answers={
+                "/cluster/resources": [guest(100, status=status), guest(101, status=there)],
+                "/nodes/one/storage": [DISKS, BACKUPS],
+                "/nodes/one/storage/bk/content?backup": [backup(100, 1)],
+                "/nodes/one/vzdump/extractconfig": "".join(
+                    f"{name}: {value}\n" for name, value in config.items()),
+                "/cluster/mapping/pci": [{"id": "x", "map": ["node=one,path=0000:01:00.0"]}],
+                "/nodes/one/qemu/100/status/current": {"status": status},
+                "/nodes/one/qemu/100/config": config,
+                "/nodes/one/qemu/101/config": {"hostpci0": uses} if uses else {}})
+            found = [step for step in quenvelt.examine(fake, "bob@pve")["guests"][0]["ways"]
+                     if "over guest 101" in step["how"]]
+            self.assertEqual(len(found), 1, (status, uses, there))
+            told = "if the device x is free" in found[0].get("only", "")
+            self.assertEqual(told, want, (status, uses, there))
+
     def test_a_device_that_is_not_right(self):
         for kind in self.KINDS:
             word = "errors" if kind == "usb" else "checks"
