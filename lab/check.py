@@ -1405,6 +1405,133 @@ def hidden_group():
     node("pveum user delete usermgr4@pve")
 
 
+def picture(number):
+    """The text on the screen of a guest, which the node reads from the memory of its graphics card."""
+    out = node(f"pvesh create /nodes/pve/qemu/{number}/monitor --command 'xp /2000xh 0xb8000' --output-format json", check=False)
+    words = [int(word, 16) & 255 for word in re.findall(r"0x([0-9a-f]{4})\b", out)]
+    text = "".join(chr(word) if 32 <= word < 127 else " " for word in words)
+    return "\n".join(line.rstrip() for line in (text[i:i + 80] for i in range(0, len(text), 80)) if line.strip())
+
+
+def without_a_screen():
+    """The console shows nobody a guest without a screen, and what it takes to give it one."""
+    base, menu = "/nodes/pve/qemu/101", MENU
+    role("Helper", "VM.Audit VM.Console VM.PowerMgmt")
+    role("ScreenMaker", "VM.Audit VM.Console VM.PowerMgmt VM.Config.HWType")
+    role("ScreenSaver", "VM.Audit VM.Console VM.Backup VM.Config.HWType")
+    me = user("helper", ("/vms/101", "Helper"))
+    c = Client(*me)
+
+    def shows():
+        """Has the running guest a screen that the server can show?"""
+        return "-vnc" in node("tr '\\0' ' ' < /proc/$(cat /var/run/qemu-server/101.pid)/cmdline", check=False)
+
+    node("qm stop 101; qm set 101 --vga none --delete serial0; qm start 101; sleep 5")
+    same("no screen: claimed", ways(look(*me), 101), [])
+    same("no screen: the server has none to show", shows(), False)
+    text = c.shell(base, [("\r", 3)])
+    print("   ", text[-300:])
+    same("no screen: no text either", "unable to find a serial interface" in text, True)
+
+    # A serial port that leads to a device of the node
+    node("qm stop 101; qm set 101 --vga serial0 --serial0 /dev/tty20")
+    same("port of the node: claimed", ways(look(*me), 101), [])
+    text = c.shell(base, [("\r", 3)])
+    print("   ", text[-300:])
+    same("port of the node: the console refuses it", "wrong serial type on interface" in text, True)
+
+    # A serial port that the console can show
+    node("qm set 101 --vga none --serial0 socket")
+    r = look(*me)
+    same("serial port: claimed", ways(r, 101), [menu])
+    same("serial port: the condition", "if it shows its boot menu on the serial port" in conditions(r, 101), True)
+
+    def restart():
+        c.task("POST", base + "/status/stop")
+        same("serial port: starts", c.task("POST", base + "/status/start"), "OK")
+
+    menu_shell("serial port", c, base, restart)
+
+    def type_in(c, text):
+        for letter in text:
+            c("PUT", base + "/sendkey", key=KEYNAMES.get(letter, letter))
+            time.sleep(0.1)
+
+    def root_on_the_screen(what, c, begin, tries=3):
+        """Stop the boot loader while the guest starts, and start a shell on its screen."""
+        for _ in range(tries):
+            shown, goes_on = "", begin()
+            end = time.time() + 900
+            while "boot:" not in shown and time.time() < end:
+                for _ in range(10):
+                    c("PUT", base + "/sendkey", key="esc")
+                    time.sleep(0.2)
+                shown = picture(101)
+                if not goes_on() and time.time() < end - 60:
+                    end = time.time() + 60  # it has started, so the menu comes now or not at all
+            print("    boot menu:\n" + shown)
+            c("PUT", base + "/sendkey", key="ctrl-u")
+            type_in(c, "virt init=/bin/sh console=tty0 nomodeset\r")
+            time.sleep(100)
+            type_in(c, "\rid\r")
+            time.sleep(5)
+            shown = picture(101)
+            print("    screen:\n" + shown)
+            if "uid=0" in shown:
+                break
+        same(f"{what}: is root", "uid=0" in shown, True)
+        end = time.time() + 900
+        while goes_on() and time.time() < end:
+            time.sleep(10)
+
+    # It gives the guest a screen and restarts it.
+    node("qm stop 101; qm set 101 --vga none --delete serial0; qm start 101; sleep 5")
+    settle()
+    me = user("screener", ("/vms/101", "ScreenMaker"))
+    c = Client(*me)
+    same("new screen: claimed", ways(look(*me), 101), ["delete its setting vga, " + menu])
+    same("new screen: deletes the setting", c("PUT", base + "/config", delete="vga")[0], 200)
+    same("new screen: not before the next start", shows(), False)
+
+    def again():
+        c.task("POST", base + "/status/stop")
+        same("new screen: starts", c.task("POST", base + "/status/start"), "OK")
+        return lambda: False
+
+    root_on_the_screen("new screen", c, again)
+    same("new screen: the server can show it", shows(), True)
+    same("new screen: the console takes it", c("POST", base + "/vncproxy", websocket=1)[0], 200)
+
+    # The same with a backup, for an account that may not stop or start it. The system in the guest
+    # has to be up before, or nothing in it answers when the backup asks it to stop.
+    node("qm stop 101; qm set 101 --vga none --agent 1; qm start 101")
+    same("screen with a backup: the machine is up", agent_up(101), True)
+    settle()
+    me = user("saver", ("/vms/101", "ScreenSaver"), ("/storage/nightly", "PVEDatastoreUser"))
+    c = Client(*me)
+    r = look(*me)
+    print("   ", ways(r, 101), conditions(r, 101))
+    want = "delete its setting vga, restart it with a backup and start a root shell from its boot menu"
+    same("screen with a backup: claimed", want in ways(r, 101), True)
+    same("screen with a backup: may not stop it", c("POST", base + "/status/stop")[0], 403)
+    same("screen with a backup: deletes the setting", c("PUT", base + "/config", delete="vga")[0], 200)
+    before = set(node("pvesm list nightly --vmid 101 | awk '/vzdump/{print $1}'").split())
+
+    def save():
+        status, task = c("POST", "/nodes/pve/vzdump", vmid=101, storage="nightly", mode="stop", compress="zstd")
+        same("screen with a backup: starts it", status, 200)
+        path = f"/nodes/pve/tasks/{urllib.parse.quote(str(task), safe='')}/status"
+        return lambda: c("GET", path)[1]["status"] == "running"
+
+    root_on_the_screen("screen with a backup", c, save, 1)
+    same("screen with a backup: the server can show it", shows(), True)
+    node("qm unlock 101; qm stop 101; qm set 101 --delete vga,agent; qm set 101 --serial0 socket", check=False)
+    for file in set(node("pvesm list nightly --vmid 101 | awk '/vzdump/{print $1}'").split()) - before:
+        node(f"pvesm free {file}")
+    print(node("qm config 101; pvesm list nightly --vmid 101"))
+    node("pveum user delete screener@pve; pveum user delete saver@pve", check=False)
+
+
 def other_cd():
     role("Seat", "VM.Audit VM.Console VM.PowerMgmt VM.Config.CDROM")
     me = user("seat", ("/vms/101", "Seat"), ("/storage/local", "PVEDatastoreUser"))
@@ -4135,7 +4262,7 @@ def main():
                  terraform,
                  monitoring, tenant, customer_without_new_guests, commvault, pool_and_group, vm_user, vm_admin, cloud_init_by_network, hidden_guest,
                  container_shell, backup_user, store_admin, entries_of_one, backups_of_the_same_time, pool_in_a_pool, backup_token, copier, renewer, container_cloner,
-                 cloner, agent_switched_off, other_cd, boot_menu, deleted_guest, over_its_own_guest,
+                 cloner, agent_switched_off, other_cd, boot_menu, without_a_screen, deleted_guest, over_its_own_guest,
                  privileged_container, tpm_and_devices, editor_of_users, hidden_group,
                  mover, pool_by_name, groups_without_access, what_a_restore_deletes, start_with_a_restore, clone_needs_more,
                  start_command, own_cd, balancer, sent_elsewhere, token_of_root, network_of_the_old_pool, disk_of_another, disks_of_others, changes_in_a_row, monitor, folder_of_the_node, realm_of_others,
