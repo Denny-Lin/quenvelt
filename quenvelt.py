@@ -60,7 +60,8 @@ STRICTER = {
     "qemu": Rule("qemu-server", "9.2.13", (9, 2, 29)),
     "lxc": Rule("pve-container", "6.1.15", (9, 2, 31)),
 }
-STARTS_WITH_A_RIGHT = {  # the restore that starts the guest asks for VM.PowerMgmt
+# To create or restore a guest and start it in one step takes VM.PowerMgmt from then on.
+STARTS_WITH_A_RIGHT = {
     "qemu": Rule("qemu-server", "9.1.10", (9, 1, 13)),
     "lxc": Rule("pve-container", "6.1.12", (9, 2, 31)),
 }
@@ -5358,7 +5359,9 @@ class Guests:
             self.made[key] = found = []
             for node in self.nodes.names:
                 for source, own, only, wants in self.systems(kind, node):
-                    for more, inside, place in self.new_machine("VM.Config.Disk", *wants):
+                    # Known gap: some of these need no VM.PowerMgmt, see STARTS_WITH_A_RIGHT.
+                    wants = ["VM.Config.Disk", *wants, "VM.PowerMgmt"]
+                    for more, inside, place in self.new_machine(*wants):
                         known, name = also(place.known, None if own else only), place.name
                         first = Machine(
                             *(name, kind, node, inside, [*more, *source], known),
@@ -5600,8 +5603,8 @@ class Guests:
         return [self.placed(step) for step in ways]
 
     def new_machine(self, *wants):
-        """What it takes to create and start a virtual machine with these rights on it, where."""
-        wants = ["VM.Allocate", *wants, "VM.PowerMgmt"]
+        """What it takes to create a virtual machine with these rights on it, and where."""
+        wants = ["VM.Allocate", *wants]
         for place in self.new_guests():
             rights = place.rights
             every = "Permissions.Modify" in rights
@@ -5651,6 +5654,7 @@ class Guests:
                     self.off(guest),
                 ),
             )
+        # Version 8 starts a new one for everybody who may create it, see STARTS_WITH_A_RIGHT.
         for node in old:
             for more, inside, place in self.new_machine("VM.Monitor"):
                 how, inside = text.format(f"node {node}", "a new guest"), ", ".join(inside)

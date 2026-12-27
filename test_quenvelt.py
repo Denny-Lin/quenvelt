@@ -6678,12 +6678,13 @@ class Roots(unittest.TestCase):
         self.assertEqual(self.control(rights, "9.3.1"), [])
         # Whoever hands out rights on it can take this one as well.
         self.assertIn(f"{ADMIN} on guest 100", self.monitor(ADMIN)[0]["needs"])
-        # A new one needs no disk.
-        new = ["VM.Allocate", "VM.Monitor", "VM.PowerMgmt"]
+        # A new one needs no disk, and the server starts it without another right.
+        new = ["VM.Allocate", "VM.Monitor"]
         found = self.monitor(new=new)
         self.assertEqual(how(found), [want + "a new guest"])
         self.assertEqual(found[0]["needs"], [
-            "Sys.Modify on /", "VM.Allocate, VM.Monitor, VM.PowerMgmt on a new guest"])
+            "Sys.Modify on /", "VM.Allocate, VM.Monitor on a new guest"])
+        self.assertEqual(self.monitor(new=[*new, "VM.PowerMgmt"])[0]["needs"], found[0]["needs"])
         for missing in new:
             self.assertEqual(self.monitor(new=[right for right in new if right != missing]), [])
         self.assertEqual(self.monitor(new=[ADMIN])[0]["needs"][1], f"{ADMIN} on a new guest")
@@ -6728,14 +6729,14 @@ class Roots(unittest.TestCase):
     def test_a_number_that_is_free(self):
         """Somebody may only create guests with a few numbers."""
         want = "run commands as root on node one with the monitor of a new guest"
-        new = ["VM.Allocate", "VM.Monitor", "VM.PowerMgmt"]
+        new = ["VM.Allocate", "VM.Monitor"]
 
         def ask(mine=new, free="300", number=300, **more):
             rights = {"/": ["Sys.Modify"], f"/vms/{number}": mine}
             return self.control(rights, "8.4.1", **{"/cluster/nextid": free}, **more)
 
         self.assertEqual(ask(), [{"how": want, "needs": [
-            "Sys.Modify on /", "VM.Allocate, VM.Monitor, VM.PowerMgmt on the new guest 300"]}])
+            "Sys.Modify on /", "VM.Allocate, VM.Monitor on the new guest 300"]}])
         for missing in new:
             self.assertEqual(ask([right for right in new if right != missing]), [], missing)
         self.assertEqual(ask([ADMIN])[0]["needs"][1], f"{ADMIN} on the new guest 300")
