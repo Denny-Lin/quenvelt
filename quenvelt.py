@@ -6073,7 +6073,10 @@ class Guests:
                 yield rights, f" with {words}" if words else "", only
 
     def unlisted_backups(self):
-        """Say which backups it may not list now, but once it has given itself another right."""
+        """Say which backups it may not list now, but once it has given itself another right.
+
+        Who sees them that way may delete them too, but some backup servers do not let the node.
+        """
         every = self.rights.below("/vms")
         whose, moved, seen = [], [], set()
         for guest, _ in self.found:
@@ -6099,7 +6102,7 @@ class Guests:
             whose = ["any guest"]
         elif whose:
             whose = [f"guest{'s' if len(whose) > 1 else ''} {', '.join(whose)}"]
-        sees = "it can give itself the right to see "
+        gives = "it can give itself the right to"
         for name, storage in self.storages.items():
             mine = storage["rights"]
             if "backup" not in storage["content"]:
@@ -6113,13 +6116,14 @@ class Guests:
                     for number, pool in [one for one in moved if one[0] in saved][:SHOWN]
                 ]
             elif "Permissions.Modify" in mine:
-                storage["unknown"].append(f"{sees}all of them")
+                storage["unknown"].append(f"{gives} see all of them")
             elif f"/storage/{name}" in self.rights.vague:
                 storage["unknown"] += self.rights.may_give(f"/storage/{name}")
             elif "Datastore.AllocateSpace" in mine:
-                storage["unknown"] += [f"{sees}those of {words}" for words in whose]
+                able = "see" if storage["type"] == "pbs" else "see and delete"
+                storage["unknown"] += [f"{gives} {able} those of {words}" for words in whose]
                 storage["unknown"] += [
-                    f"it sees those of guest {number} once it moves it into the pool {pool}"
+                    f"it can {able} those of guest {number} once it moves it into the pool {pool}"
                     for number, pool in moved[:SHOWN]
                 ]
 

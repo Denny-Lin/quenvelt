@@ -5185,7 +5185,7 @@ class Backups(unittest.TestCase):
                              ["qemu", "lxc", "qemu"])
             self.assertEqual(reports[1]["guests"][::2], reports[0]["guests"])
             entry = next(one for one in reports[1]["backups"] if one["storage"] == "bk")
-            self.assertIn("it can give itself the right to see those of guests 100, 101",
+            self.assertIn("it can give itself the right to see and delete those of guests 100, 101",
                           entry["unknown"])
 
     def test_a_right_on_the_path_above(self):
@@ -5233,7 +5233,7 @@ class Backups(unittest.TestCase):
 
     def test_backups_of_a_number_without_a_guest(self):
         """A permission can be there for a guest that nobody finds, and others see its backups."""
-        text = "it can give itself the right to see those of guest 150"
+        text = "it can give itself the right to see and delete those of guest 150"
         for paths, there, want in (
             ({"/vms/150": [ADMIN]}, [], [text]), ({"/vms/150": ["VM.Backup"]}, [], []),
             ({"/vms/150": [ADMIN]}, [guest(150)], [text]), ({}, [], []),
@@ -5364,14 +5364,16 @@ class Backups(unittest.TestCase):
 
     def test_backups_that_it_can_give_itself(self):
         """It does not see them now, so the report says what is missing in the list."""
-        move, start = ["VM.Allocate", "VM.Audit"], "it can give itself the right to see "
+        move, start = ["VM.Allocate", "VM.Audit"], "it can give itself the right to see"
         fill = ["Pool.Allocate", "Pool.Audit"]
-        moved = "it sees those of guest 100 once it moves it into the pool lab"
+        moved = "it can see and delete those of guest 100 once it moves it into the pool lab"
+        server = {**BACKUPS, "type": "pbs"}
         for rights, below, words in (
-            ({"/storage/bk": [AUDIT, "Permissions.Modify"]}, (), [start + "all of them"]),
+            ({"/storage/bk": [AUDIT, "Permissions.Modify"]}, (), [start + " all of them"]),
             ({"/storage/bk": SPACE, "/vms/100": ["Permissions.Modify"]}, (),
-             [start + "those of guest 100"]),
-            ({"/storage/bk": SPACE}, ["Permissions.Modify"], [start + "those of any guest"]),
+             [start + " and delete those of guest 100"]),
+            ({"/storage/bk": SPACE}, ["Permissions.Modify"],
+             [start + " and delete those of any guest"]),
             ({"/storage/bk": SPACE, "/vms/100": move, "/pool/lab": [*fill, "VM.Backup"]}, (),
              [moved]),
             ({"/storage/bk": SPACE, "/vms/100": move, "/pool/lab": fill}, (), []),
@@ -5382,9 +5384,13 @@ class Backups(unittest.TestCase):
             fake = Fake(rights, {"/vms": below}, answers={
                 "/cluster/resources": [guest(100)], "/pools": [{"poolid": "lab"}],
                 "/nodes/one/storage": [BACKUPS], "/nodes/one/qemu/100/config": {}})
-            entry = quenvelt.examine(fake, "bob@pve")["backups"][0]
-            told = [line for line in entry["unknown"] if line.startswith((start, "it sees those"))]
-            self.assertEqual(told, words, rights)
+            for storage in (BACKUPS, server):  # a backup server may keep them
+                fake.answers["/nodes/one/storage"] = [storage]
+                entry = quenvelt.examine(fake, "bob@pve")["backups"][0]
+                told = [x for x in entry["unknown"] if x.startswith((start, "it can see"))]
+                if storage is server:
+                    words = [line.replace(" and delete", "") for line in words]
+                self.assertEqual(told, words, rights)
 
     def test_guests_it_may_back_up(self):
         backups = [backup(100, 1, protected=1), backup(101, 1), {"volid": "bk:backup/old.vma"}]
