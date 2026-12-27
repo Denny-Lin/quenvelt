@@ -13,6 +13,7 @@ over, and which backups can it delete. It only reads and changes nothing.
 
 import argparse
 import collections
+import contextlib
 import copy
 import datetime
 import errno
@@ -151,6 +152,7 @@ NOT_SWITCHED_OFF = "if the account {} is still there and not switched off"
 UNSEEN = "its settings could not be read"
 BLIND = "the account may copy or move it, but not read its settings"
 LATER_UNREAD = "changes that wait for the next restart could not be read"
+NOTHING_WAITS = "if no waiting change of {} prevents it"
 BACKUP_UNREAD = "a backup of it could not be read"
 SOME_VLANS = 50  # it asks for the rights on each of them if a trunk has no more than this
 MANY_VLANS = 500  # or than this, if it does not see all permissions
@@ -1968,7 +1970,7 @@ class Nodes:
         if not self.used:
             return ways
         names = [f"node {node}" if node else "the server" for node in sorted(self.used, key=str)]
-        only = f"if {' and '.join(names)} runs Proxmox VE "
+        only = f"if {' and '.join(names)} run{'s' if len(names) == 1 else ''} Proxmox VE "
         self.guessed = "8"
         others = find()
         self.guessed = "9"
@@ -2385,12 +2387,13 @@ def withdrawn(config, later):
         yield {**mixed, **{name: config[name] for name in back if name in config}}, back
 
 
-def after_restart(direct, config, read_later, runs, power, sets=None):
+def after_restart(direct, config, read_later, runs, power, sets=None, unread=lambda: None):
     """The ways into a guest that may have settings which wait for its next start.
 
     direct returns the ways for some settings, and read_later the settings after the next start.
     It is not asked if the account surely gets in now without a restart. power is what the
-    account needs to restart the guest, and sets the one to withdraw a change that waits.
+    account needs to restart the guest, and sets the one to withdraw a change that waits. unread
+    returns a condition if read_later could not find out what waits.
     """
     needs, again, able = power
 
@@ -2402,9 +2405,13 @@ def after_restart(direct, config, read_later, runs, power, sets=None):
     if runs and now == every and any(rank(step) == (0, 0) for step in now):
         return every
     later = read_later()
+    steps, unsure = direct(later), unread()
     if later == config:
-        return direct(later)
-    steps = direct(later)
+        return [
+            {**step, "only": also(unsure, step.get("only"))}
+            if unsure and (waits(step) or not runs) else step
+            for step in steps
+        ]
     for mixed, back in withdrawn(config, later) if sets else ():
         for step in direct(mixed):
             if rank(step) < min(map(rank, steps), default=(4, 0)) and (waits(step) or not runs):
@@ -3421,7 +3428,9 @@ class Guests:
         if self.copied[0] is not guest:
             self.copied = guest, {}
         (source, config, template), made = candidate, self.copied[1]
-        key = repr((source, template, targets, every)), id(config)
+        used = [guest.get("node"), *sorted(filter(targets.get, targets))]
+        used = [tuple(self.release(node)) for node in used]  # these can be a guess, see versions
+        key = repr((source, template, targets, every, used)), id(config)
         if key not in made:  # config stays here, so that no other one gets its id
             copies = self.copies(guest, candidate, targets, places, replace, every)
             made[key] = config, copies
@@ -3517,11 +3526,14 @@ class Guests:
     def asked_for(config, kind, version, restored, replace):
         """Options without which newer versions refuse a restore, unless they are not needed."""
         if restored and kind == "lxc" and config and not is_on(config.get("unprivileged")):
-            # Without this, it takes Sys.Modify on /. A container may stay as it is.
-            if replace != "itself" and version.has(NEW_ONES_UNPRIVILEGED):
+            # Without this, it takes Sys.Modify on /. A container may stay as it is. All versions
+            # know this option.
+            if replace != "itself" and version.has(NEW_ONES_UNPRIVILEGED) is not False:
                 yield "unprivileged=1"
-        if replace is True and version.has(KNOWS_GUESTS[kind]):
-            yield "allow-identity-mismatch=1"
+        knows = version.has(KNOWS_GUESTS[kind]) if replace is True else False
+        if knows is not False:  # an older version does not know this one, and then refuses it
+            asks = "" if knows else ", if the server asks for it,"
+            yield f"allow-identity-mismatch=1{asks}"
 
     def open_copy(self, place, first, config, node, kind, restored, new=False, asked=None):
         """The privileges on the copy that make and open it, other rights, and a condition.
@@ -3916,7 +3928,10 @@ class Guests:
             stopped, power = guest.get("status") == "stopped", restart(mine, instead)
             sets = min((right for right in mine if right.startswith("VM.Config.")), default=None)
             sets = sets if kind == "qemu" else None
-            found = after_restart(direct, config, read_later, not stopped, power, sets)
+            found = after_restart(
+                *(direct, config, read_later, not stopped, power, sets),
+                lambda: NOTHING_WAITS.format("it") if self.unread(guest) else None,
+            )
             if kind == "lxc" and not found:
                 found = self.overwrite_ways(guest, config, mine)
             for step in found if guest.get("status") == "stopped" else ():
@@ -4151,20 +4166,22 @@ class Guests:
     def later(self, guest, config):
         """The settings of a guest after its next start. config has those that are in force."""
         if "later" not in guest:
-            guest["later"] = config
-            path = f"/{guest['type']}/{guest['vmid']}/pending"
-            try:
-                listed = self.nodes.get(guest["node"], path)
-            except (Refused, NoAnswer):
-                doubt(guest, LATER_UNREAD)
-                return config
-            changes = [item for item in listed if item.get("delete") or "pending" in item]
-            gone = {item["key"] for item in changes if item.get("delete")}
-            guest["later"] = {name: config[name] for name in config if name not in gone}
-            guest["later"].update(
-                (item["key"], item["pending"]) for item in changes if "pending" in item
-            )
+            guest["later"], path = None, f"/{guest['type']}/{guest['vmid']}/pending"
+            with contextlib.suppress(Refused, NoAnswer):
+                changes = self.nodes.get(guest["node"], path)
+                gone = {item["key"] for item in changes if item.get("delete")}
+                new = {item["key"]: item["pending"] for item in changes if "pending" in item}
+                kept = {name: config[name] for name in config if name not in gone}
+                guest["later"] = {**kept, **new}
+        if self.unread(guest):
+            doubt(guest, LATER_UNREAD)
+            return config
         return guest["later"]
+
+    @staticmethod
+    def unread(guest):
+        """True if it asked for the changes that wait for the next start, but got no answer."""
+        return "later" in guest and guest["later"] is None
 
     def newest_settings(self, guest):
         """The settings in the newest backup of a guest that can be read, or None."""
@@ -4856,6 +4873,8 @@ class Guests:
                 now = configs.get(guest["vmid"])
                 config = now and self.later(guest, now)
                 machine = machine._replace(config=config)
+                if self.unread(guest):
+                    later = also(NOTHING_WAITS.format(machine.name), later)
             for changes, setting, unless in self.settings_for_folder(machine, guest, configs):
                 step = way(
                     text.format(machine.node, f"{machine.name}{setting}{starts}"),

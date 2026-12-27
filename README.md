@@ -1,20 +1,38 @@
 # quenvelt
 
-> **Work in progress.** This is an early version that is still being written and tested. It misses
-> some ways, and the tests on real servers are not finished. See [Status](#status).
+> **Work in progress.** This is an early version that is still being written and tested. It does not
+> find everything yet, and the tests on real servers are not finished. See [Status](#status).
 
 **Show how far one Proxmox VE account or API token can reach.** For Proxmox VE 8 and 9.
 
-A backup job, a monitoring script or a helpdesk account on Proxmox VE often has more rights than
-its owner thinks. `quenvelt` logs in with one account, reads the permissions and says what
-somebody who holds that account could do:
+Proxmox shows which privileges an account has, but not what they add up to. For example, an account
+that may back up a virtual machine, and create, start and use new ones, can often restore the backup
+as a new one and read everything in it. `quenvelt` works this out. It logs in with one account and
+says whether it can:
 
-- get full control of Proxmox, and how
-- take over guests, which ones and how
-- delete backups, also the protected ones
+- get full control of Proxmox
+- take over virtual machines and containers: get in as root, or open a copy
+- delete backups, including protected ones
 
-It names the privileges behind every answer, so you know what to use in a report, or what to
-take away. It only reads. Apart from the login it sends nothing but GET requests.
+## Why use it
+
+- **It answers for every guest.** It puts together the permissions, the storages and the settings of
+  each guest, such as whether the guest agent is on. You do not have to look all that up yourself.
+- **It names the way, not only the privilege.** Every way says what to do, which privileges it takes
+  and what else has to be true.
+- **It follows several steps.** If the account can join a group, change a role or log in as somebody
+  else, it works out what comes after that. This needs `Sys.Audit` on `/access`.
+- **It only reads.** Apart from the login, it sends nothing but GET requests, and it installs nothing
+  on the server.
+- **No root account needed.** It works with a password or an API token.
+- **It goes by the version.** The rules differ between versions, also within 8 and within 9. It looks
+  at the version of each node, and names a condition where it cannot tell.
+- **One file, no dependencies.** It runs with Python 3.9 or later, and can print JSON for scripts.
+
+## Example
+
+A helpdesk account with two built-in roles, `PVEVMUser` on all guests and `PVEDatastoreUser` on all
+storages:
 
 ```
 $ python3 quenvelt.py 10.0.0.5 -u support@pve -k
@@ -57,6 +75,9 @@ Backups it can delete: 5 of 5
     the Proxmox Backup Server has its own rules and may refuse
   vault: can read the files inside 1 backup
 ```
+
+`-k` accepts any certificate, so it is only for a test network. Elsewhere, use `--fingerprint`, see
+[Use](#use).
 
 ## Status
 
@@ -128,7 +149,8 @@ in the log of the node.
 - **`no`** means that none of the ways below was found, not that the account is harmless. If
   something that matters could not be read, it says `no way found, but there may be one`, and why.
 - **`unprivileged=1`** or **`allow-identity-mismatch=1`** in a way: newer versions refuse the
-  restore without this option.
+  restore without this option. Older ones do not know the second one, so it says `if the server asks
+  for it` where the version of the package cannot be read.
 
 A line can have several steps, such as `take bob@pve out of the group "guests" and run commands
 ...`. The account does them one after the other, and the privileges below belong to all of them.
@@ -267,8 +289,8 @@ trust a `no` less there.
 - Snapshots that something else than Proxmox VE made on ZFS, such as sanoid. The server does not
   list them, but they can keep it from going back to one of its own.
 
-If there are several ways to a copy of a guest, it names the best one. So after you took away a
-privilege, run it again.
+It does not list every way. If one is sure, it may leave out others, and of the ways to a copy of a
+guest it names the best one. So after you took away a privilege, run it again.
 
 ## Contributing
 
