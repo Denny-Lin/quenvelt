@@ -2281,6 +2281,37 @@ class Guests(unittest.TestCase):
         self.assertEqual(how(found), want)
         self.assertIn("VM.PowerMgmt", found[0]["needs"][-1])
 
+    def test_a_clone_of_a_restored_template_takes_a_second_number(self):
+        """The restored one stays, so an account with rights on one free number cannot do it."""
+        whole = ["VM.Allocate", "VM.Clone", "VM.PowerMgmt", "VM.Console"]
+        opens = ["VM.Allocate", "VM.PowerMgmt", "VM.Console"]
+        item = {**backup(100, 1796083200), "subtype": "lxc"}
+
+        def ways(rights, new=(), used=()):
+            answers = {f"/cluster/nextid?{number}": quenvelt.Refused(400, "it exists")
+                       if number in used else str(number) for number in (300, 301)}
+            rights = {f"/vms/{number}": rights[number] for number in rights}
+            rights |= {"/storage/bk": [AUDIT, "Datastore.Allocate"], "/storage/disks": SPACE}
+            config = {"ostype": "debian", "template": 1}
+            return self.examine(
+                rights, config, "lxc", list(new), [BACKUPS, DISKS], guest={"template": 1}, **{
+                    "/nodes/one/storage/bk/content?backup": [item],
+                    SAVED: "ostype: debian\ntemplate: 1\n", **answers})["guests"][0]
+
+        self.assertEqual(ways({300: whole})["ways"], [])
+        self.assertEqual(ways({300: whole})["unknown"], [])
+        self.assertEqual(ways({300: whole, 301: whole}, used=[301])["ways"], [])
+        found = ways({300: whole, 301: whole})["ways"][0]
+        self.assertTrue(found["how"].endswith(
+            "as the new guest 300 and open a clone of that as the new guest 301"))
+        self.assertEqual(found["needs"][-2:], [
+            f"{', '.join(whole)} on the new guest 300", f"{', '.join(opens)} on the new guest 301"])
+        # It says so if only another number with other rights is left.
+        apart = ways({300: ["VM.Allocate", "VM.Clone"], 301: opens})
+        self.assertEqual((apart["ways"], apart["unknown"]), ([], [quenvelt.CLONE_ELSEWHERE]))
+        self.assertTrue(ways({}, new=whole)["ways"][0]["how"].endswith(
+            "as a new guest and open a clone of that"))
+
     def test_a_template_over_another_guest(self):
         privs = ["VM.Audit", "VM.PowerMgmt", "VM.Console", "VM.Config.Options", "VM.Clone"]
         listed = "/nodes/one/storage/bk/content?backup"
@@ -5186,6 +5217,40 @@ class Versions(unittest.TestCase):
             self.assertEqual(report["full_control"], [])
             self.assertEqual(len(report["unknown"]), folder)
 
+    def test_a_token_that_only_an_older_node_makes(self):
+        """The node that it asks refuses a token for another user, but node two does not."""
+        def fake(version, two):
+            acl = [entry("bob@pve", "Users", "/access/groups"), entry("bob@pve", "PVEAuditor")]
+            return Cluster("bob@pve", acl, {"Users": ["User.Modify"]}, **{
+                "/version": {"version": version}, "/nodes": [{"node": "one"}, {"node": "two"}],
+                "/nodes/one/version": {"version": version}, "/nodes/two/version": {"version": two},
+                **{f"/nodes/{node}/{what}": [] for node in ("one", "two")
+                   for what in ("storage", "network")}, "/cluster/resources": []})
+
+        found = fake("9.3.1", "8.4.10").examine()["full_control"][0]
+        self.assertEqual(found["how"], "make an API token for root@pam")
+        self.assertEqual(found["only"], "if you connect to node two, which is older")
+        self.assertEqual(fake("9.3.1", "9.3.1").examine()["full_control"], [])
+        self.assertNotIn("only", fake("8.4.10", "8.4.10").examine()["full_control"][0])
+
+    def test_a_server_that_does_not_say_its_version(self):
+        report = quenvelt.examine(Fake({}, answers={"/version": {}}), "bob@pve")
+        self.assertEqual(report["version"], "unknown")
+        self.assertIn("Proxmox VE unknown", quenvelt.show(report))
+
+    def test_only_a_container_restarts_when_it_moves(self):
+        rights = {"/vms/100": ["VM.Audit", "VM.Migrate", "VM.Config.Cloudinit", "VM.Console"],
+                  "/storage/disks": SPACE}
+        config = {"ide2": "disks:vm-100-cloudinit,media=cdrom", "ostype": "l26"}
+        report = quenvelt.examine(Fake(rights, answers={
+            "/nodes": [{"node": "one"}, {"node": "two"}],
+            **{f"/nodes/{node}/{what}": answer for node in ("one", "two")
+               for what, answer in (("storage", [{**DISKS, "shared": 1}]), ("network", []),
+                                    ("version", {"version": "9.3.1"}))},
+            "/cluster/resources": [guest(100, status="running")],
+            "/nodes/one/qemu/100/config": config}), "bob@pve")
+        self.assertNotIn("moving it", str(report["guests"]))
+
     def test_the_packages_of_a_cluster(self):
         """It connects to one of the nodes, but does not know to which of them."""
         rule = quenvelt.OPENID_GROUPS
@@ -5196,8 +5261,13 @@ class Versions(unittest.TestCase):
                            for node, state in zip(("one", "two"), states)],
                 **{f"/nodes/{node}/apt/versions": [{"Package": rule.package, "OldVersion": is_}]
                    for node, is_ in packages.items()}})
-            return quenvelt.Nodes(fake, quenvelt.Rights(fake), "8.3.5").release().has(rule)
+            release = quenvelt.Nodes(fake, quenvelt.Rights(fake), "8.3.5").release()
+            conditions.append((release.since(rule), release.before(rule)))
+            return release.has(rule)
 
+        conditions = []
+        new = f"with {rule.package} {rule.version} or later"
+        old = f"with {rule.package} older than {rule.version}"
         same = {"one": "8.2.1", "two": "8.2.1"}
         self.assertIs(known(same), True)
         self.assertIs(known({"one": "8.2.0", "two": "8.2.0"}), False)
@@ -5205,6 +5275,13 @@ class Versions(unittest.TestCase):
         self.assertIsNone(known(same, rights=["one"]))
         self.assertIsNone(known({"one": "8.2.1"}))
         self.assertIs(known(same, rights=["one"], states=("online", "offline")), True)
+        self.assertEqual(conditions, [
+            (None, old), (new, None), ("if it connects to node two", "if it connects to node one"),
+            ("if it connects to node one", old), ("if it connects to node one", old), (None, old),
+        ])
+        # Different versions count as the same if both have the rule, or none of them.
+        self.assertIs(known({"one": "8.2.1", "two": "8.3.0"}), True)
+        self.assertIs(known({"one": "8.1.0", "two": "8.2.0"}), False)
 
     def one_guest(self, mine, config, kind="qemu", waits=(), **more):
         """The ways into a running guest on the only node. waits are changes for its next start."""

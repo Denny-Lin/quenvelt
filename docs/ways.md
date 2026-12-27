@@ -90,15 +90,16 @@ Proxmox VE: a cluster, a clone to another node, disks on Ceph, and networks of a
 has applied yet.
 
 It knows the rules of these versions. Where a rule changed in between, it goes by the version of
-the package on the node, which it sees with `Sys.Audit` on that node, or names it in a condition. A later release can change more of them, so
-trust a `no` less there.
+the package on the node, which it sees with `Sys.Audit` on that node, or names it in a condition.
+A later release can change more of them, so trust a `no` less there.
 
 ## What it does not tell you
 
 - Whether the disk of a guest is encrypted, a CD image starts a system, or a password is enough to
   log in there. These are the conditions in brackets.
-- Everything that can be done with a disk, a snapshot, a role or a login realm. There are known gaps,
-  so the real reach of an account can be larger than the answer says.
+- Everything that can be done with a disk, a snapshot, a role or a login realm. There are
+  [known gaps](https://github.com/Denny-Lin/quenvelt/issues/1), so the real reach of an account can
+  be larger than the answer says.
 - Known vulnerabilities in old versions of Proxmox VE. It only looks at permissions and settings.
 - What follows from the rights under `What else it can do`, from the network that a guest starts
   from, and from USB and PCI devices of the node.

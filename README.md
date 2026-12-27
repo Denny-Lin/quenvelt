@@ -11,8 +11,9 @@ one account and works out whether it can:
 - take over virtual machines and containers: get in as root, or open a copy
 - delete backups, including protected ones
 
-> **Work in progress.** It does not find everything yet, and the tests on real servers are not
-> finished. Use it only on systems that you own or are allowed to test.
+> **Work in progress.** It does not find everything yet (see the
+> [known gaps](https://github.com/Denny-Lin/quenvelt/issues/1), help is welcome), and the tests on
+> real servers are not finished. Use it only on systems that you own or are allowed to test.
 
 ## Features
 

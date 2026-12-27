@@ -194,6 +194,10 @@ Machine = collections.namedtuple(
 # What a way has only for the program: if it leads into a copy, this copy as a machine, and the
 # settings that the guest has afterwards, None if nobody knows them.
 INSIDE = ("copy", "machine", "then")
+CLONE_ELSEWHERE = (
+    "it may restore a template from its backup, but whether it can clone that to a number with "
+    "other rights was not looked into"
+)
 # A disk: where it is in the settings, the volume, the node with it, the kind of its guest, if it
 # is not in use, and for a container see root_of.
 Disk = collections.namedtuple("Disk", "name volume node kind idle root", defaults=[False, None])
@@ -244,17 +248,27 @@ def order(version):
     return int(epoch or 0), part(upstream), part(revision)
 
 
+def newer(packages, rule):
+    """Do these packages have the rule? None if the one that counts is missing."""
+    found = packages.get(rule.package)
+    return order(found) >= order(rule.version) if found else None
+
+
 class Release(tuple):
     """The version of Proxmox VE on a node, such as (9, 3, 1)."""
 
-    def __new__(cls, text, packages=dict):
-        """packages is a function that returns the versions of the packages on this node."""
+    def __new__(cls, text, packages=dict, others=dict):
+        """packages is a function that returns the versions of the packages on this node.
+
+        If they are not visible, others returns those of the nodes that it could be, by name.
+        """
         if isinstance(text, cls):
             return text
         parts = [int(part) for part in re.findall(r"\d+", str(text))[:3]]
         self = super().__new__(cls, parts or (9,))
         self.known = bool(parts)
         self.read, self.seen = packages, None
+        self.others, self.near = others, None
         return self
 
     def has(self, rule):
@@ -268,17 +282,28 @@ class Release(tuple):
             return True
         if self.seen is None:
             self.seen = self.read()
-        found = self.seen.get(rule.package)
-        return order(found) >= order(rule.version) if found else None
+        if self.near is None and not self.seen:
+            self.near = self.others()
+        every = {newer(there, rule) for there in (self.near or {"": self.seen}).values()}
+        return every.pop() if len(every) == 1 else None
+
+    def only_on(self, rule, new):
+        """Another node of the cluster that is known to have this rule or not, as a condition."""
+        near = self.near or {}
+        fits = [node for node in near if newer(near[node], rule) is new]
+        return f"if it connects to node {fits[0]}" if fits else None
 
     def since(self, rule):
         """The condition for something that only works from this version on."""
-        return None if self.has(rule) else f"with {rule.package} {rule.version} or later"
+        if self.has(rule):
+            return None
+        return self.only_on(rule, True) or f"with {rule.package} {rule.version} or later"
 
     def before(self, rule):
         """The condition for something that only works before this version."""
-        known = self.has(rule) is False
-        return None if known else f"with {rule.package} older than {rule.version}"
+        if self.has(rule) is False:
+            return None
+        return self.only_on(rule, False) or f"with {rule.package} older than {rule.version}"
 
     def either(self, rule, old, new, rights):
         """The privileges in a list, and a condition, if a rule asks for another one than before.
@@ -1950,10 +1975,15 @@ class Nodes:
         first = Release(release)
         self.asked = asked = self.names[0] if len(self.names) == 1 else "localhost"
         if first.known:
-            first = Release(".".join(map(str, first)), lambda: packages_of(self, asked))
+            text = ".".join(map(str, first))
+            first = Release(text, lambda: packages_of(self, asked), self.packages)
             self.releases = {None: first, asked: first}
         else:
             self.releases, self.unsure[None] = {}, "it is missing in the answer"
+
+    def packages(self):
+        """The versions of the packages on every node that may be the one that it asks."""
+        return {name: packages_of(self, name) for name in self.names if name not in self.off}
 
     def get(self, node, path, **params):
         if node in self.silent:
@@ -1984,7 +2014,9 @@ class Nodes:
         if node in self.releases:
             return self.releases[node]
         self.used.add(node)
-        found = Release(self.guessed, lambda: packages_of(self, self.asked) if node is None else {})
+        found = Release(self.guessed)
+        if node is None:
+            found = Release(self.guessed, lambda: packages_of(self, self.asked), self.packages)
         found.known = False
         return found
 
@@ -2016,11 +2048,7 @@ def packages_of(nodes, node):
         with contextlib.suppress(Refused, NoAnswer):
             listed = nodes.get(node, "/apt/versions")
             return {i["Package"]: i["OldVersion"] for i in listed if i.get("OldVersion")}
-    if node != "localhost":
-        return {}
-    # The node that it asks is one of these, so what is the same on all of them counts.
-    every = [packages_of(nodes, name).items() for name in nodes.names if name not in nodes.off]
-    return dict(set.intersection(*map(set, every))) if every else {}
+    return {}
 
 
 def too_late(error):
@@ -2776,6 +2804,25 @@ class Guests:
                         f"as {name}", name, mine, ["VM.Allocate"], None, False, mine
                     )
         return list(found.values())
+
+    def second(self, place):
+        """Where a clone of the guest in this place can go, with the same rights on it.
+
+        That is None if there is nothing, and "" if a place takes any number of guests.
+        """
+        single = re.search(r"\bguest (\d+)$", place.name)
+        if not single:
+            return ""
+        for other in self.places:
+            if other.needs == ["VM.Allocate"] and not other.known and place.rights <= other.rights:
+                return other.name
+        listed = {str(guest["vmid"]) for guest in self.api.get("/cluster/resources", type="vm")}
+        for path in sorted(self.rights.entries):
+            number = path[len("/vms/") :]
+            if re.fullmatch(r"/vms/\d+", path) and number not in {*listed, single[1]}:
+                if place.rights <= self.rights.ask(path) and not self.refusal(number):
+                    return f"the new guest {number}"
+        return None
 
     def old_pool(self, name):
         """The condition for a way through this pool, if nobody knows whether it still exists."""
@@ -3539,6 +3586,15 @@ class Guests:
             changed += f" without {' and '.join(missing)}" if less else ""
             changed += f"{' and' * less} with {' and '.join(settings)}" if settings else ""
             for place in places(node):
+                second = self.second(place) if "VM.Clone" in extra else ""
+                if second is None:
+                    # Known gap: this only looks for a second number with the same rights.
+                    others = [other for other in self.new_guests() if other.name != place.name]
+                    if held(place.rights, "VM.Clone") and any(
+                        held(other.rights, "VM.Allocate") for other in others
+                    ):
+                        doubt(guest, CLONE_ELSEWHERE)
+                    continue
                 turn, since = self.turns_back(kind, version, place.during) if turned else ([], None)
                 first = [*place.needs, *extra, *turn, *(["VM.PowerMgmt"] if place.stop else [])]
                 at = node if restored else home
@@ -3550,10 +3606,12 @@ class Guests:
                 if config is None and UNREAD not in condition:
                     condition = also(condition, UNREAD)
                 known, needed = also(only, condition), [*needs, target, *devices, *more]
+                there = ", ".join(right for right in inside if right != "VM.Clone")
+                also_there = [f"{there} on {second}"] if second else []
                 copies.append(
                     way(
-                        f"{how}{changed} {place.words} and {last}",
-                        *[*needed, f"{', '.join(inside)} on {place.name}"],
+                        f"{how}{changed} {place.words} and {last}{f' as {second}' * bool(second)}",
+                        *[*needed, f"{', '.join(inside)} on {place.name}", *also_there],
                         only=known,
                         copy=replace != "itself",
                         **then,
@@ -3564,7 +3622,7 @@ class Guests:
                     name += f" on node {node}" if node != home else ""
                     copies[-1]["machine"] = Machine(
                         *(name, kind, node, [*inside, held(place.rights, "VM.Config.Disk")]),
-                        *(needed, known, users, place.rights, config),
+                        *([*needed, *also_there], known, users, place.rights, config),
                     )
                 if "only" not in copies[-1] and not every:
                     return copies[-1:]
