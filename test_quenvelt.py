@@ -3412,7 +3412,7 @@ Guests it can take over: 2 of 4
   100 web, 101 (deleted)
     - open it (on Mondays)
         with VM.Console, SDN.Use
-Guests it can only read files from: 1 of 4
+Guests it can only read from: 1 of 4
   102 (name not visible)
     - read it
 Guests where ways may be missing: 1
@@ -3737,6 +3737,189 @@ class Waiting(unittest.TestCase):
         found = ways(AssertionError("asked"), {"agent": 1}, "VM.PowerMgmt", now=0)
         self.assertIn("with the guest agent", found[0]["how"])
         self.assertIn("if the agent runs in the guest and allows it", found[0]["only"])
+
+
+class Roots(unittest.TestCase):
+    """From a virtual machine to its node, which is full control."""
+
+    FOLDER = ["Mapping.Modify", "Mapping.Use"]
+    INSIDE = ["VM.Config.Disk", "VM.PowerMgmt", AGENT_RIGHT]
+
+    def report(self, rights, version="9.3.1", new=(), config=None, stores=(), **more):
+        status = more.pop("status", "running")
+        answers = {
+            "/version": {"version": version}, "/nodes/one/storage": list(stores),
+            "/cluster/resources": [guest(100, more.pop("kind", "qemu"), status=status)],
+            "/nodes/one/qemu/100/config": config or {"agent": 1, "scsi0": "x:vm-100-disk-0"},
+            "/nodes/one/lxc/100/config": {"cmode": "shell"},
+            **{f"/nodes/one/storage/{store['storage']}/content?{content}": []
+               for store in stores for content in store["content"].split(",")},
+        }
+        self.fake = Fake({"/vms": list(new), **rights}, {"/vms": new, **more.pop("down", {})},
+                         answers={**answers, **more})
+        report = quenvelt.examine(self.fake, "bob@pve")
+        self.text = quenvelt.show(report)
+        return report
+
+    def control(self, *args, **more):
+        return self.report(*args, **more)["full_control"]
+
+    def monitor(self, *mine, whole=("Sys.Modify",), **more):
+        rights = {"/": list(whole), "/vms/100": ["VM.Audit", *mine]}
+        return self.control(rights, more.pop("version", "8.4.1"), **more)
+
+    def test_the_monitor_of_version_8(self):
+        """The one right on the guest and the other one on / are both needed."""
+        want = "run commands as root on node one with the monitor of "
+        found = self.monitor("VM.Monitor")
+        self.assertEqual(found, [{"how": want + "guest 100",
+                                  "needs": ["Sys.Modify on /", "VM.Monitor on guest 100"]}])
+        self.assertIn("Full control of Proxmox: YES", self.text)
+        self.assertIn("because of the full control above", self.text)
+        self.assertEqual(self.monitor("VM.Monitor", whole=()), [])
+        self.assertEqual(self.monitor("VM.Console"), [])
+        self.assertEqual(self.monitor("VM.Monitor", kind="lxc"), [])
+        self.assertEqual(self.monitor("VM.Monitor", version="9.0.3"), [])
+        template = {"/cluster/resources": [guest(100, status="stopped", template=1)]}
+        self.assertEqual(self.monitor("VM.Monitor", "VM.PowerMgmt", **template), [])
+        # One that is off has to be started.
+        found = self.monitor("VM.Monitor", "VM.PowerMgmt", status="stopped")
+        self.assertEqual(found[0]["needs"][1:],
+                         ["VM.Monitor on guest 100", "VM.PowerMgmt on guest 100"])
+        self.assertNotIn("only", found[0])
+        found = self.monitor("VM.Monitor", status="stopped")
+        self.assertEqual(found[0]["only"], "once somebody starts it")
+        self.assertIn("Full control of Proxmox: MAYBE", self.text)
+        self.assertNotIn("because of the full control above", self.text)
+        self.assertIn("change settings of the whole cluster", self.text)
+        # Whoever hands out rights on it can take this one as well.
+        self.assertIn(f"{ADMIN} on guest 100", self.monitor(ADMIN)[0]["needs"])
+        # A new one needs no disk.
+        new = ["VM.Allocate", "VM.Monitor", "VM.PowerMgmt"]
+        found = self.monitor(new=new)
+        self.assertEqual(how(found), [want + "a new guest"])
+        self.assertEqual(found[0]["needs"], [
+            "Sys.Modify on /", "VM.Allocate, VM.Monitor, VM.PowerMgmt on a new guest"])
+        for missing in new:
+            self.assertEqual(self.monitor(new=[right for right in new if right != missing]), [])
+        self.assertEqual(self.monitor(new=[ADMIN])[0]["needs"][1], f"{ADMIN} on a new guest")
+        # In a pool, the rights of the pool count for the new guest.
+        pool = {"/": ["Sys.Modify"], "/pool/lab": [*new, "Pool.Audit"]}
+        found = self.control(pool, "8.4.1", **{"/pools": [{"poolid": "lab"}]})
+        self.assertIn("on a new guest in the pool lab", found[0]["needs"][-1])
+        self.assertEqual(self.monitor(new=new, version="9.0.3"), [])
+
+    def test_a_node_that_does_not_say_its_version(self):
+        found = self.monitor("VM.Monitor", version="")
+        self.assertIn("if ", found[0]["only"])
+        self.assertIn("runs Proxmox VE 8", found[0]["only"])
+
+    def test_read_the_memory(self):
+        """Version 9 only lets it look at a guest, but this includes the memory."""
+        def ways(*mine, whole=("Sys.Modify",), **more):
+            rights = {"/": list(whole), "/vms/100": ["VM.Audit", *mine]}
+            report = self.report(rights, **{"version": "9.0.3", **more})
+            self.assertEqual(report["full_control"], [])
+            return report["guests"][0]["ways"]
+
+        for right in ("Sys.Audit", "Sys.Modify"):
+            self.assertEqual(ways(right), [{
+                "how": "read its memory with the monitor of QEMU",
+                "needs": [right, "Sys.Modify on /"], "reads": True}])
+        self.assertIn("only read from: 1 of 1", self.text)
+        self.assertEqual(ways(), [])
+        self.assertEqual(ways("Sys.Audit", whole=()), [])
+        self.assertEqual(ways("Sys.Audit", status="stopped"), [])
+        self.assertEqual(ways("Sys.Audit", kind="lxc"), [])
+        self.assertEqual(ways("Sys.Audit", version="8.4.1"), [])
+        # Another way is enough.
+        self.assertEqual(len(ways("Sys.Audit", "VM.GuestAgent.FileRead")), 1)
+
+    def folder(self, *mine, top=FOLDER, down=None, **more):
+        rights = {"/mapping/dir": list(top), "/vms/100": ["VM.Audit", *mine]}
+        down = {"/mapping/dir": top if down is None else down}
+        return self.control({**rights, **more.pop("rights", {})}, down=down, **more)
+
+    def test_share_a_folder_of_the_node(self):
+        """QEMU opens it as root. So root in the guest can change every file in it."""
+        want = ("share a folder of node one, such as /etc, with guest 100, {}start it and change "
+                "it as root in there")
+        for version in ("8.4.1", "9.3.1"):
+            agent = "VM.Monitor" if version[0] == "8" else AGENT_RIGHT
+            mine = ["VM.Config.Disk", "VM.PowerMgmt", agent]
+            found = self.folder(*mine, version=version)
+            self.assertEqual(how(found), [want.format("re")])
+            self.assertEqual(found[0]["needs"], [
+                "Mapping.Modify on /mapping/dir", "Mapping.Use on /mapping/dir",
+                "VM.Config.Disk on guest 100", "VM.PowerMgmt on guest 100"])
+            self.assertEqual(found[0]["only"], "if it gets into guest 100")
+            for missing in mine:
+                left = [right for right in mine if right != missing]
+                found = self.folder(*left, version=version)
+                if missing == "VM.PowerMgmt":
+                    self.assertIn("after its next restart", found[0]["only"])
+                    self.assertIn("Full control of Proxmox: MAYBE", self.text)
+                else:
+                    self.assertEqual(found, [], missing)
+        self.assertEqual(self.folder("VM.Config.Disk", "VM.PowerMgmt", "VM.Monitor",
+                                     version="8.3.5"), [])
+        # It has to add the folder and to use it.
+        for top, down in ((["Mapping.Use"], None), (["Mapping.Modify"], None), ([], None),
+                          (["Mapping.Modify"], ["Mapping.Audit"]), (["Mapping.Use"], self.FOLDER)):
+            self.assertEqual(self.folder(*self.INSIDE, top=top, down=down), [], (top, down))
+        self.assertEqual(len(self.folder(*self.INSIDE, top=["Mapping.Modify"],
+                                         down=["Mapping.Use"])), 1)
+        found = self.folder(*self.INSIDE, top=[ADMIN])
+        self.assertIn(f"{ADMIN} on /mapping/dir", found[0]["needs"])
+        # Or to change one that is there
+        for there, count in ((self.FOLDER, 1), (["Mapping.Use"], 0), (["Mapping.Modify"], 0)):
+            found = self.folder(*self.INSIDE, top=[], rights={"/mapping/dir/share": there})
+            self.assertEqual(len(found), count)
+        self.assertEqual(self.folder(*self.INSIDE, top=[], rights={"/mapping/pci/x": self.FOLDER}),
+                         [])
+        # A guest that is off, a container and one whose files it can only read
+        found = self.folder(*self.INSIDE, status="stopped")
+        self.assertEqual(how(found), [want.format("")])
+        self.assertEqual(found[0]["only"], "if it gets into guest 100")
+        self.assertEqual(self.folder(*self.INSIDE, "VM.Console", kind="lxc"), [])
+        self.assertEqual(self.folder("VM.Config.Disk", "VM.PowerMgmt", "VM.GuestAgent.FileRead"),
+                         [])
+
+    def test_share_it_with_a_new_guest(self):
+        """The CD or the disk image of the account is root in there."""
+        new = ["VM.Allocate", "VM.Config.Disk", "VM.Config.CDROM", "VM.PowerMgmt"]
+        cds = {**BACKUPS, "storage": "cds", "content": "iso"}
+        given = {"stores": [cds], "rights": {"/storage/cds": [
+            "Datastore.AllocateTemplate", "Datastore.AllocateSpace"]}}
+        want = ("share a folder of node one, such as /etc, with a new guest and change it as root "
+                "in there")
+        found = self.folder(new=new, **given)
+        self.assertEqual(found, [{"how": want, "needs": [
+            "Mapping.Modify on /mapping/dir", "Mapping.Use on /mapping/dir",
+            "VM.Allocate, VM.Config.Disk, VM.Config.CDROM, VM.PowerMgmt on a new guest",
+            "Datastore.AllocateTemplate on /storage/cds", "Datastore.AllocateSpace on /storage/cds",
+        ]}])
+        for missing in new:
+            left = [right for right in new if right != missing]
+            self.assertEqual(self.folder(new=left, **given), [], missing)
+        self.assertEqual(self.folder(new=new, version="8.3.5", **given), [])
+        self.assertEqual(self.folder(new=new), [])
+        # With a CD image of somebody else, it needs the console.
+        given["rights"] = {"/storage/cds": [AUDIT]}
+        given["/nodes/one/storage/cds/content?iso"] = [{"volid": "cds:iso/x.iso"}]
+        self.assertEqual(self.folder(new=new, **given), [])
+        found = self.folder(new=[*new, "VM.Console"], **given)
+        self.assertEqual(found[0]["only"], "if one of the CD images starts Linux")
+        self.assertIn("VM.Console", found[0]["needs"][2])
+        # A disk image needs no right for a CD, but space.
+        images = {**DISKS, "content": "images,import"}
+        given = {"stores": [images], "rights": {"/storage/disks": [
+            "Datastore.AllocateTemplate", "Datastore.AllocateSpace"]}}
+        found = self.folder(new=["VM.Allocate", "VM.Config.Disk", "VM.PowerMgmt"], **given)
+        self.assertEqual(how(found), [want])
+        self.assertNotIn("only", found[0])
+        found = self.folder(new=[ADMIN], **given)
+        self.assertEqual(found[0]["needs"][2], f"{ADMIN} on a new guest")
 
 
 class OlderBackups(unittest.TestCase):
@@ -4393,6 +4576,62 @@ class Disks(unittest.TestCase):
         found = self.ways(**{**given, "config": {"scsi0": "disks:vm-100-disk-0"}}, status="stopped")
         self.assertNotIn("if a system is on it", found[0]["only"])
 
+    def test_turn_a_template_back(self):
+        """Its disks are read-only. ZFS starts a guest from one of these, a file does not."""
+        first = "turn it back into a normal guest, start it and "
+        run = "run commands or set a password as root or SYSTEM with the guest agent"
+        zfs, other = {**DISKS, "type": "zfspool"}, {**DISKS, "storage": "files", "type": "dir"}
+
+        def ways(*mine, kind="qemu", config=None, version="9.3.1", stores=(zfs, other), **more):
+            config = config or {"agent": 1, "scsi0": "disks:base-100-disk-0"}
+            template = {**guest(100, kind, status="stopped"), "template": 1}
+            answers = {"/cluster/resources": [template],
+                       f"/nodes/one/{kind}/100/config": {"template": 1, **config},
+                       "/nodes/one/storage": list(stores), "/version": {"version": version}, **more}
+            rights = {"/vms/100": ["VM.Audit", *mine], "/storage/disks": [AUDIT],
+                      "/storage/files": [AUDIT], "/nodes/one": ["Sys.Audit"]}
+            return quenvelt.examine(Fake(rights, answers=answers), "bob@pve")["guests"][0]["ways"]
+
+        mine = ["VM.Allocate", "VM.PowerMgmt", AGENT_RIGHT]
+        clones, only = "if it has no linked clones", "if the agent runs in the guest and allows it"
+        found = ways(*mine)
+        self.assertEqual(how(found), [first + run])
+        self.assertEqual(found[0]["needs"], mine)
+        self.assertEqual(found[0]["only"], f"{clones} and {only}")
+        for missing in mine:
+            self.assertEqual(ways(*(right for right in mine if right != missing)), [])
+        # Version 8 asks for another right.
+        old = ["VM.Config.Options", "VM.PowerMgmt", "VM.Monitor"]
+        found = ways(*old, version="8.4.1")
+        self.assertEqual(found[0]["needs"], old)
+        self.assertEqual(found[0]["only"], only)
+        self.assertEqual(ways("VM.Allocate", *old[1:], version="8.4.1"), [])
+        # Only a newer one looks for linked clones.
+        for package, both in (("9.2.24", only), ("9.2.25", f"{clones} and {only}")):
+            listed = [{"Package": "qemu-server", "OldVersion": package}]
+            found = ways(*mine, **{"/nodes/one/apt/versions": listed})
+            self.assertEqual(found[0]["only"], both)
+        self.assertIn(clones, ways(*mine, version="10.0.1")[0]["only"])
+        # Every disk counts, but not one that it does not use, nor a CD.
+        for more, count in (({"scsi1": "files:100/base-100-disk-1.raw"}, 0),
+                            ({"efidisk0": "files:100/base-100-disk-1.raw"}, 0),
+                            ({"tpmstate0": "files:100/base-100-disk-1.raw"}, 0),
+                            ({"scsi1": "hidden:base-100-disk-1"}, 0),
+                            ({"scsi0": "none"}, 0),
+                            ({"efidisk0": "disks:base-100-disk-1"}, 1),
+                            ({"unused0": "files:100/vm-100-disk-1.raw"}, 1),
+                            ({"ide2": "files:iso/x.iso,media=cdrom"}, 1)):
+            config = {"agent": 1, "scsi0": "disks:base-100-disk-0", **more}
+            self.assertEqual(len(ways(*mine, config=config)), count, more)
+        self.assertEqual(ways(*mine, stores=[{**zfs, "type": "lvmthin"}]), [])
+        # A container
+        found = ways("VM.Config.Options", "VM.PowerMgmt", "VM.Console", kind="lxc", config={
+            "rootfs": "disks:basevol-100-disk-0", "cmode": "shell"})
+        self.assertTrue(found[0]["how"].startswith(first))
+        self.assertNotIn("only", found[0])
+        # Only to read files is no reason to change it.
+        self.assertEqual(ways(*mine[:2], "VM.GuestAgent.FileRead"), [])
+
     def test_the_disks_of_a_template(self):
         """Nothing can write to them, so nothing starts from them, but they can be read."""
         template = {**guest(100, status="stopped"), "template": 1}
@@ -4924,6 +5163,48 @@ class Changes(unittest.TestCase):
                     entry("bob@pve", "See", f"/vms/{number}")]
             found = self.ways(*acl, *deny, groups={"ops": set()})
             self.assertEqual(how(found), want if number != 100 else [])
+
+    def test_a_node_after_a_change(self):
+        """Another group lets it use the monitor of version 8, or share a folder of the node."""
+        roles = {"Whole": ["Sys.Modify"], "Watch": ["VM.Audit", "VM.Monitor"],
+                 "Folder": ["Mapping.Modify", "Mapping.Use"],
+                 "Disk": ["VM.Audit", "VM.Config.Disk", "VM.PowerMgmt", AGENT_RIGHT]}
+
+        # On version 8, one who may change all users could make a token for root@pam.
+        who = [self.BOB[0], entry("bob@pve", "See", "/vms"),
+               *(entry("bob@pve", "PVEUserAdmin", f"/access/{path}")
+                 for path in ("groups/ops", "groups/own", "realm/pve"))]
+
+        def control(*acl, version="9.3.1"):
+            groups = {"ops": set(), "own": {"bob@pve"}}
+            return self.cluster(*acl, groups=groups, roles=roles, who=who,
+                                **{"/version": {"version": version}}).examine()
+
+        monitor = entry("ops", "Whole", "/", 0), entry("ops", "Watch", "/vms/100")
+        report = control(*monitor, version="8.4.1")
+        want = ('add bob@pve to the group "ops" and run commands as root on node one with the '
+                "monitor of guest 100")
+        self.assertEqual(how(report["full_control"]), [want])
+        self.assertEqual(report["full_control"][0]["needs"][-2:],
+                         ["Sys.Modify on /", "VM.Monitor on guest 100"])
+        self.assertEqual(control(*monitor)["full_control"], [])
+        for part in monitor:
+            self.assertEqual(control(part, version="8.4.1")["full_control"], [])
+        # One of the two is what it has already.
+        mine = entry("bob@pve", "Watch", "/vms/100")
+        report = control(monitor[0], mine, version="8.4.1")
+        self.assertEqual(how(report["full_control"]), [want])
+        folder = entry("ops", "Folder", "/mapping"), entry("ops", "Disk", "/vms/100")
+        report = control(*folder)
+        self.assertEqual(len(report["full_control"]), 1)
+        self.assertIn("share a folder of node one", report["full_control"][0]["how"])
+        self.assertEqual(control(folder[0])["full_control"], [])
+        self.assertEqual(control(folder[1])["full_control"], [])
+        # Without a change it is the shorter way.
+        report = control(*monitor, *(entry("bob@pve", e["roleid"], e["path"], 0) for e in monitor),
+                         version="8.4.1")
+        self.assertEqual(how(report["full_control"]), [
+            "run commands as root on node one with the monitor of guest 100"])
 
     def test_a_better_way_after_a_change(self):
         """A way under a condition does not hide one without any."""
