@@ -275,20 +275,20 @@ def also(*conditions):
     return " and ".join(condition for condition in conditions if condition)
 
 
-def waits(step):
-    """True if a way only reads, or if somebody else has to do something first."""
+def trouble(step):
+    """How much is missing: 3 if it only reads, 2 if somebody else has to do something first,
+    1 if the account has to know a name that the server does not list."""
     only = step.get("only", "")
-    return bool(step.get("reads") or LATER in only or "once somebody" in only)
+    if step.get("reads"):
+        return 3
+    if LATER in only or "once somebody" in only:
+        return 2
+    return int(KNOWS_BACKUP in only or KNOWS_POOL in only)
 
 
 def best(ways):
     """The way with the easiest conditions, in a list of its own."""
-
-    def rank(step):
-        only = step.get("only", "")
-        return waits(step), KNOWS_BACKUP in only, KNOWS_POOL in only, bool(only)
-
-    return sorted(ways, key=rank)[:1]
+    return sorted(ways, key=lambda step: (trouble(step), "only" in step))[:1]
 
 
 def held(rights, privilege, path=None):
@@ -1310,15 +1310,13 @@ class Guests:
         restores = [source for source in sources if source[-1]]
         for more in (
             lambda: self.move_ways(guest, config, mine),
-            lambda: best(
-                self.pool_ways(guest, saved, restores, mine)
-                + self.copy_ways(guest, saved, restores, others, True)
-            ),
+            lambda: self.pool_ways(guest, saved, restores, mine),
+            lambda: self.copy_ways(guest, saved, restores, others, True),
         ):
-            if moved or not all(waits(step) for step in ways):
+            least = min(map(trouble, ways), default=4)
+            if moved or not least:
                 break
-            none = all(step.get("reads") for step in ways)
-            ways += [step for step in more() if none or not waits(step)]
+            ways += [step for step in more() if trouble(step) < least]
         return ways
 
     def find(self):
