@@ -201,11 +201,11 @@ class FullControl(unittest.TestCase):
             fake = Fake({"/access": mine}, {"/access": mine} if spread else {}, answers=answers)
             found, maybe = self.find(fake)
             self.assertEqual(any(maybe.values()), not spread)  # it does not list all users then
-            put, right = " and put every right into the role ", "Sys.Modify on /access"
+            put, right = "put every right into the role ", "Sys.Modify on /access"
             self.assertEqual(how(found), [
                 'add bob@pve to the group "both", which can do everything',
-                f'add bob@pve to the group "ops"{put}Deploy of this group',
-                f"set a new password for eve@pve{put}of this user on /",
+                f'{put}Deploy and add bob@pve to the group "ops"',
+                f"set a new password for eve@pve and {put}of this user on /",
             ])
             self.assertEqual([step["needs"] for step in found], [[right]] * 3)
 
@@ -243,12 +243,14 @@ class FullControl(unittest.TestCase):
 
     def test_a_group_that_can_change_its_own_role(self):
         """Such as one for a tool that sets up guests, which often has Sys.Modify on /."""
-        put = " and put every right into the role {} of this group"
+        put = " and put every right into the role {}"
         joins = 'add bob@pve to the group "{}"' + put
+        moves = 'move bob@pve from its groups to the group "{}"' + put
         makes = 'create a new user in the group "{}"' + put
         roles = [*ROLES, {"roleid": "Tool", "privs": "Sys.Modify,VM.Audit"},
                  {"roleid": "Small", "privs": "VM.Audit"},
-                 {"roleid": "Rights", "privs": "Permissions.Modify"}]
+                 {"roleid": "Rights", "privs": "Permissions.Modify"},
+                 {"roleid": "Like", "privs": "Sys.Audit,VM.Audit"}]  # the same as PVEAuditor
 
         def entry(name, role, path="/", propagate=1, kind="group"):
             return {"type": kind, "ugid": name, "path": path, "roleid": role,
@@ -279,14 +281,16 @@ class FullControl(unittest.TestCase):
                 self.assertEqual(answer(small, there), [joins.format("tools", "Small")])
         self.assertEqual(answer(small, entry("tools", "Tool", "/vms")), [])
         self.assertEqual(answer(small, entry("tools", "Tool", "/access", kind="user")), [])
-        # So do entries of the account and of its groups, but a new user has none of them.
-        for mine in (entry("bob@pve", "PVEUserAdmin", "/access", kind="user"),
-                     entry("keep", "PVEUserAdmin", "/access")):
+        # So do entries of the account and of its groups. It can leave these, and a new user has
+        # none of them.
+        for mine, want in ((entry("keep", "PVEAuditor", "/access"), moves),
+                           (entry("bob@pve", "PVEAuditor", "/access", kind="user"), makes)):
             for member in ("", "bob@pve"):
-                self.assertEqual(answer(tool, mine, member=member), [makes.format("tools", "Tool")])
+                self.assertEqual(answer(tool, mine, member=member), [want.format("tools", "Tool")])
         self.assertEqual(look(tool, mine)[0]["needs"], [change, realm])
         # It does not matter if the account can change roles, or if the group can do everything.
-        self.assertEqual(answer(tool, mine, more=["Sys.Modify"]), [joins.format("tools", "Tool")])
+        want = 'put every right into the role Tool and add bob@pve to the group "tools"'
+        self.assertEqual(answer(tool, mine, more=["Sys.Modify"]), [want])
         admins = [entry("tools", "Administrator"), entry("bob@pve", "PVEAuditor", kind="user")]
         full = 'the group "tools", which can do everything'
         self.assertEqual(answer(admins[0], mine), [f"add bob@pve to {full}"])
@@ -297,6 +301,71 @@ class FullControl(unittest.TestCase):
                       entry("ops", "PVEUserAdmin", "/access"),
                       entry("bob@pve", "PVEUserAdmin", "/access/realm", kind="user")):
             self.assertEqual(answer(tool, other), [joins.format("tools", "Tool")])
+        # The roles of all its groups on the same path count, unless one of them is NoAccess.
+        edits, watch = entry("tools", "Tool", "/access"), entry("keep", "Watch", "/access")
+        self.assertEqual(answer(small, edits, watch), [joins.format("tools", "Small")])
+        closed = entry("keep", "NoAccess", "/access")
+        self.assertEqual(answer(small, edits, closed), [moves.format("tools", "Small")])
+        for closed in (entry("tools", "NoAccess", "/access"), entry("tools", "NoAccess")):
+            self.assertEqual(answer(small, edits, closed), [])
+        # The role that it changes can come from another group, and may be like a built-in one.
+        for role in ("Small", "Like"):
+            mine = entry("keep", role)
+            self.assertEqual(answer(mine, edits), [joins.format("tools", role)])
+        self.assertEqual(answer(entry("keep", "PVEAuditor"), edits), [])
+        itself = ["put every right into its own role on /, which is not built in"]
+        self.assertEqual(answer(mine, more=["Sys.Modify"]), itself)
+        self.assertEqual(answer(mine, watch, member="bob@pve"), [])
+
+    def test_a_role_that_looks_like_a_built_in_one(self):
+        """The rights are the same then, but the entries say which role it is."""
+        roles = [*ROLES, {"roleid": "Like", "privs": "Sys.Audit,VM.Audit"}]
+
+        def entry(name, role, path, kind="user"):
+            return {"type": kind, "ugid": name, "path": path, "roleid": role, "propagate": 1}
+
+        def look(*entries, **more):
+            audit = ["Sys.Audit", "VM.Audit"]
+            rights = {"/access": ["Sys.Audit", "Sys.Modify"], "/access/groups": audit}
+            answers = {"/access/roles": roles, "/access/acl": entries, "/access/domains": [],
+                       "/access/groups": [{"groupid": "tools", "users": "eve@pve"}],
+                       "/access/users": [{"userid": "bob@pve"}, {"userid": "eve@pve"}],
+                       "rights of": {"eve@pve": audit}, **more}
+            return how(self.find(Fake(rights, {"/access/groups": audit}, answers=answers))[0])
+
+        there = entry("bob@pve", "Like", "/access/groups")
+        tools = entry("tools", "Like", "/", "group")
+        put = 'put every right into the role Like and {} the group "tools"'
+        self.assertEqual(look(there), [])
+        self.assertEqual(look(tools), [])
+        self.assertEqual(look(there, tools), [put.format("add bob@pve to")])
+        self.assertEqual(look(entry("bob@pve", "PVEAuditor", "/access/groups"), tools), [])
+        self.assertEqual(look(entry("bob@pve", "Like", "/access/realm"), tools), [])
+        # Of two groups with a role on this path, one can be NoAccess.
+        one, two = (entry(name, "Like", "/access/groups", "group") for name in ("tools", "keep"))
+        for names, count in ((("tools",), 1), (("tools", "keep"), 0), ((), 0)):
+            groups = [{"groupid": "tools", "users": "bob@pve" if "tools" in names else ""},
+                      {"groupid": "keep", "users": "bob@pve" if "keep" in names else ""},
+                      {"groupid": "admins"}]
+            two["roleid"] = "NoAccess"
+            found = look(one, two, entry("admins", "Administrator", "/", "group"),
+                         **{"/access/groups": groups})
+            self.assertEqual(len(found), count)
+
+    def test_another_account_with_a_role_that_looks_like_a_built_in_one(self):
+        entries = [{"type": "group", "ugid": "ops", "path": "/", "roleid": "Like"},
+                   {"type": "group", "ugid": "off", "path": "/", "roleid": "NoAccess"}]
+        roles = [*ROLES, {"roleid": "Like", "privs": "Sys.Audit,VM.Audit"}]
+        rights = ["Sys.Modify", "Sys.Audit", *USER_ROLE]
+        for users, count in (("", 0), ("eve@pve", 1)):
+            groups = [{"groupid": "ops", "users": users}, {"groupid": "off", "users": "bob@pve"}]
+            fake = Fake({"/access": rights}, {"/access": rights}, answers={
+                "/access/roles": roles, "/access/acl": entries, "/access/groups": groups,
+                "/access/users": [{"userid": "eve@pve"}],
+                "rights of": {"eve@pve": ["Sys.Audit", "VM.Audit"]},
+            })
+            found = [step for step in how(self.find(fake)[0]) if "eve@pve" in step]
+            self.assertEqual(len(found), count)
 
     def test_a_token_and_a_role_that_it_can_change(self):
         """It does not see the members of a hidden group, and its user may be one of them."""
@@ -467,13 +536,21 @@ class FullControl(unittest.TestCase):
         self.assertEqual(joins[0], ['add bob@pve to the group "admins", which can do everything'])
         makes = ['create a new user in the group "admins", which can do everything']
         self.assertEqual(self.check(self.seeing(**{path: {}}), "bob@pve!t")[0], makes)
-        # It may not look at itself. Then only a limited token can have an entry of its own.
+        # It may not look at itself. A limited one has no right that is not in its own entries.
         self.assertEqual(self.check(self.seeing(), "bob@pve!t")[0], joins[0])
-        entry = {"type": "token", "ugid": "bob@pve!t", "path": "/access", "roleid": "PVEUserAdmin"}
-        for other, want in (({}, makes), ({"ugid": "bob@pve!x"}, joins[0]),
-                            ({"type": "user"}, joins[0])):
-            fake = self.seeing(acl=[{**entry, **other}])
+        entry = {"type": "token", "ugid": "bob@pve!t", "path": "/access", "roleid": "Whole",
+                 "propagate": 1}
+        whole = {"roleid": "Whole", "privs": ",".join(["Sys.Audit", "VM.Audit", *USER_ROLE])}
+        for other, want in (({}, makes), ({"path": "/"}, makes), ({"propagate": 0}, makes),
+                            ({"path": "/", "propagate": 0}, joins[0]),
+                            ({"roleid": "PVEAuditor"}, joins[0]), ({"path": "/vms"}, joins[0]),
+                            ({"ugid": "bob@pve!x"}, joins[0]), ({"type": "user"}, joins[0])):
+            answers = {"/access/roles": [*ROLES, whole]}
+            fake = self.seeing(acl=[{**entry, **other}], **answers)
             self.assertEqual(self.check(fake, "bob@pve!t")[0], want)
+        fake = self.seeing(acl=[entry], **answers)
+        fake.rights["/"] = {"VM.Audit": 1}  # it has this from its user
+        self.assertEqual(self.check(fake, "bob@pve!t")[0], joins[0])
         maybe = self.check(self.blind(), "bob@pve!t")  # it does not see any entry
         self.assertEqual(maybe, ([], ["admins", "ops"], []))
 
@@ -547,6 +624,10 @@ class FullControl(unittest.TestCase):
         answers["/access/users"] = []  # this is what a token gets
         fake = Fake(rights, answers=answers)
         self.assertEqual(self.check(fake, "bob@pve!t"), ([], ["admins", "x"], []))
+        acl = self.seeing().answers  # a user knows its groups, so it is in none of these
+        more = {**answers, **{path: acl[path] for path in ("/access/acl", "/access/roles")}}
+        fake = Fake({**rights, "/access": ["Sys.Audit"]}, answers=more)
+        self.assertEqual(self.check(fake), ([], [], []))
         shown = {path: ["User.Modify"] for path in rights}  # then the list has the members
         answers["/access/groups"][0]["users"] = "amy@pve"
         self.assertEqual(self.check(Fake(shown, answers=answers), "bob@pve!t"), ([], [], []))
@@ -600,6 +681,19 @@ class FullControl(unittest.TestCase):
         ):
             fake = self.seeing(acl=[entry], **limits, **{"/access/groups": groups})
             self.assertEqual(self.check(fake, "bob@pve!t")[0], found)
+        # A role of the token that is not built in does as well, if both may change roles.
+        small = {**own, "roleid": "Small"}
+        may = [{**own, "path": "/access", "roleid": "Deploy"},
+               {**own, "path": "/access", "type": "group", "ugid": "admins", "roleid": "Deploy"}]
+        grown = {"type": "group", "ugid": "admins", "path": "/", "roleid": "Deploy"}
+        joins = 'add bob@pve to the group "admins" and put every right into the role '
+        roles = {"/access/roles": [*ROLES, {"roleid": "Small", "privs": "VM.Audit"}]}
+        for acl, want in (([small, *may], [joins + "Small"]), ([small, may[0]], []),
+                          ([small, may[1]], []), ([small], [])):
+            fake = self.seeing(acl=acl, **limits, **roles, **{"/access/groups": groups})
+            self.assertEqual(self.check(fake, "bob@pve!t")[0], want)
+        fake.answers["/access/acl"] = [small, *may, grown]
+        self.assertEqual(self.check(fake, "bob@pve!t")[0], [joins + "Deploy and the role Small"])
         nothing = {**own, "roleid": "NoAccess"}  # which beats the other role
         for acl in ([own, nothing], [nothing, own]):
             fake = self.seeing(acl=acl, **limits, **{"/access/groups": groups})
