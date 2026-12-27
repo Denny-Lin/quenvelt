@@ -1386,18 +1386,144 @@ TERRAFORM = (
 ).strip()
 
 
+OWN_ROLE = "put every right into its own role on /, which is not built in"
+
+
+def grows(who, c, name, *accounts):
+    """Put the missing right into a role, and then take every right."""
+    same(f"{who}: changes the role", c("PUT", f"/access/roles/{name}", append=1, privs="Permissions.Modify")[0], 200)
+    for account in accounts:
+        kind = "tokens" if "!" in account else "users"
+        same(f"{who}: gives {kind} all", c("PUT", "/access/acl", path="/", roles="Administrator", **{kind: account})[0], 200)
+    same(f"{who}: is admin", admin_now(c), True)
+    same(f"{who}: has a right that the role did not have", "Sys.PowerMgmt" in c("GET", "/access/permissions", path="/")[1]["/"], True)
+
+
+def roles_that_can_change():
+    """Sys.Modify on /access allows to change every role but the built-in ones."""
+    # Its role on / comes from others and has little. The one on /access changes it.
+    role("Watcher", "Sys.Audit VM.Audit")
+    role("RoleKeeper", "Sys.Modify")
+    me = user("keeper", ("/", "Watcher"), ("/access", "RoleKeeper,PVEAuditor"))
+    r, c = look(*me), Client(*me)
+    same("roles: a small role on /", full(r), [OWN_ROLE])
+    same("roles: no built-in one", c("PUT", "/access/roles/PVEAuditor", append=1, privs="Permissions.Modify")[0] == 200, False)
+    grows("roles: small", c, "Watcher", me[0])
+
+    # A built-in role on /, or one that is not propagated and has Sys.Modify
+    me = user("keeper2", ("/", "PVEAuditor"), ("/access", "PVEAuditor"))
+    same("roles: nothing with built-in roles", full(look(*me)), [])
+    same("roles: really nothing", Client(*me)("PUT", "/access/roles/Watcher", append=1, privs="Permissions.Modify")[0], 403)
+    role("OnTop", "Sys.Modify Sys.Audit")
+    me = user("keeper3")
+    node("pveum acl modify / --propagate 0 --users keeper3@pve --roles OnTop")
+    same("roles: not propagated: not claimed", full(look(*me)), [])
+    same("roles: not propagated: refused", Client(*me)("PUT", "/access/roles/OnTop", append=1, privs="Permissions.Modify")[0], 403)
+
+    # Only on /access. It gives itself the rights on users, and changes the role of a group.
+    for spread in (1, 0):
+        role("Small", "Sys.Audit")
+        node("pveum group add small 2>/dev/null; pveum acl modify / --groups small --roles Small", check=False)
+        role("RoleKeeper", "Sys.Modify Sys.Audit")
+        me = user("keeper4")
+        node(f"pveum acl modify /access --propagate {spread} --users keeper4@pve --roles RoleKeeper")
+        r, c = look(*me), Client(*me)
+        if NINE:
+            join = "add keeper4@pve to the group "
+            same(f"roles: on /access, {spread}: claimed", {f'{join}"small" and put every right into the role Small of this group',
+                                                           f'{join}"admins", which can do everything'} <= set(full(r)), True)
+        else:
+            same(f"roles: on /access, {spread}: claimed", full(r), [ROOT_TOKEN])
+        same(f"roles: on /access, {spread}: may not join yet", c("PUT", "/access/users/keeper4@pve", groups="small", append=1)[0], 403)
+        same(f"roles: on /access, {spread}: its own role", c("PUT", "/access/roles/RoleKeeper", append=1, privs="Permissions.Modify")[0], 200)
+        same(f"roles: on /access, {spread}: every right there",
+             c("PUT", "/access/acl", path="/access", users=me[0], roles="Administrator", propagate=1)[0], 200)
+        if spread:
+            same("roles: on /access: joins", c("PUT", "/access/users/keeper4@pve", groups="small", append=1)[0], 200)
+            same("roles: on /access: not yet", admin_now(c), False)
+            grows("roles: on /access", c, "Small", me[0])
+        else:
+            same("roles: on /access: joins admins", c("PUT", "/access/users/keeper4@pve", groups="admins", append=1)[0], 200)
+            same("roles: on /access: is admin", admin_now(c), True)
+            same("roles: on /access: token for root on 8 only", makes_token(c, "root@pam"), 403 if NINE else True)
+    node("for name in keeper keeper2 keeper3 keeper4; do pveum user delete $name@pve; done; pveum group delete small", check=False)
+
+
+def groups_that_change_their_role():
+    """A group for a tool has Sys.Modify on /, and somebody else may put users into it."""
+    node("pveum group add tools 2>/dev/null; pveum group add helpers 2>/dev/null; pveum acl modify / --groups helpers --roles PVEAuditor; "
+         "pveum acl modify /access/groups/helpers --groups helpers --roles PVEUserAdmin; "
+         "pveum acl modify /access/groups/tools --groups helpers --roles PVEUserAdmin", check=False)
+    put = " and put every right into the role TerraformProv of this group"
+    own = " and put every right into the role of this user on /"
+
+    def again():
+        role("TerraformProv", TERRAFORM)
+        node("pveum acl modify / --groups tools --roles TerraformProv")
+
+    again()
+    user("toolman", groups="tools")
+    me = user("helper", groups="helpers")
+    r, c = look(*me), Client(*me)
+    same("tools: joins", [w["needs"] for w in r["full_control"] if w["how"] == f'add helper@pve to the group "tools"{put}'],
+         [["User.Modify on /access/groups/tools", "User.Modify on /access/groups/helpers"]])
+    same("tools: may not change the role yet", c("PUT", "/access/roles/TerraformProv", append=1, privs="Permissions.Modify")[0], 403)
+    same("tools: really joins", c("PUT", "/access/users/helper@pve", groups="tools", append=1)[0], 200)
+    grows("tools: joins", c, "TerraformProv", me[0])
+    node("pveum user delete helper@pve")
+
+    # The same with an entry of its own on /access. This beats what the group has there, so it takes a new user.
+    again()
+    me = user("helper2", ("/access", "PVEAuditor"), ("/access/realm/pve", "PVEUserAdmin"), groups="helpers")
+    r, c = look(*me), Client(*me)
+    same("tools: only a new user", [h for h in full(r) if '"tools"' in h], [f'create a new user in the group "tools"{put}'])
+    how = ("set a new password for" if NINE else "make an API token for") + f" toolman@pve{own}"
+    same("tools: or the one that is there", how in full(r), True)
+    same("tools: joining", c("PUT", "/access/users/helper2@pve", groups="tools", append=1)[0], 200)
+    same("tools: joining does not help", c("PUT", "/access/roles/TerraformProv", append=1, privs="Permissions.Modify")[0], 403)
+    same("tools: makes a user", c("POST", "/access/users", userid="made2@pve", password="made-password", groups="tools")[0], 200)
+    grows("tools: new user", Client("made2@pve", "made-password"), "TerraformProv", "made2@pve")
+    again()
+    if NINE:
+        same("tools: sets a password", c("PUT", "/access/password", userid="toolman@pve", password="taken-over",
+                                         confirmation_password=me[1])[0], 200)
+        man = Client("toolman@pve", "taken-over")
+    else:
+        status, made = c("POST", "/access/users/toolman@pve/token/taken", privsep=0)
+        same("tools: makes a token", status, 200)
+        man = Client(made["full-tokenid"], made["value"])
+    grows("tools: member", man, "TerraformProv", "toolman@pve")
+    # An entry of the group on /access without Sys.Modify
+    again()
+    node("pveum acl modify /access --groups tools --roles PVEAuditor")
+    me = user("helper3", groups="helpers")
+    same("tools: kept out of /access", [h for h in full(look(*me)) if put in h or own in h], [])
+    node("pveum user modify helper3@pve --groups tools --append 1")
+    same("tools: really kept out", Client(*me)("PUT", "/access/roles/TerraformProv", append=1, privs="Permissions.Modify")[0], 403)
+    node("for name in helper2 helper3 made2 toolman; do pveum user delete $name@pve; done; pveum group delete tools; pveum group delete helpers", check=False)
+
+
 def terraform():
     role("TerraformProv", TERRAFORM)
     me = user("terraform", ("/", "TerraformProv"))
     t = token(me[0], "provider", 0)
     r, c = look(*t), Client(*t)
-    same("terraform: no full control", r["full_control"], [])
-    same("terraform: really none", c("PUT", "/access/acl", path="/", users=me[0], roles="Administrator")[0], 403)
+    same("terraform: full control over its own role", (full(r), [w["needs"] for w in r["full_control"]]), ([OWN_ROLE], [["Sys.Modify on /access"]]))
+    same("terraform: not before", c("PUT", "/access/acl", path="/", users=me[0], roles="Administrator")[0], 403)
     same("terraform: sees all guests", [g["id"] for g in r["guests"]], [100, 101, 102, 200, 201])
     own = "upload a CD image that opens the disk by itself and start it from that"
     same("terraform: a CD of its own", (own in ways(r, 100), own in ways(r, 101)), (True, True))
     same("terraform: start command on 9 only", has(r, 200, "start command"), NINE)
     agrees("terraform", r, c)
+    grows("terraform", c, "TerraformProv", me[0])
+    # A limited token with the same role
+    role("TerraformProv", TERRAFORM)
+    me = user("terraform3", ("/", "TerraformProv"))
+    t = token(me[0], "provider", 1, ("/", "TerraformProv"))
+    c = Client(*t)
+    same("terraform, limited token: claimed", full(look(*t)), [OWN_ROLE])
+    grows("terraform, limited token", c, "TerraformProv", me[0], t[0])
+    node("pveum user delete terraform@pve; pveum user delete terraform3@pve", check=False)
     role("TerraformAll", TERRAFORM + " Permissions.Modify User.Modify Realm.AllocateUser")
     me = user("terraform2", ("/", "TerraformAll"))
     t = token(me[0], "provider", 1, ("/", "TerraformAll"))
@@ -1447,7 +1573,7 @@ def commvault():
     r, c = look(*t), Client(*t)
     same("commvault: no full control", (full(r), *unknown(r)), ([], [], []))
     same("commvault: cloud-init of 100", has(r, 100, "cloud-init"), True)
-    same("commvault: 101", (len(ways(r, 101)), ADD_DRIVE in ways(r, 101)), (1 if NINE else 3, True))
+    same("commvault: 101", (len(ways(r, 101)), ADD_DRIVE in ways(r, 101)), (2 if NINE else 3, True))
     same("commvault: no console", c("POST", "/nodes/pve/lxc/200/termproxy")[0], 403)
     command = ["give it another start command, which runs as root, and restart it"] if NINE else []
     # Only 200 has a backup. It needs no VM.Backup, because of Datastore.Allocate.
@@ -2255,7 +2381,8 @@ def main():
     same("guest 100 is up", agent_up(100), True)
     same("guest 102 is up", agent_up(102), True)
     only, part = sys.argv[1:], os.environ.get("PART")
-    cases = (example, auditor, user_manager, user_manager_seeing, helpdesk, permission_editor, terraform,
+    cases = (example, auditor, user_manager, user_manager_seeing, helpdesk, permission_editor, roles_that_can_change, groups_that_change_their_role,
+                 terraform,
                  monitoring, tenant, customer_without_new_guests, commvault, pool_and_group, vm_user, vm_admin, cloud_init_by_network, hidden_guest,
                  container_shell, backup_user, store_admin, backup_token, copier, renewer, container_cloner,
                  cloner, agent_switched_off, other_cd, boot_menu, deleted_guest, over_its_own_guest,
