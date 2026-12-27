@@ -1804,6 +1804,9 @@ def main():
         except Exception:
             traceback.print_exc(file=sys.stdout)
             failed.append(case.__name__)
+            # so that the next cases find the guest 101 as they expect it
+            node("qm unlock 101; qm stop 101; qm set 101 --delete usb0,rng0,ide2,cpu; "
+                 "qm set 101 --cpu qemu64 --net0 virtio,bridge=vmbr0", check=False)
         print(f"  ({int(time.time() - began)} seconds)")
     print(f"\n{len(failed)} wrong: {failed}")
     sys.exit(bool(failed))
