@@ -2053,7 +2053,7 @@ class Guests:
         # Where each network will be once all changes are applied, and where it is now. These are
         # the zones where it can be, and a condition for each if the server does not say which.
         self.sites = {}
-        self.bridges = {}  # the nodes that have each bridge, if it lists the networks of all zones
+        self.bridges = {}  # the nodes where each bridge is certain not to be such a network
         self.zones = self.find_zones()
         try:
             self.replicated = {str(job["guest"]) for job in api.get("/cluster/replication")}
@@ -2137,12 +2137,6 @@ class Guests:
             if len(parts) > 4 and parts[4] not in zones:
                 zones[parts[4]] = parts[3]
                 self.entered.add(parts[4])
-        # Both lists leave out what is in a zone that the account may not list.
-        looks = {"SDN.Audit", "SDN.Allocate"}
-        zoned = [path for path in self.rights.entries if re.fullmatch(r"/sdn/zones/[^/]+", path)]
-        lists_all = looks & self.rights.below("/sdn/zones") and all(
-            looks & self.rights.ask(path) for path in zoned
-        )
         for node in self.nodes.names:
             try:
                 nets = self.nodes.get(node, "/network", type="any_bridge")
@@ -2155,7 +2149,7 @@ class Guests:
             for net in nets:
                 name = net["iface"]
                 if net.get("type") != "vnet":
-                    self.bridges.setdefault(name, set()).add(node if lists_all else None)
+                    self.bridges.setdefault(name, set()).add(node)
                     zones.setdefault(name, "localnetwork")
                 elif name not in now:
                     # It may use this network, but not list it, and so not look up its zone.
@@ -2177,13 +2171,32 @@ class Guests:
                 "zone that it may not list",
                 HIDDEN: f"if the network {name} is about to be moved, and not deleted",
             }
-            gone = {"localnetwork": None} if lists_all else gone
+            if self.lists_every(name):
+                gone = {"localnetwork": None}
+            elif name in self.bridges:  # there may be such a network in a zone of other nodes
+                self.bridges[name] = set()
             bridge = BRIDGE.format(name, "is a bridge")
             self.sites[name] = [
                 {soon[name]: None} if name in soon else self.sites.get(name, [gone])[0],
                 {now[name]: None} if name in now else {"localnetwork": bridge},
             ]
         return zones
+
+    def lists_every(self, name):
+        """False if there may be a network of this name that the server does not list.
+
+        It leaves out those that the account may not look at. Only the list of all permissions
+        names them, also if they are in a pool that takes all rights away.
+        """
+        asker, looks = self.rights.now or self.rights, {"SDN.Audit", "SDN.Allocate"}
+        if asker.world is None or not looks & asker.below("/sdn/zones"):
+            return False
+        zones = {path.split("/")[3] for path in asker.world.acl if path.startswith("/sdn/zones/")}
+        return all(
+            looks & asker.ask(f"/sdn/zones/{zone}/{name}") for zone in zones - {"localnetwork"}
+        ) and not any(
+            asker.world.is_denied(asker.who, pool) for pool in asker.world.hidden(asker.who)
+        )
 
     def connected(self, config, kind, node):
         """The rights to use every network of the guest on a node, and a condition. None twice if

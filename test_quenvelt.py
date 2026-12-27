@@ -2277,38 +2277,55 @@ class Guests(unittest.TestCase):
         green, local = "/sdn/zones/green/net", "/sdn/zones/localnetwork/net"
         bridge = "if net is a bridge of the node and not a network of a zone"
         config = {"cmode": "shell", "net0": "name=eth0,bridge=net", "rootfs": "disks:x"}
-        entry = {"iface": "net", "type": "bridge"}
+        net = {"iface": "net", "type": "bridge"}
+        roles = {"Net": ["SDN.Use", "SDN.Audit"], "Use": ["SDN.Use"], "Look": ["SDN.Audit"],
+                 "Allot": ["SDN.Allocate"], "New": self.NEW, "Disks": SPACE, "All": [ADMIN],
+                 "Clone": ["VM.Audit", "VM.Clone"], "Sees": ["Sys.Audit"]}
 
-        def only(looks, one=True, two=False, soon="green", now=None, **other):
-            rights = {green: ["SDN.Use", "SDN.Audit"], local: ["SDN.Use"], **other,
-                      "/sdn/zones": [looks] if looks else [], "/vms/100": ["VM.Audit", "VM.Clone"],
-                      "/storage/disks": SPACE}
+        def only(*more, sees=True, one=True, two=False, soon="green", now=None, pools=None):
+            acl = [("New", "/vms"), ("Clone", "/vms/100"), ("Disks", "/storage/disks"),
+                   ("Net", green), ("Use", local), *[("Sees", "/access")] * sees, *more]
             nets = {"/cluster/sdn/vnets": soon, "/cluster/sdn/vnets?running": now}
-            answers = {
-                **{url: [{"vnet": "net", "zone": zone}] if zone else []
-                   for url, zone in nets.items()},
-                "/nodes": [{"node": "one"}, {"node": "two"}], "/version": {"version": "10.0.1"},
-                "/nodes/one/network": [entry] * one, "/nodes/two/network": [entry] * two,
-                "/nodes/one/storage": [DISKS], "/nodes/two/storage": [],
-                "/cluster/resources": [guest(100, "lxc", status="stopped")],
-                "/nodes/one/lxc/100/config": config}
-            fake = Fake(rights, {"/vms": self.NEW, "/sdn/zones": [looks]}, answers=answers)
-            ways = quenvelt.examine(fake, "bob@pve")["guests"][0]["ways"]
+            ways = Cluster(
+                "bob@pve", [entry("bob@pve", role, path) for role, path in acl], roles,
+                pools=pools, **{
+                    **{url: [{"vnet": "net", "zone": zone}] if zone else []
+                       for url, zone in nets.items()},
+                    "/nodes": [{"node": "one"}, {"node": "two"}],
+                    "/version": {"version": "10.0.1"},
+                    "/nodes/one/network": [net] * one, "/nodes/two/network": [net] * two,
+                    "/nodes/one/storage": [DISKS], "/nodes/two/storage": [],
+                    "/cluster/resources": [guest(100, "lxc", status="stopped")],
+                    "/nodes/one/lxc/100/config": config,
+                },
+            ).examine()["guests"][0]["ways"]
             self.assertEqual(how(ways), ["clone it as a new guest and open that"])
             self.assertIn(f"SDN.Use on {local}", ways[0]["needs"])
             return ways[0].get("only")
 
         for one, two in ((True, False), (True, True), (False, True), (False, False)):
-            self.assertEqual(only(None, one, two), bridge)
-            # Whoever lists all zones knows that there is no such network.
-            for looks in ("SDN.Audit", "SDN.Allocate"):
-                self.assertEqual(only(looks, one, two), None if one else bridge, (one, two))
-        self.assertEqual(only("SDN.Use"), bridge)
-        self.assertEqual(only("SDN.Audit", **{"/sdn/zones/blue": ["SDN.Use"]}), bridge)
-        self.assertIsNone(only("SDN.Audit", **{"/sdn/zones/blue": ["SDN.Audit"]}))
+            nodes = {"one": one, "two": two}
+            self.assertEqual(only(**nodes), bridge)
+            # Whoever may look at all of them knows that there is no such network.
+            for role in ("Look", "Allot"):
+                self.assertEqual(only((role, "/sdn/zones"), **nodes), None if one else bridge)
+                # But only the list of all permissions shows if there is no exception.
+                self.assertEqual(only((role, "/sdn/zones"), sees=False, **nodes), bridge)
+        every = ("Look", "/sdn/zones")
+        self.assertEqual(only(("Use", "/sdn/zones")), bridge)
+        for role, want in (("Use", bridge), ("NoAccess", bridge), ("Look", None)):
+            self.assertEqual(only(every, (role, "/sdn/zones/blue")), want)
+            self.assertEqual(only(every, (role, "/sdn/zones/blue/net")), want)
+            self.assertIsNone(only(every, (role, "/sdn/zones/blue/other")))
+        # A pool can have networks too.
+        for role, want in (("NoAccess", bridge), ("Look", None)):
+            self.assertEqual(only(every, (role, "/pool/lab"), ("Use", "/pool"),
+                                  pools={"lab": []}), want)
         # The same for one that is about to go
-        self.assertIn("is about to be deleted", only(None, soon=None, now="green"))
-        self.assertIsNone(only("SDN.Audit", soon=None, now="green"))
+        self.assertIn("is about to be deleted", only(soon=None, now="green"))
+        self.assertIn("is about to be deleted",
+                      only(every, ("NoAccess", "/sdn/zones/blue"), soon=None, now="green"))
+        self.assertIsNone(only(every, soon=None, now="green"))
 
     def test_another_network_that_is_not_there_yet(self):
         """A copy cannot use it before somebody applies the change."""
