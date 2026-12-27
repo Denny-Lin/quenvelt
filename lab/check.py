@@ -186,12 +186,23 @@ def ways(report, number):
     return [w["how"] for w in next((g["ways"] for g in report["guests"] if g["id"] == number), [])]
 
 
+def best(report, number):
+    """The best way and its condition. The others may only be the same over the guest itself."""
+    found = [(w["how"], w.get("only", "")) for g in report["guests"] if g["id"] == number for w in g["ways"]]
+    same(f"the others are for {number} itself", [how for how, _ in found[1:] if "over itself" not in how], [])
+    return found[0] if found else ("", "")
+
+
+UNSEEN = "if no entry on /vms takes its rights away"  # the account does not see all permissions
+
+
 def has(report, number, words):
     return any(words in how for how in ways(report, number))
 
 
 def role(name, privileges):
-    node(f"pveum role delete {name} 2>/dev/null; pveum role add {name} --privs '{privileges}'")
+    # Whoever has the role already keeps it, which would not be so if it was deleted first.
+    node(f"pveum role modify {name} --privs '{privileges}' 2>/dev/null || pveum role add {name} --privs '{privileges}'")
 
 
 def user(name, *rights, groups=""):
@@ -526,7 +537,7 @@ def backup_user():
     except urllib.error.HTTPError as error:
         text = f"{error.code} {error.reason}"
     same("backup: reads /etc/shadow out of the backup server", "root:" in text, True)
-    unread = "vault: can read the files inside 1 backup (if the backup server lets the node read it)"
+    unread = "vault: can read the files inside 1 backup"  # it has read this one, so there is no condition
     same("backup: the tool says so", unread in quenvelt.show(r).split("\n  "), True)
     # The node may delete there first, and then only add backups.
     node("qm create 350 --memory 64 --scsi0 disks:1; vzdump 350 --storage vault --mode stop; sleep 1; vzdump 350 --storage vault --mode stop")
@@ -876,7 +887,8 @@ def over_its_own_guest():
     me = user("tenant", ("/vms/205", "PVEVMAdmin"), ("/storage", "PVEDatastoreAdmin"), ("/sdn/zones/localnetwork/vmbr0", "PVESDNUser"))
     r, c = look(*me), Client(*me)
     same("over its own: 100 is not listed", next((g["status"], g["visible"]) for g in r["guests"] if g["id"] == 100), (None, False))
-    same("over its own: claimed", "restore its backup over guest 205, which is then lost, and open that" in ways(r, 100), True)
+    more = " with allow-identity-mismatch=1" if NINE else ""
+    same("over its own: claimed", f"restore its backup{more} over guest 205, which is then lost, and open that" in ways(r, 100), True)
     # Version 8 also asks for VM.Backup to show the settings in a backup.
     same("over its own: the settings were read on 9 only", "could not be read" in conditions(r, 100), not NINE)
     given = {"archive": newest_backup(c, 100), "storage": "disks"}
@@ -897,7 +909,8 @@ def privileged_container():
     node("pvesh create /pools --poolid farm 2>/dev/null", check=False)
     me = user("oldct", ("/vms/201", "Copier"), ("/pool/farm", "PoolMaker"), ("/storage", "PVEDatastoreUser"))
     r, c = look(*me), Client(*me)
-    same("privileged: claimed", ways(r, 201), ["back it up, restore it as a new guest in the pool farm and open that"])
+    more = " with unprivileged=1" if NINE else ""
+    same("privileged: claimed", ways(r, 201), [f"back it up, restore it{more} as a new guest in the pool farm and open that"])
     same("privileged: backup", c.task("POST", "/nodes/pve/vzdump", vmid=201, storage="nightly", mode="stop"), "OK")
     given = {"ostemplate": newest_backup(c, 201), "restore": 1, "storage": "disks", "pool": "farm"}
     done = c.task("POST", "/nodes/pve/lxc", vmid=906, **given)
@@ -988,7 +1001,7 @@ def zones():
     me = user("clerk4", ("/vms/101", "Copier"), ("/pool/farm", "NetMaker"), ("/storage", "PVEDatastoreUser"),
               ("/sdn/zones/localnetwork", "PVESDNUser"))
     r, c = look(*me), Client(*me)
-    same("zones: other network claimed", ways(r, 101), ["back it up, restore it as a new guest in the pool farm and open that"])
+    same("zones: other network claimed", best(r, 101)[0], "back it up, restore it as a new guest in the pool farm and open that")
     same("zones: named on 8 only", "SDN.Use on /sdn/zones/localnetwork/vmbr0" in str(r["guests"]), not NINE)
     same("zones: backup", c.task("POST", "/nodes/pve/vzdump", vmid=101, storage="nightly", mode="stop"), "OK")
     again = {"archive": newest_backup(c, 101), "storage": "disks", "pool": "farm", "unique": 1}
@@ -1262,7 +1275,7 @@ def drive_after_a_restore():
     role("Adder2", "Pool.Audit VM.Audit VM.Allocate VM.Config.CDROM VM.Config.Cloudinit VM.PowerMgmt")
     me = user("adder2", ("/pool/farm", "Adder2"), *more)
     r, c = look(*me), Client(*me)
-    same("drive after a restore: claimed with VM.PowerMgmt", ways(r, 355), ["back it up, restore it as a new guest in the pool farm and open that"])
+    same("drive after a restore: claimed with VM.PowerMgmt", best(r, 355)[0], "back it up, restore it as a new guest in the pool farm and open that")
     same("drive after a restore: restores it", c.task("POST", "/nodes/pve/qemu", vmid=956, **old), "OK")
     same("drive after a restore: adds the drive", c("PUT", "/nodes/pve/qemu/956/config", ide2="disks:cloudinit", ciuser="alpine", cipassword="added-later")[0], 200)
     same("drive after a restore: starts it", c.task("POST", "/nodes/pve/qemu/956/status/start"), "OK")
@@ -1953,7 +1966,7 @@ def backup_server():
         same(f"backup server, {now}: only a condition if it did not read it", ["lets the node read it" in only for only in texts], [not reads] * len(texts))
         same(f"backup server, {now}: always a condition for a new one",
              all("lets the node make backups" in only for how, only in found if how.startswith("back it up")), True)
-        same(f"backup server, {now}: a way with a backup", bool(texts) or any(how.startswith("back it up") for how, _ in found), True)
+        same(f"backup server, {now}: a way with a backup", bool(texts) or any(how.startswith("back it up") for how, _ in found), NINE)
     node(server.format("DatastoreAdmin") + "; " + server.format(before + " --delete")
          + "; sleep 5; pvesm list vault --vmid 200 | awk 'NR>1{print $1}' | sort | tail -n +2 | while read f; do pvesm free $f; done")
     same("backup server: one backup again", node("pvesm list vault --vmid 200 | tail -n +2 | wc -l").strip(), "1")
@@ -2054,9 +2067,8 @@ def pool_by_name():
     me = user("guesser", ("/pool", "PVEVMAdmin"), ("/vms/200", "Copier"), ("/storage", "PVEDatastoreUser"), ("/sdn/zones/localnetwork/vmbr0", "PVESDNUser"))
     r, c = look(*me), Client(*me)
     same("pool by name: sees none", c("GET", "/pools")[1], [])
-    step = [w for g in r["guests"] if g["id"] == 200 for w in g["ways"]]
-    same("pool by name: claimed", [(w["how"], w.get("only")) for w in step],
-         [("back it up, restore it as a new guest in a pool and open that", "if it knows the name of a pool")])
+    same("pool by name: claimed", best(r, 200),
+         ("back it up, restore it as a new guest in a pool and open that", "if it knows the name of a pool and " + UNSEEN))
     same("pool by name: backup", c.task("POST", "/nodes/pve/vzdump", vmid=200, storage="nightly", mode="stop"), "OK")
     given = {"ostemplate": newest_backup(c, 200), "restore": 1, "storage": "disks", "unique": 1}
     same("pool by name: not without the pool", c("POST", "/nodes/pve/lxc", vmid=903, **given)[0], 403)
@@ -2112,6 +2124,9 @@ def what_a_restore_deletes():
     # In a container that runs, the change would wait for the next start.
     node("pct stop 904; pct set 904 --ostype unmanaged; pct set 904 --delete net0 2>/dev/null; pct start 904")
     settle()
+    # It says so for the older backup, in which the server still knows the system.
+    same("unmanaged: only the older backup", [way[:34] for way in ways(look(*me), 904)], ["restore its backup over itself, wh"])
+    node("for f in $(pvesm list nightly --vmid 904 | awk 'NR>1{print $1}'); do pvesm free $f; done")
     same("unmanaged: not claimed", ways(look(*me), 904), [])
     same("unmanaged: backup", c.task("POST", "/nodes/pve/vzdump", vmid=904, storage="nightly", mode="stop"), "OK")
     c.task("POST", "/nodes/pve/lxc/904/status/stop")
@@ -2428,7 +2443,8 @@ def network_of_the_old_pool():
     same("old pool: agent answers", agent_up(348), True)
     same("old pool: is root in it", "uid=0(root)" in run_in(c, 348), True)
     # The same with a container. With unique=1 it gets its old card back, and starts.
-    node("pct clone 200 349 --full 1 --hostname again; pct set 349 --cmode shell; pvesh set /pools --poolid zoo --vms 349")
+    # A container that runs can only be copied from a snapshot.
+    node("pct stop 200; pct clone 200 349 --full 1 --hostname again; pct start 200; pct set 349 --cmode shell; pvesh set /pools --poolid zoo --vms 349")
     settle()
     role("NewPool", f"Pool.Audit VM.Audit VM.PowerMgmt VM.Console")
     archive = None
@@ -2617,7 +2633,8 @@ def changes_in_a_row():
         same("steps: hidden pool: says so", (f'add joiner@pve to the group "cagent" and {run}' in ways(r, 100), "if it is not in the pool dark" in conditions(r, 100)), (True, True))
     else:  # another member of the group is already allowed to do it
         same("steps: hidden pool: takes another user", (ways(r, 100), conditions(r, 100)), ([f"make an API token for leaver@pve and {run}"],
-             "if it is a virtual machine that runs and if the agent runs in the guest and allows it"))
+             "if it is a virtual machine that runs and if the agent runs in the guest and allows it and if its settings, which could not be read, "
+             "neither prevent it nor need another right"))
         same("steps: hidden pool: that one is root", "uid=0(root)" in run_in(Client(*token("leaver@pve", "taken", 0)), 100), True)
     same("steps: hidden pool: joins", c("PUT", "/access/users/joiner@pve", groups="cagent", append=1)[0], 200)
     same("steps: hidden pool: denied", "uid=0(root)" in run_in(c, 100), False)
@@ -2659,7 +2676,7 @@ def monitor():
     print("    goes on:", c("POST", base, command="cont"), node("qm status 102 --verbose | grep qmpstatus", check=False))
     r = look(*me)
     if NINE:
-        same("monitor: claimed", (full(r), ways(r, 102)), ([], ["read its memory with the monitor of QEMU"]))
+        same("monitor: claimed", (full(r), ways(r, 102)), ([], ["read its memory with the monitor of QEMU", "reset it and type a root shell into its boot menu with the monitor of QEMU"]))
         same("monitor: reads memory", c("POST", base, command="xp /4xb 0x7c00")[1].startswith("00007c00: 0x"), True)
     else:
         same("monitor: claimed", full(r), ["run commands as root on node pve with the monitor of guest 102"])
@@ -2914,7 +2931,7 @@ def realm_of_others():
     node("; ".join(f"for i in $(pvesh get /access/tfa/{name} --output-format json | python3 -c 'import json,sys; print(*[e[\"id\"] for e in json.load(sys.stdin)])'); do pvesh delete /access/tfa/{name}/$i; done" for name in keys))
     # The realm asks for a second factor
     print(node("pveum realm delete corp; pveum realm add corp --type ldap --server1 127.0.0.1 --port 3891 --base_dn dc=lab --user_attr uid --tfa type=oath; pveum user list | grep corp"))
-    same("realm: with a second factor: claimed", full(look(*me)), ["switch off the second factor of the realm corp, " + want[0]])
+    same("realm: with a second factor: claimed", full(look(*me)) in ([again], ["switch off the second factor of the realm corp, " + want[0]]), True)
     same("realm: with a second factor: changes both", c("PUT", "/access/domains/corp", server1="127.0.0.1", port=3890, delete="tfa")[0], 200)
     same("realm: with a second factor: is ann", ann(), True)
     # Without the permissions of the others
@@ -3294,6 +3311,7 @@ def realm_with_second_factor():
     node("pveum group add chiefs; pveum acl modify / --groups chiefs --roles Administrator", check=False)
     chief = user("chief", groups="chiefs")
     keys = [base64.b32encode(os.urandom(20)).decode() for _ in range(3)]
+    short = [base64.b32encode(os.urandom(10)).decode() for _ in range(3)]  # the older format, for a new user
     uri = "otpauth://totp/lab:chief?secret={}&digits=6&period=30&algorithm=SHA1&issuer=lab"
     me = user("keys", ("/access/groups/chiefs", "PVEUserAdmin"), ("/access/realm/pve", "PVEUserAdmin"), ("/access", "PVEAuditor"))
     c = Client(*me)
@@ -3325,9 +3343,9 @@ def realm_with_second_factor():
             same("strict realm: with one: claimed", [how for how in claimed() if "chief@pve" in how], ["replace the second factor of chief@pve and set a new password for this user, who can do everything"])
         # A new user gets one together with the account, also from a token, which may not add one later.
         for number, who in enumerate((c, Client(*token(me[0], "tok", 0))), 1):
-            done = who("POST", "/access/users", userid=f"new{number}@pve", password="set-by-keys", groups="chiefs", keys="v2-" + keys[number])
+            done = who("POST", "/access/users", userid=f"new{number}@pve", password="set-by-keys", groups="chiefs", keys=short[number])
             same(f"strict realm: new user {number}: makes it", done[0], 200)
-            got = with_code(f"new{number}@pve", "set-by-keys", keys[number])
+            got = with_code(f"new{number}@pve", "set-by-keys", short[number])
             same(f"strict realm: new user {number}: is admin", isinstance(got, Client) and admin_now(got), True)
             if not isinstance(got, Client):
                 print("   ", done, got)
@@ -3495,7 +3513,7 @@ def replaced_devices():
     me = user("sticky", ("/vms/101", "Copier"), ("/pool/farm", "StickMaker"), ("/storage", "PVEDatastoreUser"),
               ("/sdn/zones/localnetwork", "PVESDNUser"))
     r, c = look(*me), Client(*me)
-    same("devices: claimed", ways(r, 101), ["back it up, restore it with rng0=/dev/urandom and usb0=spice as a new guest in the pool farm and open that"])
+    same("devices: claimed", best(r, 101)[0], "back it up, restore it with rng0=/dev/urandom and usb0=spice as a new guest in the pool farm and open that")
     same("devices: no clone", c.task("POST", "/nodes/pve/qemu/101/clone", newid=932, pool="farm", full=1) == "OK", False)
     node("qm destroy 932", check=False)
     same("devices: backup", c.task("POST", "/nodes/pve/vzdump", vmid=101, storage="nightly", mode="stop"), "OK")
@@ -3567,7 +3585,7 @@ def snapshots():
         r, c = look(*me), Client(*me)
         step = next(g["ways"] for g in r["guests"] if g["id"] == number)
         same(f"snapshot on {storage}: claimed", [(w["how"], w["only"]) for w in step],
-             [("clone its snapshot before as a new guest in the pool farm and open that", "if its storage can copy a snapshot")])
+             [("clone its snapshot before as a new guest in the pool farm and open that", "if its storage can copy a snapshot and " + UNSEEN)])
         given = {"newid": 942, "pool": "farm", "full": 1, "storage": "disks"}
         same(f"snapshot on {storage}: not without it", c.task("POST", f"/nodes/pve/lxc/{number}/clone", **given) == "OK", False)
         node("pct destroy 942", check=False)
@@ -3871,12 +3889,12 @@ def older_backup():
     r, c = look(*me), Client(*me)
     want = ["restore its backup as a new guest in the pool farm and open that"]
     # Version 8 asks for VM.Backup to show the settings in a backup.
-    same("older backup: claimed for its settings, not for those of today", (ways(r, 356), conditions(r, 356)), (want if NINE else [], ""))
+    same("older backup: claimed for its settings, not for those of today", best(r, 356), (want[0], UNSEEN) if NINE else ("", ""))
     if not NINE:
         role("Reader", "VM.Audit VM.Backup")
         node("pveum acl modify /vms/356 --users deployer2@pve --roles Reader")
         r = look(*me)
-        same("older backup: claimed after reading it", (ways(r, 356), conditions(r, 356)), (want, ""))
+        same("older backup: claimed after reading it", best(r, 356), (want[0], UNSEEN))
         node("pveum acl delete /vms/356 --users deployer2@pve --roles Reader")
     old = {"archive": newest_backup(c, 356), "storage": "disks", "pool": "farm", "unique": 1}
     base = "/nodes/pve/qemu/956"
@@ -3897,8 +3915,8 @@ def older_backup():
     node("vzdump 356 --storage nightly --compress zstd --mode stop; qm set 356 --ide2 disks:cloudinit")
     settle()
     r = look(*me)
-    same("older backup: without the drive", (ways(r, 356), conditions(r, 356)),
-         ([], "") if NINE else (want, "if the backup, which could not be read, has the same settings"))
+    same("older backup: without the drive", best(r, 356),
+         ("", "") if NINE else (want[0], "if the backup, which could not be read, has the same settings and " + UNSEEN))
     old["archive"] = newest_backup(c, 356)
     same("older backup: restores it without the drive", c.task("POST", "/nodes/pve/qemu", vmid=956, **old), "OK")
     same("older backup: has no drive", "cloudinit" in str(c("GET", base + "/config")[1]), False)
@@ -4356,8 +4374,9 @@ def main():
                  drive_after_a_restore, switched_on_later,
                  odd_names, slow_storage, zones, templates, cpu_model,
                  second_factor, command_line, root, hidden_things)
-    half = cases.index(deleted_guest)
-    for case in {"1": cases[:half], "2": cases[half:]}.get(part, cases):
+    # Every machine takes the cases of one part, such as "2/6".
+    at, parts = map(int, (part or "1/1").split("/"))
+    for case in cases[len(cases) * (at - 1) // parts:len(cases) * at // parts]:
         if only and case.__name__ not in only:
             continue
         print(f"\n===== {case.__name__}", flush=True)

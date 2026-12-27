@@ -15,7 +15,7 @@ jobs:
       matrix:
         pve: ["9", "8"]
         # After "Only " in the message of a commit come the names of the cases to try.
-        part: ${{ fromJSON(startsWith(github.event.head_commit.message, 'Only ') && '["0"]' || '["1", "2"]') }}
+        part: ${{ fromJSON(startsWith(github.event.head_commit.message, 'Only ') && '["1/1"]' || '["1/6", "2/6", "3/6", "4/6", "5/6", "6/6"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     # A wrong answer only shows in the log and sends no mail. "WRONG" marks each of them there.
@@ -40,7 +40,7 @@ jobs:
           path: |
             work/pve.qcow2
             work/key
-          key: pve-${{ matrix.pve }}-${{ hashFiles('lab/*.sh') }}
+          key: pve-${{ matrix.pve }}-${{ hashFiles('lab/*.sh', '.github/packages.json') }}
       - uses: actions/cache/restore@v5
         id: node
         if: steps.full.outputs.cache-hit != 'true'
@@ -48,7 +48,7 @@ jobs:
           path: |
             work/pve.qcow2
             work/key
-          key: node-${{ matrix.pve }}-${{ hashFiles('lab/image.sh', 'lab/install.sh', 'lab/vm.sh') }}
+          key: node-${{ matrix.pve }}-${{ hashFiles('lab/image.sh', 'lab/install.sh', 'lab/vm.sh', '.github/packages.json') }}
       - name: Build the node
         if: steps.full.outputs.cache-hit != 'true' && steps.node.outputs.cache-hit != 'true'
         run: bash lab/image.sh
@@ -58,7 +58,7 @@ jobs:
           path: |
             work/pve.qcow2
             work/key
-          key: node-${{ matrix.pve }}-${{ hashFiles('lab/image.sh', 'lab/install.sh', 'lab/vm.sh') }}
+          key: node-${{ matrix.pve }}-${{ hashFiles('lab/image.sh', 'lab/install.sh', 'lab/vm.sh', '.github/packages.json') }}
       - name: Add guests and backups
         if: steps.full.outputs.cache-hit != 'true'
         run: bash lab/fill.sh
@@ -68,7 +68,7 @@ jobs:
           path: |
             work/pve.qcow2
             work/key
-          key: pve-${{ matrix.pve }}-${{ hashFiles('lab/*.sh') }}
+          key: pve-${{ matrix.pve }}-${{ hashFiles('lab/*.sh', '.github/packages.json') }}
       - name: Try everything
         run: |
           # The node needs a source of random numbers that it can pass on to a guest.
@@ -82,7 +82,7 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: result-${{ matrix.pve }}-${{ matrix.part }}
+          name: result-${{ matrix.pve }}-${{ strategy.job-index }}
           path: |
             work/*.log
             work/out/
