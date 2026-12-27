@@ -3,13 +3,16 @@
 """Tests without a server. Fake holds the answers a Proxmox VE node would give."""
 
 import argparse
+import collections
 import contextlib
 import errno
 import http.client
 import http.server
 import io
+import itertools
 import json
 import os
+import random
 import shutil
 import ssl
 import subprocess
@@ -66,6 +69,10 @@ class Fake:
             "/nodes/one/storage": [],
             "/nodes/one/network": [{"iface": "vmbr0", "type": "bridge"}],
             "/cluster/resources": [],
+            "/cluster/sdn/vnets": [],
+            "/cluster/replication": [],
+            "/access/tfa": [],
+            "/cluster/nextid": quenvelt.Refused(400, "x", "VM already exists"),
         }
         self.answers.update(answers.pop("answers", {}))
 
@@ -82,6 +89,10 @@ class Fake:
             privs = self.on(params["path"])
             return {params["path"]: privs} if privs else {}
         key = url + "?" + params["content"] if "content" in params else url
+        if "running" in params and url + "?running" in self.answers:  # by default, nothing waits
+            key = url + "?running"
+        if f"{url}?{params.get('vmid')}" in self.answers:
+            key = f"{url}?{params['vmid']}"
         if url.endswith("/pending") and url not in self.answers:
             config = self.get(url[: -len("pending")] + "config")
             return [{"key": name, "value": value} for name, value in config.items()]
@@ -382,7 +393,8 @@ class FullControl(unittest.TestCase):
 
     def test_a_token_and_a_role_that_it_can_change(self):
         """It does not see the members of a hidden group, and its user may be one of them."""
-        change = {f"/access/groups/{name}": ["User.Modify"] for name in ("ops", "weak", "hidden")}
+        change = {f"/access/groups/{name}": ["User.Modify"] for name in ("ops", "weak")}
+        change["/access/groups/hidden"] = [ADMIN]
         for path in ("/access/groups", "/access/realm"):  # here it can change nothing
             change[path] = ["VM.Audit", "VM.Console"]
         answers = {**self.roles_of_others(), "/access/users/bob%40pve/token/t": {"privsep": 0},
@@ -471,7 +483,7 @@ class FullControl(unittest.TestCase):
                    "who can do everything")
         strict = [{"realm": "pve", "type": "pve", "tfa": "oath"}]
 
-        def found(factors=None, realms=None):
+        def found(factors=None, realms=None, broken=None):
             answers = {"/access/users": [{"userid": "ann@pve"}, {"userid": "bob@pve"}],
                        "rights of": {"ann@pve": ["Permissions.Modify"]},
                        "/access/acl": [entry("ann@pve", "Administrator")]}
@@ -480,6 +492,8 @@ class FullControl(unittest.TestCase):
                                           {"userid": "ann@pve", "entries": factors}]
             if realms:
                 answers["/access/domains"] = realms
+            if broken:
+                answers["/access/tfa"] = broken
             rights = {"/access": ["Sys.Audit"], "/access/groups": ["User.Modify"],
                       "/access/realm/pve": ["Realm.AllocateUser"]}
             report = quenvelt.examine(Fake(rights, answers=answers), "bob@pve")
@@ -487,6 +501,8 @@ class FullControl(unittest.TestCase):
 
         self.assertIn((fine, None), found())
         self.assertIn((fine, None), found([]))
+        self.assertIn((fine, "if this user has no second factor"),
+                      found(broken=quenvelt.Refused(500, "broken")))
         self.assertIn((removes, None), found([{"id": "x", "type": "totp"}]))
         self.assertIn(
             (fine, "if it gets past the second factor that the realm pve asks for"),
@@ -769,6 +785,8 @@ class FullControl(unittest.TestCase):
     def test_a_group_that_the_list_leaves_out(self):
         """With NoAccess on a group, only the permissions show that it exists."""
         fake = self.seeing(**{"/access/groups": [{"groupid": "ops"}], "/access/users": []})
+        self.assertEqual(self.check(fake), ([], [], []))  # it would see this group
+        fake.rights["/access/groups/admins"] = {}
         want = ['add bob@pve to the group "admins", which can do everything']
         self.assertEqual(self.check(fake), (want, [], []))
         privs = ["User.Modify"]
@@ -780,6 +798,16 @@ class FullControl(unittest.TestCase):
         fake = self.seeing(**{"/access/users": []})  # the permissions name every strong group
         fake.inherited["/access/groups"] = []
         self.assertEqual(self.check(fake), (want, [], []))
+
+    def test_a_group_that_somebody_deleted(self):
+        """The permissions on it stay, but the server lists all groups that it may change."""
+        rights = {"/access/groups/old": ["User.Modify"], "/access/realm/pve": USER_ROLE}
+        for listed, want in (([], []), ([{"groupid": "old"}], ["old"])):
+            fake = Fake(rights, answers={"/access/groups": listed})
+            maybe = self.find(fake)[1]
+            self.assertEqual((maybe["groups"], maybe["users"]), (want, []))
+        fake = Fake({**rights, "/access/groups/old": [ADMIN]})  # this right does not show it
+        self.assertEqual(self.find(fake)[1]["groups"], ["old"])
 
     def test_members_of_a_group_that_is_not_listed(self):
         rights = {"/access/groups": ["Sys.Audit"], "/access/groups/ops": [ADMIN]}
@@ -1091,7 +1119,10 @@ class Guests(unittest.TestCase):
         paths = {"/storage/bk": ["Datastore.Allocate"]}  # another storage is on the list
         report = self.examine(paths, {}, stores=[BACKUPS, DISKS], **{listed: []},
                               inherited={"/storage": WHOLE_STORAGE})
-        self.assertEqual(len(report["notes"]), 1)
+        self.assertEqual(report["notes"][0], (
+            "with Datastore.Allocate on /storage/bk, it may remove the permissions there that give "
+            "it less than it has on others. This would add: Datastore.Audit"))
+        self.assertEqual(len(report["notes"]), 2)
         for more in (AUDIT, "Datastore.AllocateSpace"):
             report = self.examine({}, {}, inherited={"/storage": ["Datastore.Allocate", more]})
             self.assertEqual(report["notes"], [])
@@ -1133,6 +1164,25 @@ class Guests(unittest.TestCase):
         self.assertIn("older than 9.2.11", new[0]["only"])
         new = self.ways(["VM.Config.Network", power], config, version="9.2.29")
         self.assertEqual(new, [])
+
+    def test_what_is_a_cloud_init_drive(self):
+        """Only a drive with the name that Proxmox VE gives it, and not a text that has it."""
+        for name, value, has in (
+            ("ide2", "disks:vm-100-cloudinit,media=cdrom", True),
+            ("scsi1", "disks:100/vm-100-cloudinit.qcow2,media=cdrom,size=4M", True),
+            ("sata0", "disks:cloudinit,media=cdrom", True),
+            ("virtio1", "disks:100/vm-100-cloudinit.raw,media=cdrom", True),
+            ("ide2", "isos:iso/ubuntu-cloudinit.iso,media=cdrom", False),
+            ("ide2", "isos:iso/cloudinit.iso,media=cdrom", False),
+            ("ide2", "cloudinit:iso/debian.iso,media=cdrom", False),
+            ("scsi1", "disks:vm-100-disk-1,serial=cloudinit", False),
+            ("ide2", "none,media=cdrom", False),
+            ("description", "ide2: disks:vm-100-cloudinit,media=cdrom", False),
+            ("description", "disks:vm-100-cloudinit", False),
+            ("unused0", "disks:vm-100-cloudinit", False),
+        ):
+            found = self.ways(["VM.Config.Cloudinit", "VM.PowerMgmt"], {name: value})
+            self.assertEqual(bool(found), has, (name, value))
 
     def test_a_cloud_init_drive_that_is_missing(self):
         mine = ["VM.Config.Cloudinit", "VM.Config.CDROM"]
@@ -1385,8 +1435,9 @@ class Guests(unittest.TestCase):
         """A right on the bridges of the nodes is no right on a network of another zone."""
         local, campus = "/sdn/zones/localnetwork", "/sdn/zones/campus"
         listed = {"/cluster/sdn/vnets": [{"vnet": "office", "zone": "campus"}]}
+        waits = "if no change of the network office waits to be applied"
         for rights in (["SDN.Use"], ["SDN.Use", "SDN.Audit"]):
-            for more in ({}, listed):
+            for more in ({}, listed)[len(rights) - 1 :]:  # it always lists what it may
                 given = {"inherited": {local: rights}, **more}
                 for bridge in ("vmbr0", "vmbr1"):
                     found = self.network(f"bridge={bridge}", {local: rights}, **given)
@@ -1396,7 +1447,8 @@ class Guests(unittest.TestCase):
                 given["inherited"] = {campus: rights}
                 self.assertIsNone(self.network("bridge=vmbr0", {campus: rights}, **given))
                 found = self.network("bridge=office", {campus: rights}, **given)
-                self.assertEqual(found, [f"SDN.Use on {campus}/office"])
+                want = [f"SDN.Use on {campus}/office", waits][: 3 - len(rights)]
+                self.assertEqual(found, want)
         given = {"inherited": {"/sdn": ["SDN.Use"]}}
         found = self.network("bridge=office", {"/sdn": ["SDN.Use"]}, **given)
         self.assertEqual(found, ["SDN.Use on /sdn/zones/not-listed/office"])
@@ -1408,7 +1460,7 @@ class Guests(unittest.TestCase):
         self.assertEqual(found, [f"SDN.Use on {local}/vmbr0"])
         two = {"/sdn/zones/alpha": ["SDN.Audit"], campus: ["SDN.Use"]}
         found = self.network("bridge=office", two, inherited=two)
-        self.assertEqual(found, [f"SDN.Use on {campus}/office"])
+        self.assertEqual(found, [f"SDN.Use on {campus}/office", waits])
         looks = {"inherited": {"/sdn": ["SDN.Audit"]}, **listed}
         self.assertIsNone(self.network("bridge=office", {"/sdn": ["SDN.Audit"]}, **looks))
         broken = {"/nodes/one/network": quenvelt.Refused(500, "broken")}
@@ -1479,7 +1531,7 @@ class Guests(unittest.TestCase):
             ("trunks=7-9", ("7", "8", "9"), None),
         ):
             paths = {f"{bridge}/{tag}": use for tag in tags}
-            found = self.network(f"bridge=vmbr0,{net}", paths)
+            found = self.network(f"bridge=vmbr0,{net}", paths, version="10.0.1")
             self.assertEqual(found, want and [f"SDN.Use on {bridge}/{want}"], net)
         for net, tags, want in (("trunks=7-9", "789", "7-9"), ("tag=5,trunks=7", "57", "5;7")):
             paths = {f"{bridge}/{tag}": use for tag in tags}
@@ -1627,15 +1679,51 @@ class Guests(unittest.TestCase):
         ):
             self.assertEqual(list(quenvelt.left_out(config)), want)
         new = ["VM.Allocate", "VM.PowerMgmt", "VM.Console", "VM.Config.Options"]
-        config = {"mp0": "disks:x,mp=/a"}
+        config = {"mp0": "disks:x,mp=/a", "unprivileged": 1}
         want = "back it up, restore it without mp0 as a new guest and open that"
         self.assertEqual(how(self.copy(["VM.Backup"], config, new=new)), [want])
         both = ["VM.Backup", "VM.Clone"]  # a clone has everything, but only of a stopped one
         self.assertEqual(how(self.copy(both, config, new=new)), [want])
         found = self.copy(both, config, new=new, guest={"status": "stopped"})
         self.assertEqual(how(found), ["clone it as a new guest and open that"])
-        found = self.copy(both, {}, new=new, guest={"status": "stopped"})
+        found = self.copy(both, {"unprivileged": 1}, new=new, guest={"status": "stopped"})
         self.assertEqual(how(found), ["back it up, restore it as a new guest and open that"])
+
+    def test_options_for_a_restore(self):
+        """Newer versions refuse some restores without them, and say so."""
+        new, own = ["VM.Allocate", "VM.PowerMgmt", "VM.Console"], "unprivileged=1"
+        start, end = "back it up, restore it", " as a new guest and open that"
+        for config, version, want in (
+            ({}, "9.3.1", f" with {own}"),
+            ({"unprivileged": 0}, "9.3.1", f" with {own}"),
+            ({"unprivileged": 1}, "9.3.1", ""),
+            ({}, "8.4.1", ""),
+            ({}, "9.0.3", ""),  # nobody knows how old the package is
+            ({"mp0": "disks:x,mp=/a"}, "9.3.1", f" without mp0 and with {own}"),
+        ):
+            config = {"cmode": "shell", **config}
+            found = self.copy(["VM.Backup"], config, new=new, version=version)
+            self.assertEqual(how(found), [start + want + end], (config, version))
+        found = self.copy(["VM.Clone"], {"cmode": "shell"}, new=new, guest={"status": "stopped"})
+        self.assertEqual(how(found), ["clone it" + end])
+        self.assertNotIn("with", how(self.copy(["VM.Backup"], {}, "qemu", new=new))[0])
+        # Over another guest, it has to say that this is meant.
+        other = "allow-identity-mismatch=1"
+        mine = ["VM.Audit", "VM.Backup", "VM.PowerMgmt", "VM.Console"]
+        paths = {**self.PATHS, "/vms/101": mine}
+        for kind, version, want in (
+            ("qemu", "9.3.1", f" with {other}"),
+            ("lxc", "9.3.1", f" with {own} and {other}"),
+            ("qemu", "9.2.32", ""),
+            ("qemu", "8.4.1", ""),
+        ):
+            config = {"cmode": "shell"} if kind == "lxc" else {"ostype": "l26"}
+            listed = {"/cluster/resources": [guest(100, kind), guest(101, kind, status="stopped")],
+                      f"/nodes/one/{kind}/101/config": config}
+            found = self.ways(["VM.Backup"], config, kind, paths=paths, version=version,
+                              stores=[BACKUPS, DISKS], **listed)
+            over = " over guest 101, which is then lost, and open that"
+            self.assertEqual(how(found), [start + want + over], (kind, version))
 
     def test_what_a_restore_over_itself_deletes(self):
         privs = ["VM.Backup", "VM.PowerMgmt", "VM.Console"]
@@ -1756,10 +1844,15 @@ class Guests(unittest.TestCase):
             self.assertIn("Datastore.Allocate on /storage/bk", found[0]["needs"])
         # The settings in the backup count, not those of today.
         folder = {"mp0": "/srv,mp=/srv"}
-        for text, count in (("ostype: unmanaged\n", 0), ("mp0: /srv,mp=/srv\n", 0), ("\n", 1)):
+        other = "if it knows the name of another backup"
+        for text, only in (("ostype: unmanaged\n", other), ("mp0: /srv,mp=/srv\n", other),
+                           ("\n", None)):
             for config in ({}, {"ostype": "unmanaged"}, folder):
                 found = self.copy(mine, config, paths=paths, **listed, **{SAVED: text})
-                self.assertEqual(len(found), count)
+                if only and config:  # nothing says that another one is better
+                    self.assertEqual(found, [])
+                else:
+                    self.assertEqual([step.get("only") for step in found], [only])
         self.assertIn("mp0", found[0]["how"])  # but it loses what is there today
         # No storage for the disk, a clone that is no backup, and a backup on another node only
         self.assertEqual(self.copy(mine, {}, stores=[BACKUPS]), [])
@@ -1775,7 +1868,9 @@ class Guests(unittest.TestCase):
         found = self.copy(privs, both, stores=[DISKS], paths={"/storage/disks": SPACE})
         self.assertTrue(found[0]["how"].endswith("the backup and mp0 and its snapshots"))
         lost = quenvelt.Refused(500, "no such file")
-        self.assertEqual(self.copy([*privs, "VM.Config.Network"], lost), [])
+        found = self.copy([*privs, "VM.Config.Network"], lost)
+        self.assertEqual([step["only"] for step in found], [
+            "if its settings, which could not be read, need no other right"])
 
     def test_an_older_backup_has_settings_of_its_own(self):
         """Somebody may have changed the guest since then."""
@@ -1993,8 +2088,9 @@ class Guests(unittest.TestCase):
         privs = ["VM.Audit", "VM.PowerMgmt", "VM.Console", "VM.Config.Options", "VM.Clone"]
         listed = "/nodes/one/storage/bk/content?backup"
         for kind, right, version, count in (
-            ("qemu", "VM.Allocate", "9.3.1", 1),
-            ("qemu", "VM.Backup", "9.3.1", 0),
+            ("qemu", "VM.Allocate", "10.0.1", 1),
+            ("qemu", "VM.Backup", "10.0.1", 0),
+            ("qemu", "VM.Backup", "9.3.1", 1),
             ("qemu", "VM.Backup", "8.4.1", 1),
             ("lxc", "VM.Allocate", "9.3.1", 0),
         ):
@@ -2012,12 +2108,86 @@ class Guests(unittest.TestCase):
             report = quenvelt.examine(Fake(rights, answers=answers), "bob@pve")
             self.assertEqual(len(report["guests"][0]["ways"]), count, (kind, right, version))
 
+    def test_the_order_in_a_setting(self):
+        """The parts can be in any order, and one of them does not need its name."""
+        def orders(name, *parts):
+            for first in (f"{name}={parts[0]}", parts[0]):
+                yield from map(",".join, itertools.permutations([first, *parts[1:]]))
+
+        copy = {"new": ["VM.Allocate", "VM.PowerMgmt", "VM.Console", "VM.Config.Options"],
+                "guest": {"status": "stopped"}}
+        folder = "disks:base-9-disk-0/vm-100-disk-0"
+        for kind, name, default, parts, clones in (
+            ("qemu", "cpu", "cputype", ("custom-x", "hidden=1", "flags=+aes"), False),
+            ("qemu", "cpu", "cputype", ("host", "hidden=1", "hv-vendor-id=custom"), True),
+            ("qemu", "ide2", "file", ("cdrom", "media=cdrom"), False),
+            ("qemu", "ide2", "file", ("none", "media=cdrom"), True),
+            ("qemu", "scsi1", "file", ("/dev/sdb", "size=8G", "ssd=1"), False),
+            ("qemu", "scsi1", "file", (folder, "size=8G", "ssd=1"), True),
+            ("qemu", "usb0", "host", ("spice", "usb3=1"), True),
+            ("qemu", "usb0", "host", ("1234:5678", "usb3=1"), False),
+            ("qemu", "virtiofs0", "dirid", ("share", "cache=auto"), False),
+            ("qemu", "rng0", "source", ("/dev/hwrng", "max_bytes=1"), False),
+            ("qemu", "rng0", "source", ("/dev/random", "max_bytes=1"), True),
+            ("lxc", "mp0", "volume", ("/srv", "mp=/srv", "ro=1"), False),
+            ("lxc", "mp0", "volume", ("disks:vm-100-disk-1", "mp=/srv", "backup=1"), True),
+        ):
+            for value in orders(default, *parts):
+                config = {"ostype": "l26" if kind == "qemu" else "debian", name: value}
+                found = self.copy(["VM.Clone"], config, kind, **copy)
+                self.assertEqual(len(found), int(clones), value)
+        for value in orders("file", "disks:vm-100-disk-0", "size=8G", "ssd=1"):
+            self.assertEqual(quenvelt.volume_in(value), "disks:vm-100-disk-0")
+        for value in orders("file", "local:iso/x.iso", "media=cdrom", "size=8G"):
+            self.assertTrue(quenvelt.is_cd(value))
+            self.assertTrue(quenvelt.starts_from_cd({"boot": "order=ide2;scsi0", "ide2": value}))
+        for value in orders("file", "disks:vm-100-cloudinit", "media=cdrom"):
+            self.assertTrue(quenvelt.is_cloud_init(value) and not quenvelt.is_cd(value))
+        for value in ("none", "cdrom", "file=none"):  # these do not have to say it
+            self.assertTrue(quenvelt.is_cd(value))
+        for value in orders("enabled", "1", "fstrim_cloned_disks=0", "type=virtio"):
+            self.assertTrue(quenvelt.is_on(value))
+        for value in orders("enabled", "0", "fstrim_cloned_disks=1", "type=virtio"):
+            self.assertFalse(quenvelt.is_on(value))
+        self.assertFalse(quenvelt.is_on("type=virtio"))
+
+    def test_a_way_does_not_hide_one_that_is_as_good(self):
+        """Each of these depends on something else, so the other one may still work."""
+        paths = {"/pool/mine": [ADMIN, "Pool.Allocate", "Pool.Audit"]}
+        mine = ["VM.Audit", "VM.Console", "VM.PowerMgmt", "VM.Allocate"]
+        answers = {"/pools": [{"poolid": "mine"}],
+                   "/pools?mine": [{"poolid": "mine", "members": []}]}
+        found = self.ways(mine, {"ostype": "l26"}, paths=paths, **answers)
+        menu = "if neither its boot menu nor its disk has a password"
+        self.assertEqual([step["only"] for step in found], [menu, "if it is in no other pool"])
+        answers["inherited"] = {"/pool": ["Pool.Audit"]}  # so it knows the pool of the guest
+        found = self.ways(mine, {"ostype": "l26"}, paths=paths, **answers)
+        self.assertEqual([step.get("only") for step in found], [menu, None])
+        found = self.ways([*mine, ADMIN], {"ostype": "l26"}, paths=paths, **answers)
+        self.assertNotIn("pool", " ".join(how(found)))  # there is one that is sure
+
     def test_a_cpu_model_of_the_cluster(self):
         new = ["VM.Allocate", "VM.PowerMgmt", AGENT_RIGHT]
         use = {"/mapping/cpu/fast": ["Mapping.Use"]}
         for cpu in ("custom-fast,flags=+aes", "cputype=custom-fast"):
             config = {"agent": 1, "cpu": cpu}
             self.assertEqual(self.copy(["VM.Clone"], config, "qemu", new=new), [])
+            # The first packages of version 9 do not ask for it.
+            for package, want in (("9.1.14", [None]), ("9.1.15", [])):
+                known = {"/nodes/one/apt/versions": [
+                    {"Package": "qemu-server", "OldVersion": package}]}
+                found = self.copy(["VM.Clone"], config, "qemu", new=new, version="9.1.1",
+                                  paths={"/nodes/one": ["Sys.Audit"]}, **known)
+                self.assertEqual(["older than" in step["only"] or None for step in found], want)
+            found = self.copy(["VM.Clone"], config, "qemu", new=new, version="9.1.1")
+            self.assertIn("with qemu-server older than 9.1.15", found[0]["only"])
+            saved = {**config, "vmstate": "x"}
+            old = {"/nodes/one/qemu/100/snapshot": [{"name": "old", "snaptime": 1}],
+                   "/nodes/one/qemu/100/snapshot/old/config": saved}
+            found = self.copy(["VM.Clone"], {"ostype": "other"}, "qemu", new=new,
+                              version="9.1.1", **old)
+            self.assertEqual(how(found), ["clone its snapshot old as a new guest and open that"])
+            self.assertIn("with qemu-server older than 9.1.15", found[0]["only"])
             found = self.copy(["VM.Clone"], config, "qemu", new=new, paths=use)
             self.assertIn("Mapping.Use on /mapping/cpu/fast", found[0]["needs"])
             for way_in, version in (("VM.Clone", "8.4.1"), ("VM.Backup", "9.3.1")):
@@ -2026,6 +2196,469 @@ class Guests(unittest.TestCase):
                 self.assertEqual(len(found), 1)
         config = {"agent": 1, "cpu": "host,hidden=1"}
         self.assertEqual(len(self.copy(["VM.Clone"], config, "qemu", new=new)), 1)
+
+    def test_a_locked_guest(self):
+        """Nobody but root can change, copy, start or stop it, until somebody unlocks it."""
+        gone, new = "once it is not locked any more (backup)", ["VM.Allocate", "VM.PowerMgmt"]
+        locked = {"guest": {"lock": "backup"}}
+        for privs, config, waits in (
+            (["VM.Console"], {"cmode": "shell"}, False),
+            (["VM.Console", "VM.Config.Options"], {}, True),
+            (["VM.Console", "VM.Config.Options", "VM.PowerMgmt"], {}, True),
+            ([ADMIN], {}, False),
+        ):
+            free = self.ways(privs, config, "lxc")
+            found = self.ways(privs, config, "lxc", **locked)
+            self.assertEqual(how(found), how(free))
+            self.assertEqual([gone in step.get("only", "") for step in found], [waits], privs)
+        # The same goes for every copy, but not for one of a backup that is there already.
+        given = {"new": [*new, "VM.Console"]}
+        shell = {"cmode": "shell", "unprivileged": 1}
+        for privs, more in (
+            (["VM.Backup"], {}),
+            (["VM.Clone"], {"guest": {"status": "stopped"}}),
+            (["VM.Clone", "VM.PowerMgmt"], {}),
+            (["VM.Clone", "VM.Snapshot"], {}),
+            (["VM.Clone"], {}),
+            ([], {"paths": {"/": ["Sys.Modify"], "/storage/bk": WHOLE_STORAGE}}),
+        ):
+            free = self.copy(privs, shell, **given, **more)
+            more = {**more, "guest": {**more.get("guest", {}), "lock": "backup"}}
+            found = self.copy(privs, shell, **given, **more)
+            self.assertEqual(how(found), how(free))
+            self.assertTrue(found)
+            for step in found:
+                self.assertIn(gone, step["only"], privs)
+        listed = {"/nodes/one/storage/bk/content?backup": [
+            {**backup(100, 1), "subtype": "lxc", "volid": "bk:backup/vzdump-lxc-100-x.tar"}]}
+        text = "unprivileged: 1\ncmode: shell\n"
+        paths = {"/storage/bk": WHOLE_STORAGE}
+        found = self.copy([], shell, **given, **locked, paths=paths, **listed, **{SAVED: text})
+        self.assertEqual(how(found), ["restore its backup as a new guest and open that"])
+        self.assertNotIn("only", found[0])
+        # Over itself, with another password, or in another cluster
+        for privs, config, kind in (
+            (["VM.Backup", "VM.PowerMgmt", "VM.Console"], {}, "lxc"),
+            (["VM.Migrate", "VM.Audit", "VM.Config.Disk"], {}, "qemu"),
+        ):
+            found = self.copy(privs, config, kind, **locked)
+            self.assertEqual([gone in step["only"] for step in found], [True], kind)
+        # Its disk in another guest, or in a new one, after it stopped this one
+        store = {"/storage/disks": WHOLE_STORAGE}
+        for status, lock, waits in (("running", "backup", True), ("running", "mounted", False),
+                                    ("stopped", "backup", False)):
+            found = self.ways(
+                ["VM.PowerMgmt"], {"rootfs": "disks:vm-100-disk-0"}, "lxc", stores=[DISKS],
+                paths={**store, "/vms/101": ["VM.Audit", "VM.Console", "VM.Config.Disk"]},
+                **{"/cluster/resources": [
+                    guest(100, "lxc", status=status, lock=lock), guest(101, "lxc")],
+                   "/nodes/one/lxc/101/config": {"cmode": "shell"}})
+            self.assertIn("attach its disk to guest 101", found[0]["how"])
+            self.assertEqual("locked" in found[0]["only"], waits)
+        # It is enough to start one that is suspended.
+        off = {"status": "stopped", "lock": "suspended"}
+        root = {"ostype": "l26"}
+        found = self.ways(["VM.Console", "VM.PowerMgmt"], root, guest=off)
+        self.assertNotIn("suspended", str(found))
+        found = self.ways(["VM.PowerMgmt", AGENT_RIGHT, "VM.Config.Options"], root, guest=off)
+        self.assertIn("once somebody resumes it, as it is suspended", found[0]["only"])
+        for lock, count in (("mounted", 0), ("rollback", 1)):
+            off = {"status": "stopped", "lock": lock}
+            found = self.ways(["VM.Console", "VM.PowerMgmt"], {"cmode": "shell"}, "lxc", guest=off)
+            self.assertEqual(str(found).count("locked"), count)
+
+    def test_another_guest_that_is_locked(self):
+        """Nothing can be restored over it, and it gets no other disk."""
+        other = ["VM.Audit", "VM.Backup", "VM.PowerMgmt", "VM.Console", "VM.Config.Disk"]
+        shell, waits = {"cmode": "shell"}, "once guest 101 is not locked any more"
+        for lock in ({}, {"lock": "snapshot"}):
+            listed = {
+                "/cluster/resources": [
+                    guest(100, "lxc", status="stopped"), guest(101, "lxc", **lock)],
+                "/nodes/one/lxc/101/config": shell,
+            }
+            found = self.ways(["VM.Backup"], shell, "lxc", stores=[BACKUPS, DISKS],
+                              paths={**self.PATHS, "/vms/101": other}, **listed)
+            self.assertIn("over guest 101", found[0]["how"])
+            self.assertEqual(found[0].get("only"), waits if lock else None)
+            disk = {"rootfs": "disks:vm-100-disk-0"}
+            paths = {"/vms/101": other, "/storage/disks": WHOLE_STORAGE}
+            found = self.ways([], disk, "lxc", stores=[DISKS], paths=paths, **listed)
+            self.assertIn("to guest 101", found[0]["how"])
+            self.assertEqual(waits in found[0]["only"], bool(lock))
+
+    def test_storages_that_take_no_new_disk(self):
+        """They only show the disks of another server."""
+        new = ["VM.Allocate", "VM.PowerMgmt", AGENT_RIGHT]
+        for kind, count in (("dir", 1), ("lvm", 1), ("iscsi", 0), ("iscsidirect", 0),
+                            ("nvmeof", 0)):
+            stores = [BACKUPS, {**DISKS, "type": kind, "content": "images"}]
+            found = self.copy(["VM.Backup"], {"agent": 1}, "qemu", new=new, stores=stores)
+            self.assertEqual(len(found), count, kind)
+        # The server of VMware has disk images, but takes none.
+        mine = ["VM.Allocate", "VM.PowerMgmt", "VM.Config.Disk"]
+        for kind, want in (("nfs", 3), ("esxi", 1)):
+            store = {"storage": "up", "type": kind, "content": "import"}
+            storages = {
+                "up": {**store, "content": {"import"}, "nodes": {"one"},
+                       "rights": {"Datastore.AllocateTemplate", "Datastore.AllocateSpace"}},
+                "disks": {**DISKS, "content": {"images"}, "nodes": {"one"}, "rights": set(SPACE)},
+            }
+            found = quenvelt.image_for(storages, "one")
+            self.assertEqual(len(found or [mine]), want)
+
+    def test_a_network_that_is_about_to_change(self):
+        """Newer packages ask for the zone where it is now and for the one where it will be."""
+        green, blue = "/sdn/zones/green/net", "/sdn/zones/blue/net"
+        local = "/sdn/zones/localnetwork/net"
+        old = "with libpve-guest-common-perl older than 6.0.16"
+
+        def needs(paths, soon="green", now="blue", version="9.3.1", hides=(), **more):
+            lists = {"/cluster/sdn/vnets": [{"vnet": "net", "zone": soon}] if soon else [],
+                     "/cluster/sdn/vnets?running": [{"vnet": "net", "zone": now}] if now else [],
+                     "/nodes/one/network": [
+                         {"iface": "net", "type": "vnet" if now else "bridge", "zone": now}]}
+            if not now:
+                del lists["/nodes/one/network"][0]["zone"]
+            rights = {path: ["SDN.Audit"] for path in (green, blue, local) if path not in hides}
+            for path in paths:
+                rights[path] = [*rights.get(path, ()), "SDN.Use"]
+            return self.network("bridge=net", rights, version=version, **{**lists, **more})
+
+        both = [f"SDN.Use on {green}", f"SDN.Use on {blue}"]
+        self.assertEqual(needs([green, blue]), both)
+        self.assertEqual(needs([green, blue], version="10.0.1"), both)
+        self.assertEqual(needs([green]), [f"SDN.Use on {green}", old])
+        self.assertIsNone(needs([green], version="10.0.1"))
+        self.assertIsNone(needs([blue]))
+        self.assertEqual(needs([green], version="8.4.1"), [f"SDN.Use on {green}"])
+        self.assertEqual(needs([green], now="green", version="10.0.1"), [f"SDN.Use on {green}"])
+        # Before the first time, and after the last one, the name is that of a bridge.
+        gone = ("if the network net is about to be deleted, and not moved to a zone that it may "
+                "not list")
+        bridge = "if net is a bridge of the node and not a network of a zone"
+        for soon, now, more in (("green", None, [bridge]), (None, "green", [gone])):
+            given = {"soon": soon, "now": now, "version": "10.0.1"}
+            self.assertEqual(sorted(needs([green, local], **given)),
+                             [f"SDN.Use on {green}", f"SDN.Use on {local}", *more])
+            for path in (green, local):
+                self.assertIsNone(needs([path], **given))
+        # The lists leave out the zones that it may not list.
+        given = {"version": "10.0.1", "hides": [blue]}
+        self.assertIsNone(needs([green], **given))
+        self.assertEqual(needs([green, local], **given),
+                         [f"SDN.Use on {green}", f"SDN.Use on {local}", bridge])
+        self.assertEqual(needs([green, blue], **given), both)  # the list of the node has it
+        self.assertEqual(needs([green, blue], **{**given, "version": "8.4.1"}), both[:1])
+        given["hides"] = [green]
+        self.assertIsNone(needs([blue], **given))
+        self.assertEqual(needs([local, blue], **given),
+                         [f"SDN.Use on {local}", f"SDN.Use on {blue}", gone])
+        given["version"] = "8.4.1"
+        self.assertEqual(needs([local], **given), [f"SDN.Use on {local}", gone])
+        # It may use both, but list none.
+        given = {"version": "10.0.1", "hides": [green, blue]}
+        waits = "if no change of the network net waits to be applied"
+        self.assertEqual(needs([blue], **given), [f"SDN.Use on {blue}", waits])
+
+    def test_a_list_of_networks_that_fails(self):
+        """An error is not an empty list. Nobody knows then where a network is or will be."""
+        green, blue, local = (
+            f"/sdn/zones/{zone}/net" for zone in ("green", "blue", "localnetwork"))
+        config = {"cmode": "shell", "net0": "name=eth0,bridge=net", "rootfs": "disks:x"}
+        roles = {"Use": ["SDN.Use"], "Look": ["SDN.Audit"], "New": self.NEW, "Disks": SPACE,
+                 "Both": ["SDN.Use", "SDN.Audit"], "Sees": ["Sys.Audit"],
+                 "Clone": ["VM.Audit", "VM.Clone"]}
+        waits = "if no change of the network net waits to be applied"
+        here = {"bridge": {"iface": "net", "type": "bridge"},
+                "vnet": {"iface": "net", "type": "vnet", "zone": "blue"}}
+
+        def look(*more, soon="green", now="blue", kind="bridge", version="10.0.1"):
+            acl = [("New", "/vms"), ("Clone", "/vms/100"), ("Disks", "/storage/disks"),
+                   ("Sees", "/access"), ("Look", "/sdn/zones"), *more]
+            nets = {"/cluster/sdn/vnets": soon, "/cluster/sdn/vnets?running": now}
+            acl = [entry("bob@pve", role, path) for role, path in acl]
+            report = Cluster("bob@pve", acl, roles, **{
+                **{url: [{"vnet": "net", "zone": zone}] if isinstance(zone, str) else zone
+                   for url, zone in nets.items()},
+                "/version": {"version": version},
+                "/nodes/one/network": [here[kind]] if kind else [],
+                "/nodes/one/storage": [DISKS],
+                "/cluster/resources": [guest(100, "lxc", status="stopped")],
+                "/nodes/one/lxc/100/config": config,
+            }).examine()
+            ways = report["guests"][0]["ways"]
+            self.assertLess(len(ways), 2)
+            for step in ways:
+                self.assertIn("clone it", step["how"])
+            notes = [note for note in report["notes"] if "networks of the zones" in note]
+            return [step.get("only") for step in ways], notes
+
+        zones = [("Both", path) for path in (green, blue, local)]
+        for kind in here:
+            self.assertEqual(look(*zones, kind=kind), ([None], []))
+            self.assertEqual(look(*zones, soon=[], now=[], kind="bridge"), ([None], []))
+            for error in (quenvelt.Refused(500, "broken"), quenvelt.Refused(502, "broken"),
+                          quenvelt.Refused(403, "no")):
+                note = [f"the networks of the zones could not be read: {error}"]
+                # The one that could be read is still needed.
+                self.assertEqual(look(("Both", local), now=error, kind=kind)[0], [])
+                self.assertEqual(look(("Both", local), soon=error, kind=kind)[0], [])
+                for given in ({"now": error}, {"soon": error}, {"now": error, "soon": error}):
+                    for some in (zones, zones[:2], zones[1:]):
+                        found, notes = look(*some, kind=kind, **given)
+                        self.assertEqual(notes, note)
+                        for only in found:
+                            self.assertTrue(only)
+                    found, _ = look(*zones, kind=kind, **given)
+                    self.assertEqual(len(found), 1)
+        # Version 8 without the package for zones has no such list, and no such networks.
+        none = quenvelt.Refused(501, "Method 'GET /cluster/sdn/vnets' not implemented")
+        self.assertEqual(look(("Both", local), soon=none, now=none, version="8.4.1"), ([None], []))
+        # That version only goes by the first list.
+        lost = quenvelt.Refused(500, "broken")
+        self.assertEqual(look(("Both", green), now=lost, version="8.4.1")[0], [None])
+        self.assertEqual(look(("Both", blue), soon=lost, version="8.4.1")[0], [waits])
+
+    def test_a_network_that_only_a_permission_names(self):
+        """The guest can still have it in its settings after somebody deleted it."""
+        path = "/sdn/zones/campus/office"
+        for kind, only in ((None, "if the network office is still there"),
+                           ("vnet", "if no change of the network office waits to be applied")):
+            net = {"iface": "office", "type": kind, "zone": "campus"}
+            found = self.network("bridge=office", {path: ["SDN.Use"]},
+                                 **{"/nodes/one/network": [net] if kind else []})
+            self.assertEqual(found, [f"SDN.Use on {path}", only])
+
+    def test_a_server_that_does_not_say_if_a_number_is_free(self):
+        """Then nobody knows if a guest is there that only a permission names."""
+        rights = {"/vms/300": [ADMIN], "/vms/100": []}
+        taken = quenvelt.Refused(400, "x", "VM 300 already exists")
+        for answer, only, count in ((taken, None, 0), (quenvelt.Refused(502, "Bad Gateway"),
+                                                       "if the guest 300 is still there", 1)):
+            report = self.examine(rights, {}, **{"/cluster/nextid": answer})
+            found = [entry for entry in report["guests"] if entry["id"] == 300]
+            self.assertEqual([step.get("only") for step in found[0]["ways"]], [only])
+            self.assertEqual(len([n for n in report["notes"] if "Bad Gateway" in n]), count)
+
+    def test_pools_that_could_not_be_read(self):
+        """A permission can be left over from a pool, and no list says so then."""
+        rights = {"/pool/lab": ["Pool.Allocate", "Pool.Audit", "VM.Allocate", ADMIN]}
+        for error, only, count in ((quenvelt.Refused(500, "broken"), True, 1),
+                                   (quenvelt.Refused(403, "no"), False, 0)):
+            report = self.examine({**rights, "/vms/100": ["VM.Allocate"]}, {}, **{"/pools": error})
+            found = report["guests"][0]["ways"]
+            self.assertEqual(len(found), 1)
+            self.assertIn("into the pool lab", found[0]["how"])
+            self.assertEqual("if the pool lab is still there" in found[0].get("only", ""), only)
+            # The same with a backup that goes back over the guest, into the pool
+            rights = {"/pool/lab": ["VM.Allocate", "Pool.Audit", ADMIN], "/vms/100": ["VM.Backup"]}
+            found = self.copy(["VM.Backup"], {}, "qemu", version="8.4.1", paths=rights,
+                              guest={"status": "stopped"}, **{"/pools": error})
+            self.assertTrue(found)
+            for step in found:
+                self.assertIn("in the pool lab", step["how"])
+                self.assertEqual("if the pool lab is still there" in step.get("only", ""), only)
+            self.assertEqual(len([n for n in report["notes"] if "the pools could not" in n]), count)
+
+    def test_a_bridge_with_the_name_of_a_network(self):
+        """The server goes by the networks of the cluster, also if their zone is on other nodes."""
+        green, local = "/sdn/zones/green/net", "/sdn/zones/localnetwork/net"
+        bridge = "if net is a bridge of the node and not a network of a zone"
+        config = {"cmode": "shell", "net0": "name=eth0,bridge=net", "rootfs": "disks:x"}
+        net = {"iface": "net", "type": "bridge"}
+        roles = {"Net": ["SDN.Use", "SDN.Audit"], "Use": ["SDN.Use"], "Look": ["SDN.Audit"],
+                 "Allot": ["SDN.Allocate"], "New": self.NEW, "Disks": SPACE, "All": [ADMIN],
+                 "Clone": ["VM.Audit", "VM.Clone"], "Sees": ["Sys.Audit"]}
+
+        def only(*more, sees=True, one=True, two=False, soon="green", now=None, pools=None):
+            acl = [("New", "/vms"), ("Clone", "/vms/100"), ("Disks", "/storage/disks"),
+                   ("Net", green), ("Use", local), *[("Sees", "/access")] * sees, *more]
+            nets = {"/cluster/sdn/vnets": soon, "/cluster/sdn/vnets?running": now}
+            ways = Cluster(
+                "bob@pve", [entry("bob@pve", role, path) for role, path in acl], roles,
+                pools=pools, **{
+                    **{url: [{"vnet": "net", "zone": zone}] if zone else []
+                       for url, zone in nets.items()},
+                    "/nodes": [{"node": "one"}, {"node": "two"}],
+                    "/version": {"version": "10.0.1"},
+                    "/nodes/one/network": [net] * one, "/nodes/two/network": [net] * two,
+                    "/nodes/one/storage": [DISKS], "/nodes/two/storage": [],
+                    "/cluster/resources": [guest(100, "lxc", status="stopped")],
+                    "/nodes/one/lxc/100/config": config,
+                },
+            ).examine()["guests"][0]["ways"]
+            self.assertEqual(how(ways), ["clone it as a new guest and open that"])
+            self.assertIn(f"SDN.Use on {local}", ways[0]["needs"])
+            return ways[0].get("only")
+
+        for one, two in ((True, False), (True, True), (False, True), (False, False)):
+            nodes = {"one": one, "two": two}
+            self.assertEqual(only(**nodes), bridge)
+            # Whoever may look at all of them knows that there is no such network.
+            for role in ("Look", "Allot"):
+                self.assertEqual(only((role, "/sdn/zones"), **nodes), None if one else bridge)
+                # But only the list of all permissions shows if there is no exception.
+                self.assertEqual(only((role, "/sdn/zones"), sees=False, **nodes), bridge)
+        every = ("Look", "/sdn/zones")
+        self.assertEqual(only(("Use", "/sdn/zones")), bridge)
+        for role, want in (("Use", bridge), ("NoAccess", bridge), ("Look", None)):
+            self.assertEqual(only(every, (role, "/sdn/zones/blue")), want)
+            self.assertEqual(only(every, (role, "/sdn/zones/blue/net")), want)
+            self.assertIsNone(only(every, (role, "/sdn/zones/blue/other")))
+        # A pool can have networks too.
+        for role, want in (("NoAccess", bridge), ("Look", None)):
+            self.assertEqual(only(every, (role, "/pool/lab"), ("Use", "/pool"),
+                                  pools={"lab": []}), want)
+        # The same for one that is about to go
+        self.assertIn("is about to be deleted", only(soon=None, now="green"))
+        self.assertIn("is about to be deleted",
+                      only(every, ("NoAccess", "/sdn/zones/blue"), soon=None, now="green"))
+        self.assertIsNone(only(every, soon=None, now="green"))
+
+    def test_another_network_that_is_not_there_yet(self):
+        """A copy cannot use it before somebody applies the change."""
+        config = {"cmode": "shell", "unprivileged": 1, "net0": "name=eth0,bridge=other"}
+        new = [*self.NEW, "VM.Config.Network"]
+        path, local = "/sdn/zones/green/net", "/sdn/zones/localnetwork/net"
+        lists = {"/cluster/sdn/vnets": [{"vnet": "net", "zone": "green"}],
+                 "/cluster/sdn/vnets?running": []}
+        for listed, count in (([], 0), ([{"iface": "net", "type": "bridge"}], 1)):
+            found = self.copy(["VM.Backup"], config, new=new, version="8.4.1",
+                              paths={path: ["SDN.Use", "SDN.Audit"], local: ["SDN.Audit"]},
+                              **lists, **{"/nodes/one/network": listed})
+            self.assertEqual(len(found), count)
+        self.assertIn(f"SDN.Use on {path}", found[0]["needs"])
+
+    def test_a_clone_on_another_node(self):
+        """The server can put it there if the disks are in a storage that both nodes have."""
+        shared = {**DISKS, "shared": 1}
+        two = {"/nodes": [{"node": "one"}, {"node": "two"}], "/nodes/two/network": []}
+        new = ["VM.Allocate", "VM.PowerMgmt", AGENT_RIGHT]
+        want = "clone it to node two as a new guest and open that"
+        card = {"agent": 1, "scsi0": "disks:vm-100-disk-0", "hostpci0": "mapping=gpu"}
+        use = {"/mapping/pci/gpu": ["Mapping.Use"]}
+        maps = [{"id": "gpu", "map": ["node=two,path=01:00"]}]
+        far = {**two, "/cluster/mapping/pci": maps}
+
+        def clone(config=card, stores=(shared,), others=(shared,), kind="qemu", **more):
+            given = {**far, "/nodes/two/storage": list(others), "guest": {"status": "stopped"}}
+            found = self.copy(["VM.Clone"], config, kind, new=new, stores=stores, paths=use,
+                              **{**given, **more})
+            return how(found)
+
+        self.assertEqual(clone(), [want])
+        self.assertEqual(clone(stores=[DISKS], others=[DISKS]), [])
+        self.assertEqual(clone(others=[]), [])
+        self.assertEqual(clone(stores=[]), [])  # the clone starts from the node with the guest
+        # Every disk counts, also those of the firmware and a CD, but not one that is not used.
+        files = {"storage": "files", "type": "dir", "content": "iso"}
+        for name, volume, count in (
+            ("scsi1", "files:100/vm-100-disk-1.raw", 0),
+            ("efidisk0", "files:100/vm-100-disk-1.raw", 0),
+            ("tpmstate0", "files:100/vm-100-disk-1.raw", 0),
+            ("ide2", "files:iso/x.iso,media=cdrom", 0),
+            ("ide2", "none,media=cdrom", 1),
+            ("ide2", "hidden:iso/x.iso,media=cdrom", 0),
+            ("unused0", "files:100/vm-100-disk-1.raw", 1),
+        ):
+            found = clone({**card, name: volume}, stores=[shared, files], others=[shared, files],
+                          **{"/nodes/two/storage/files/content?iso": []})
+            self.assertEqual(len(found), count, (name, volume))
+        # Of a container, only the storage for the new disks counts. The older node cannot give it
+        # another start command.
+        new[2:] = ["VM.Config.Options"]
+        root = {"rootfs": "own:subvol-100-disk-0"}
+        old = {"version": "8.4.1", "/nodes/two/version": {"version": "9.3.1"}}
+        self.assertEqual(clone(root, kind="lxc", **old), [want])
+        self.assertEqual(clone(root, kind="lxc", stores=[DISKS], others=[DISKS], **old), [])
+        self.assertEqual(clone(root, kind="lxc", stores=[], **old), [])
+        # A snapshot has disks of its own.
+        saved = {"/nodes/one/qemu/100/snapshot": [{"name": "old", "snaptime": 1}],
+                 "/nodes/one/qemu/100/snapshot/old/config": card}
+        new[2:] = [AGENT_RIGHT]
+        self.assertEqual(clone({"scsi0": "disks:x"}, **saved),
+                         ["clone its snapshot old to node two as a new guest and open that"])
+        saved["/nodes/one/qemu/100/snapshot/old/config"] = {**card, "scsi1": "files:x"}
+        self.assertEqual(clone({"scsi0": "disks:x"}, **saved), [])
+
+    def test_a_guest_whose_settings_cannot_be_read(self):
+        """The rest of the report is still there, whatever the account may do with this one."""
+        every = ["VM.Clone", "VM.Backup", "VM.PowerMgmt", "VM.Console", "VM.Config.Disk",
+                 "VM.Config.Options", "VM.Snapshot", "VM.Migrate", "VM.Allocate", AGENT_RIGHT]
+        two = {"/nodes": [{"node": "one"}, {"node": "two"}], "/nodes/two/network": [],
+               "/nodes/two/storage": [DISKS]}
+        for error in (quenvelt.Refused(500, "broken"), quenvelt.NoAnswer("timed out")):
+            for kind in ("qemu", "lxc"):
+                for privs in (*([right] for right in every), every, []):
+                    for new in ([], every):
+                        report = self.examine(
+                            {**self.PATHS, "/vms/100": privs}, error, kind, new=new,
+                            stores=[BACKUPS, DISKS], **two)
+                        self.assertIn(quenvelt.UNSEEN, str(report["guests"][0]["unknown"]))
+
+    def test_a_clone_on_an_older_node(self):
+        """A newer version puts none on a node that would lose the number of the guest."""
+        shared = {**DISKS, "shared": 1}
+        new = ["VM.Allocate", "VM.PowerMgmt", AGENT_RIGHT, "VM.Monitor"]
+        card = {"agent": 1, "scsi0": "disks:vm-100-disk-0", "hostpci0": "mapping=gpu"}
+        maps = [{"id": "gpu", "map": ["node=two,path=01:00"]}]
+        for one, two, count in (("9.3.1", "9.3.1", 1), ("9.3.1", "9.2.1", 0),
+                                ("8.4.1", "8.4.1", 1), ("8.4.1", "9.3.1", 1),
+                                ("9.3.1", "8.4.1", 0), ("9.2.1", "9.2.1", 0)):
+            far = {"/nodes": [{"node": "one"}, {"node": "two"}], "/nodes/two/network": [],
+                   "/cluster/mapping/pci": maps,
+                   "/nodes/one/version": {"version": one}, "/nodes/two/version": {"version": two},
+                   "/nodes/two/storage": [shared]}
+            found = self.copy(["VM.Clone"], card, "qemu", new=new, stores=[shared], version=one,
+                              paths={"/mapping/pci/gpu": ["Mapping.Use"]},
+                              guest={"status": "stopped"}, **far)
+            self.assertEqual(len(found), count, (one, two))
+
+    def test_what_early_packages_of_version_9_allow(self):
+        """Like version 8, they start a restored guest without the right to do so."""
+        for kind, package, other in (("qemu", "qemu-server", "9.1.9"),
+                                     ("lxc", "pve-container", "6.1.11")):
+            shell = {"cmode": "shell", "unprivileged": 1} if kind == "lxc" else {"ostype": "l26"}
+            limit = {"qemu": "9.1.10", "lxc": "6.1.12"}[kind]
+            for number, only, count in ((other, None, 1), (limit, None, 0),
+                                        (None, f"with {package} older than {limit}", 1)):
+                listed = [{"Package": package, "OldVersion": number}] if number else []
+                more = {"/nodes/one/apt/versions": listed}
+                right = "VM.Console" if kind == "lxc" else AGENT_RIGHT
+                config = shell if kind == "lxc" else {"agent": 1}
+                found = self.copy(["VM.Backup"], config, kind, new=["VM.Allocate", right],
+                                  version="9.1.1", paths={"/nodes/one": ["Sys.Audit"]}, **more)
+                self.assertEqual(len(found), count, (kind, number))
+                if found:
+                    self.assertEqual(only or "", "with" in str(found[0].get("only")) and only or "")
+                    self.assertEqual("older than" in str(found), bool(only))
+                    self.assertNotIn("PowerMgmt", str(found[0]["needs"]))
+                # With the right, it does not matter.
+                found = self.copy(["VM.Backup"], config, kind,
+                                  new=["VM.Allocate", right, "VM.PowerMgmt"], version="9.1.1",
+                                  paths={"/nodes/one": ["Sys.Audit"]}, **more)
+                self.assertNotIn("older than", str(found))
+
+    def test_a_number_that_the_cluster_forbids(self):
+        """It can have limits for the numbers of new guests, or use none of them twice."""
+        shell = {"cmode": "shell", "unprivileged": 1}
+        new = ["VM.Allocate", "VM.PowerMgmt", "VM.Console"]
+        for body in ("guest ID 300 was used before",
+                     "guest ID 300 is below the lower boundary 1000 of the next-id range"):
+            no = quenvelt.Refused(400, "Parameter verification failed", body)
+            for more in ([], ["VM.Audit"]):
+                paths = {**self.PATHS, "/vms/300": [*new, *more]}
+                given = {"stores": [BACKUPS, DISKS], "/cluster/nextid?300": no}
+                report = self.examine({**paths, "/vms/100": ["VM.Backup"]}, shell, "lxc", **given)
+                self.assertEqual(report["guests"][0]["ways"], [])
+                self.assertNotIn("300", str(report))
+                # Another number with the same rights may be allowed.
+                paths["/vms/400"] = [*new, *more]
+                given["/cluster/nextid?400"] = "400"
+                report = self.examine({**paths, "/vms/100": ["VM.Backup"]}, shell, "lxc", **given)
+                self.assertEqual(how(report["guests"][0]["ways"]),
+                                 ["back it up, restore it as the new guest 400 and open that"])
 
     def test_a_clone_needs_more(self):
         """The storage for its memory, and the CD drive of the node."""
@@ -2041,6 +2674,8 @@ class Guests(unittest.TestCase):
             found = self.copy(["VM.Clone"], config, "qemu", new=new, paths={path: [right]})
             self.assertIn(f"{right} on {path}", found[0]["needs"])
             self.assertEqual(len(self.copy(["VM.Backup"], config, "qemu", new=new)), 1)
+        for text in ({"name": "cdrom"}, {"description": "cdrom,media=cdrom"}):  # no drive at all
+            self.assertEqual(len(self.copy(["VM.Clone"], {"agent": 1, **text}, "qemu", new=new)), 1)
 
     def test_clone_a_container(self):
         new = ["VM.Allocate", "VM.PowerMgmt", "VM.Console"]
@@ -2434,6 +3069,32 @@ class Guests(unittest.TestCase):
         report = self.examine(paths, {}, stores=[BACKUPS, DISKS], **{listed: backups})
         self.assertIn("Datastore.Allocate on /storage/bk", report["guests"][1]["ways"][0]["needs"])
 
+    def test_a_copy_with_the_only_number_that_it_may_use(self):
+        new = ["VM.Allocate", "VM.PowerMgmt", "VM.Console", "VM.Config.Network"]
+        paths = {"/vms/100": ["VM.Backup"], "/vms/300": new, "/storage/bk": SPACE,
+                 "/storage/disks": SPACE}
+        given = {"stores": [BACKUPS, DISKS], "/nodes/one/storage/bk/content?backup": []}
+        config = {"ostype": "other", "scsi0": "x:vm-100-disk-0"}
+        for version in ("8.4.1", "9.3.1"):
+            given["/version"] = {"version": version}
+            report = self.examine(paths, config, **given, **{"/cluster/nextid": "300"})
+            ways = report["guests"][0]["ways"]
+            self.assertEqual(how(ways), ["back it up, restore it as the new guest 300 and open "
+                                         "that"])
+            self.assertTrue(ways[0]["needs"][-1].endswith("on the new guest 300"))
+            # The same goes for the backup of the guest that had this number.
+            notes = [note for note in report["notes"] if "knows the name of the backup" in note]
+            self.assertEqual(len(notes), 1)
+            self.assertIn("restore it as the new guest 300 and open it", notes[0])
+            self.assertTrue(notes[0].endswith("This works for guests that were deleted"))
+            for rights in (new[1:], [*new, "VM.Backup"]):  # it would see that backup
+                report = self.examine({**paths, "/vms/300": rights}, config, **given,
+                                      **{"/cluster/nextid": "300"})
+                self.assertNotIn("knows the name of the backup", str(report["notes"]))
+            taken = quenvelt.Refused(400, "x", "VM 300 already exists")
+            report = self.examine(paths, config, **given, **{"/cluster/nextid": taken})
+            self.assertEqual(report["guests"][0]["ways"], [])
+
     def test_a_backup_of_somebody_else_over_its_own_guest(self):
         listed = "/nodes/one/storage/bk/content?backup"
         backups = [{"volid": "bk:backup/vzdump-qemu-300-x.vma", "vmid": 300, "subtype": "qemu"}]
@@ -2443,8 +3104,10 @@ class Guests(unittest.TestCase):
         given = {"stores": [BACKUPS, DISKS], listed: backups, SAVED: saved}
         found = self.examine(paths, {}, **given)["guests"][1]["ways"]
         self.assertEqual(found[0]["needs"][0], "Datastore.Allocate on /storage/bk")
-        want = "restore its backup over guest 100, which is then lost, and open that"
-        self.assertEqual(how(found), [want])
+        want = "over guest 100, which is then lost, and open that"
+        self.assertEqual(
+            how(found), [f"restore its backup with allow-identity-mismatch=1 {want}"]
+        )
         self.assertEqual(
             found[0]["needs"][-1],
             "VM.Allocate, VM.PowerMgmt, VM.Config.Network, VM.Console on guest 100",
@@ -2518,7 +3181,7 @@ class Guests(unittest.TestCase):
                                  "back it up, restore it over itself and open that")
             for number in numbers:  # but this is not possible here
                 answers[f"/nodes/one/qemu/{number}/config"] = {**config, "protection": number == 9}
-            with mock.patch.object(quenvelt.Guests, "start_ways", lambda *_: []):
+            with mock.patch.object(quenvelt.Guests, "itself_ways", lambda *_: []):
                 report = quenvelt.examine(Fake(mine, {"/vms": privs}, answers=answers), "bob@pve")
             found = [how(entry["ways"])[-1] for entry in report["guests"]]
             self.assertIn("over guest 101", found[0])
@@ -2551,8 +3214,15 @@ class Guests(unittest.TestCase):
         self.assertEqual(ways(*mine, guest={"status": "running"}), [])
         self.assertEqual(ways(*mine, config={"cmode": "shell", "protection": 1}), [])
         self.assertEqual(ways(*mine, stores=[BACKUPS]), [])
-        self.assertEqual(ways(*mine, stores=[DISKS]), [])
         self.assertEqual(ways(*mine, guest={"status": "stopped", "template": 1}), [])
+        # Nobody asks for a right on a backup that is already there, or for more than one of two.
+        for right in ("VM.Backup", "VM.Allocate"):
+            found = ways(right, "VM.Console", stores=[DISKS])
+            self.assertEqual([(step["how"], step["only"]) for step in found], [
+                ("restore its backup over itself, which deletes everything newer than the backup, "
+                 "and open that", "if it knows the name of a backup")])
+            self.assertEqual(found[0]["needs"], [
+                right, "Datastore.AllocateSpace on /storage/disks", "VM.Console on it"])
         # Its network counts, and what the backup leaves out is lost.
         net = {"cmode": "shell", "net0": "name=eth0,bridge=vmbr0"}
         self.assertEqual(ways(*mine, config=net), [])
@@ -2566,11 +3236,62 @@ class Guests(unittest.TestCase):
         self.assertEqual(found[0]["only"], "if the agent runs in the guest and allows it")
         self.assertEqual(ways("VM.Backup", "VM.Monitor", config={"agent": 0}, kind="qemu"), [])
 
+    def test_a_restore_brings_back_old_settings(self):
+        """The guest is restored over itself, and then has the settings in the backup."""
+        listed = {"/nodes/one/storage/bk/content?backup": [backup(100, 1)]}
+        paths = {"/storage/bk": WHOLE_STORAGE, "/storage/disks": SPACE}
+        want = ("restore its backup over itself, which deletes everything newer than the backup, "
+                "and open that")
+
+        def ways(*mine, saved="agent: 1\n", now=None, status="running", version="9.3.1", **more):
+            given = {"stores": [BACKUPS, DISKS], "paths": paths, **listed, **more, SAVED: saved}
+            found = self.ways(mine, now or {"agent": 0}, version=version,
+                              guest={"status": status}, **given)
+            return [step for step in found if "over itself" in step["how"]]
+
+        for version, agent in (("9.3.1", AGENT_RIGHT), ("8.4.1", "VM.Monitor")):
+            for status in ("running", "stopped"):
+                for right in ("VM.Backup", "VM.Allocate"):
+                    given = {"version": version, "status": status}
+                    found = ways(right, "VM.PowerMgmt", agent, **given)
+                    self.assertEqual(how(found), [want])
+                    self.assertIn(right, found[0]["needs"])
+                    starts = version < "9" and status == "stopped"  # the restore does that
+                    self.assertEqual("VM.PowerMgmt" in str(found[0]["needs"]), not starts)
+                    self.assertNotIn("somebody", found[0]["only"])
+                    given["saved"] = "agent: 0\n"
+                    self.assertEqual(ways(right, "VM.PowerMgmt", agent, **given), [])
+                    given["saved"] = "agent: 1\n"
+                    self.assertEqual(ways(right, "VM.PowerMgmt", **given), [])
+                self.assertEqual(ways("VM.PowerMgmt", agent, version=version, status=status), [])
+                locked = {"agent": 0, "protection": 1}
+                self.assertEqual(ways("VM.Backup", "VM.PowerMgmt", agent, now=locked,
+                                      version=version, status=status), [])
+            # Without the right to stop it, somebody else has to do that.
+            found = ways("VM.Backup", agent, version=version)
+            self.assertEqual([step["only"].startswith("once somebody stops it") for step in found],
+                             [True] if version < "9" else [])
+        # A guest that the server does not list can be on another node now.
+        for count in (1, 2):
+            nodes = [{"node": name} for name in ("one", "two")[:count]]
+            more = {f"/nodes/two/{end}": [] for end in ("storage", "network")} if count > 1 else {}
+            mine = ["VM.Backup", "VM.PowerMgmt", "VM.Console"]
+            old = {"/nodes/one/storage/bk/content?backup": [
+                backup(100, 1, volid="bk:backup/vzdump-lxc-100-2026_01_01-01_00_00.tar")]}
+            report = quenvelt.examine(Fake({**paths, "/vms/100": mine}, answers={
+                "/version": {"version": "9.3.1"}, "/nodes": nodes, "/cluster/resources": [],
+                "/nodes/one/storage": [BACKUPS, DISKS], **old, SAVED: "cmode: shell\n", **more,
+            }), "bob@pve")
+            found = report["guests"][0]["ways"]
+            self.assertEqual(how(found), [want])
+            self.assertEqual(found[0].get("only"),
+                             "if the guest is on node one" if count > 1 else None)
+
     def test_a_scheduled_backup(self):
         """The job runs as root, so nobody asks for a right on the guest."""
         new = ["VM.Allocate", "VM.PowerMgmt", "VM.Console"]
         paths = {"/": ["Sys.Modify"], "/storage/bk": WHOLE_STORAGE, "/storage/disks": SPACE}
-        shell = {"cmode": "shell"}
+        shell = {"cmode": "shell", "unprivileged": 1}
 
         def ways(*mine, config=shell, kind="lxc", new=new, paths=paths, **more):
             given = {"stores": [BACKUPS, DISKS], "new": new, "paths": paths, **more}
@@ -2604,6 +3325,35 @@ class Guests(unittest.TestCase):
                "/nodes/two/storage": [BACKUPS, DISKS], "/nodes/two/storage/bk/content?backup": []}
         self.assertEqual(ways(stores=[DISKS], **two), [])
         self.assertEqual(len(ways(**two)), 1)
+        # A backup in a storage for all nodes can be restored on another one.
+        far = {**two, "/nodes/two/storage": [{**BACKUPS, "shared": 1}, DISKS]}
+        self.assertEqual(ways(stores=[BACKUPS], **two), [])
+        self.assertEqual(len(ways(stores=[{**BACKUPS, "shared": 1}], **far)), 1)
+        # The other one can be the only node where it can restore. A storage that only this node
+        # has does not help then, but the job for the shared one still does.
+        own = {"storage": "own", "type": "dir", "content": "backup"}
+        near = {**far, "/nodes/two/storage": [{**BACKUPS, "shared": 1}, DISKS],
+                "/nodes/one/storage/own/content?backup": []}
+        some = {**paths, "/storage/own": SPACE}
+        found = ways("VM.Backup", stores=[own, {**BACKUPS, "shared": 1}], paths=some, **near)
+        self.assertEqual(how(found), [
+            "back it up with a scheduled job, restore it on node two as a new guest and open that"])
+        for missing in ("/", "/storage/bk"):
+            left = {path: mine for path, mine in some.items() if path != missing}
+            found = ways("VM.Backup", stores=[own, {**BACKUPS, "shared": 1}], paths=left, **near)
+            self.assertEqual(found, [], missing)
+        everywhere = {**own, "shared": 1}
+        near["/nodes/two/storage"] = [everywhere, {**BACKUPS, "shared": 1}, DISKS]
+        near["/nodes/two/storage/own/content?backup"] = []
+        found = ways("VM.Backup", stores=[everywhere, {**BACKUPS, "shared": 1}], paths=some, **near)
+        self.assertEqual(
+            how(found), ["back it up, restore it on node two as a new guest and open that"])
+        # Nobody can back up a guest that is gone.
+        gone = {"/cluster/resources": [], "/cluster/nextid": "100", SAVED: "cmode: shell\n",
+                "/nodes/one/storage/bk/content?backup": [backup(100, 1, subtype="lxc")]}
+        found = ways(**gone)
+        self.assertEqual(
+            how(found), ["restore its backup with unprivileged=1 as a new guest and open that"])
 
     def test_settings_in_a_backup(self):
         text = "#a note\nboot: order=scsi0\nnet0: virtio=AA:BB,bridge=vmbr0\nlxc.idmap: u 0\n"
@@ -2657,7 +3407,7 @@ class Guests(unittest.TestCase):
         paths = {"/storage/bk": WHOLE_STORAGE, "/storage/disks": SPACE}
         saved = "bk:backup/vzdump-lxc-300-2026_01_01-01_00_00.tar"
         for version, item, text, more in (
-            ("9.3.1", backup(300, 1), "ide2: disks:x-cloudinit,media=cdrom", "VM.Config.Cloudinit"),
+            ("9.3.1", backup(300, 1), "ide2: x:vm-1-cloudinit,media=cdrom", "VM.Config.Cloudinit"),
             ("8.4.1", backup(300, 1, volid=saved), "cmode: shell", "VM.Console"),
         ):
             listed = {"/nodes/one/storage/bk/content?backup": [item], SAVED: text + "\n"}
@@ -2749,6 +3499,14 @@ class Guests(unittest.TestCase):
         self.assertIn("in no other pool", found[0]["only"])
         del pool["/pool/hidden"]
         self.assertEqual(ways(version="9.3.1"), [])
+        for number, only in (("9.2.12", False), ("9.2.13", None), (None, True)):
+            listed = [{"Package": "qemu-server", "OldVersion": number}] if number else []
+            old = {"/nodes/one/apt/versions": listed, "guest": {"status": "stopped"}}
+            power = {"/pool/p": [*pool["/pool/p"], "VM.PowerMgmt"], "/nodes/one": ["Sys.Audit"]}
+            found = self.ways([], config, paths={**pool, **power}, stores=[DISKS],
+                              version="9.2.1", **old)
+            known = ["with qemu-server older than 9.2.13" in step["only"] for step in found]
+            self.assertEqual(known, [] if only is None else [only], number)
         self.assertEqual(ways(pool="other"), [])
         found = ways(pool="p2")  # the first pool in the alphabet counts
         self.assertEqual(found[0]["only"].count("pool"), 0)
@@ -2916,17 +3674,20 @@ class Guests(unittest.TestCase):
         user = ["VM.Backup", "VM.Console", "VM.PowerMgmt"]
         paths = {**self.PATHS, "/pool/lab": [*user, "Pool.Audit"], "/vms/101": ["VM.Audit", *user]}
         config = {"ostype": "l26"}
-        over = "back it up, restore it over guest 101, which is then lost, and open that"
+        over = "over guest 101, which is then lost, and open that"
+        over = f"back it up, restore it with allow-identity-mismatch=1 {over}"
         itself = "back it up, restore it over itself in the pool lab and open that"
+        paths["/pool"] = ["Pool.Audit"]  # so it sees that the guest is in none
         for status, want in (("stopped", [itself]), ("running", [itself, over])):
             listed = {"/cluster/resources": [guest(100, status=status), guest(101)],
                       "/nodes/one/qemu/101/config": config}
-            found = self.ways(["VM.Backup"], config, paths=paths, stores=[BACKUPS, DISKS], **listed)
+            found = self.ways(["VM.Backup"], config, paths=paths, stores=[BACKUPS, DISKS],
+                              inherited={"/pool": ["Pool.Audit"]}, **listed)
             self.assertEqual(how(found), want)
             missing = "once somebody stops it" in found[0].get("only", "")
             self.assertEqual(missing, status == "running")
         # The same if it has to know the name of a pool
-        del paths["/pool/lab"]
+        del paths["/pool/lab"], paths["/pool"]
         listed["/cluster/resources"] = [guest(100, status="stopped"), guest(101)]
         found = self.ways(["VM.Backup"], config, paths=paths, stores=[BACKUPS, DISKS],
                           inherited={"/pool": user}, **listed)
@@ -3000,7 +3761,7 @@ class Guests(unittest.TestCase):
         """An entry for a pool stays when the pool is deleted."""
         config, privs = {"ostype": "l26"}, ["VM.Allocate", "VM.Console", "VM.PowerMgmt"]
         given = {"stores": [BACKUPS, DISKS], "guest": {"status": "stopped"}}
-        for audit, count in (("Pool.Audit", 0), ("VM.Audit", 1)):
+        for audit, count in (("Pool.Audit", 0), ("VM.Audit", 2)):  # as a copy or over itself
             paths = {**self.PATHS, "/pool/gone": [*privs, audit]}
             listed = {"/pools": []}
             found = self.ways(["VM.Backup"], config, paths=paths, **given, **listed)
@@ -3039,6 +3800,9 @@ class Guests(unittest.TestCase):
         jobs = {"/cluster/replication": [{"guest": 100}]}
         for more in ({"guest": {"hastate": "started"}}, {"guest": {"template": 1}}, jobs):
             self.assertEqual(self.ways(mine, disk, version="8.4.1", **more), [])
+        jobs = {"/cluster/replication": quenvelt.Refused(500, "broken")}
+        self.assertEqual(self.ways(mine, disk, version="8.4.1", **jobs)[0]["only"],
+                         f"{reach} and if it is not replicated to another node")
         for config, count in (
             ({"parent": "before"}, 0),
             ({"usb0": "host=1-2"}, 0),
@@ -3189,7 +3953,9 @@ class Guests(unittest.TestCase):
                 SAVED: "ostype: l26\nnet0: virtio=AA,bridge=vmbr7\n"}
         rights["/sdn/zones/localnetwork/vmbr7"] = ["SDN.Use"]
         unsure = f"if node one has vmbr7 too and {menu}"
-        for there, only in ((bridges("vmbr7"), unsure), ([], menu)):
+        for there, only in (
+            (bridges("vmbr7"), unsure), ([], f"if the network vmbr7 is still there and {menu}")
+        ):
             self.assertEqual(look({}, there, **gone)[0]["only"], only)
         rights["/storage/bk"], rights["/vms/100"] = SPACE, ["VM.Audit", "VM.Backup"]
         # The other network has to be there as well. Version 8 does not do without one.
@@ -3404,6 +4170,35 @@ class Backups(unittest.TestCase):
         self.assertEqual((entry["deletable"], entry["guests"], entry["protected"]), (2, [100], 0))
         self.assertEqual(len(entry["ways"]), 2)
 
+    def test_a_backup_that_somebody_renamed(self):
+        """Pruning leaves it alone, and it is not the newest one that stays instead of another."""
+        whole = {"/storage/bk": ["Datastore.Allocate"]}
+        both = {"/storage/bk": SPACE, "/vms/100": ["VM.Backup"]}
+        date = "2026_01_0{}-01_00_00"
+
+        def item(day, name):
+            return backup(100, day, volid=f"bk:backup/{name.format(date.format(day))}")
+
+        usual = "vzdump-qemu-100-{}.vma.zst"
+        self.assertEqual(self.reach(whole, [item(1, usual), item(2, usual)])["deletable"], 1)
+        for name in ("vzdump-qemu-100-{}.before-upgrade.vma.zst", "vzdump-qemu-100-{}.vma.zst.vma",
+                     "vzdump-qemu-100-{}-old.vma", "my-vzdump-qemu-100-{}.vma",
+                     "vzdump-qemu-100-{}.vma.xz", "vzdump-qemu-100-x{}.vma",
+                     "vzdump-qemu-99-{}.vma", "vzdump-openvz-100-{}.tar",  # that is another kind
+                     "vzdump-qemu-0100-{}.vma"):
+            for items in ([item(1, name), item(2, usual)], [item(1, usual), item(2, name)],
+                          [item(1, name), item(2, name)][: 1 if "openvz" in name else 2]):
+                self.assertEqual(self.reach(whole, items)["deletable"], 0, name)
+                self.assertEqual(self.reach(both, items)["deletable"], len(items), name)
+        for end in ("tgz", "tar", "tar.gz", "tar.lzo", "tar.zst", "tar.bz2", "vma", "vma.bz2"):
+            items = [item(1, "vzdump-lxc-100-{}." + end), item(2, "vzdump-lxc-100-{}.tar")]
+            self.assertEqual(self.reach(whole, items)["deletable"], 1, end)
+        for day, count in (("2026_02_28-23_59_59", 1), ("2026_02_29-01_00_00", 0),
+                           ("2024_02_29-01_00_00", 1), ("2026_13_01-01_00_00", 0),
+                           ("2026_01_01-24_00_00", 0)):
+            items = [item(1, f"vzdump-qemu-100-{day}.vma"), item(9, usual)]
+            self.assertEqual(self.reach(whole, items)["deletable"], count, day)
+
     def test_backups_of_the_same_time(self):
         """Pruning keeps only one of them, such as when somebody packed one again."""
         rights = {"/storage/bk": ["Datastore.Allocate"]}
@@ -3487,8 +4282,7 @@ class Backups(unittest.TestCase):
             self.assertNotIn(part, text)
         for part in ("node off is offline", "storage nas are missing"):
             self.assertIn(part, text)
-        want = [f"it does not work on {node}" for node in ("one", "two")]
-        self.assertEqual(found["z"]["unknown"], want)
+        self.assertEqual(found["z"]["unknown"], ["it does not work on one and two"])
 
 
 WHOLE = """\
@@ -3522,6 +4316,173 @@ Backups it can delete: at least 3 of 7, and maybe 1 more
   b: can read the files inside 2 backups
 
 Note: something"""
+
+
+class Random(unittest.TestCase):
+    """Random permissions, against a slow and simple model that tries all that the server allows."""
+
+    ROLES = {
+        "Agent": ["VM.Audit", AGENT_RIGHT], "See": ["VM.Audit"], "All": [ADMIN],
+        "Change": ["User.Modify"], "Store": [*WHOLE_STORAGE, *SPACE], "Backup": ["VM.Backup"],
+        "Fill": ["Sys.Modify", "Sys.Audit"], "Other": [AUDIT, "Pool.Audit"],
+    }
+    USERS = ("bob@pve", "eve@pve", "ann@ldap")
+    PATHS = ("/", "/vms", "/vms/100", "/storage", "/storage/bk", "/pool/lab", "/access",
+             "/access/groups", "/access/groups/a", "/access/groups/b", "/access/realm/pve")
+
+    def world(self, chance):
+        """An account, and a cluster with a guest and its backups that this account asks."""
+        me = chance.choice(("bob@pve", "bob@pve", "bob@pve!t"))
+        groups = {name: {user for user in self.USERS if chance.random() < 0.4} for name in "ab"}
+        acl = [entry("bob@pve", chance.choice(("PVEAuditor", "Fill", "PVEAuditor")), "/access")]
+        acl += [entry(me, acl[0]["roleid"], "/access")] if "!" in me else []
+        if chance.random() < 0.6:  # so that it sees the pool and the backups
+            acl += [entry(who, role, path) for who in sorted({me, "bob@pve"})
+                    for role, path in (("Other", "/pool/lab"), ("Store", "/storage"))]
+        names = [*self.USERS[:2], me, "a", "b", "a", "b"]
+        roles = [*self.ROLES, "NoAccess", "NoAccess", "PVEUserAdmin", "PVEVMUser", "PVEAuditor"]
+        for _ in range(chance.randint(2, 8)):
+            new = entry(chance.choice(names), chance.choice(roles), chance.choice(self.PATHS),
+                        int(chance.random() < 0.8))
+            same = any(all(e[key] == new[key] for key in ("path", "ugid", "roleid")) for e in acl)
+            rare = new["path"] == "/" and new["roleid"] == "All"  # nothing is left to do then
+            if not same and (not rare or chance.random() < 0.2):
+                acl.append(new)
+        members = [path for path in ("/vms/100", "/storage/bk") if chance.random() < 0.5]
+        limited = {me: chance.randint(0, 1)} if "!" in me else {}
+        cluster = Cluster(
+            me, acl, self.ROLES, groups, {"lab": members}, limited,
+            **{"/version": {"version": "9.3.1"}, "/nodes/one/storage": [BACKUPS],
+               "/access/domains": [{"realm": "pve", "type": "pve"},
+                                   {"realm": "ldap", "type": "ldap"}],
+               "/access/tfa": [], "/cluster/resources": [guest(100)],
+               "/nodes/one/qemu/100/config": {"agent": 1, "ostype": "l26"},
+               "/nodes/one/storage/bk/content?backup": [backup(100, when) for when in (1, 2)]})
+        shown = {"User.Modify", "Sys.Audit"}  # what it takes to see a user, and all of its groups
+        sees = [name for name in groups if shown & set(cluster.on(f"/access/groups/{name}"))]
+        cluster.answers["/access/users"] = [
+            {"userid": user, "groups": ",".join(name for name in groups if user in groups[name])}
+            for user in (*self.USERS, "root@pam")
+            if user == me or shown & set(cluster.on("/access/groups"))
+            or any(user in groups[name] for name in sees)]
+        return me, cluster
+
+    def everything(self, cluster, me):
+        """All rights on every path of all accounts that it can turn itself into, and how."""
+        every = [*Cluster.BUILT_IN["Administrator"], "Realm.Allocate"]
+
+        def after(who, groups, acl, filled):
+            roles = dict.fromkeys(self.ROLES, every) if filled else self.ROLES
+            some = Cluster(None, acl, roles, groups, cluster.pools, cluster.limited)
+            return {name: {path: set(some.rights_of(name, path)) for path in self.PATHS}
+                    for name in who}
+
+        start = (frozenset([me]), {n: frozenset(m) for n, m in cluster.groups.items()}, (), False)
+        queue, seen, found = [(start, ())], [], []
+        for (who, groups, extra, filled), did in queue:
+            old = None
+            while old != (extra, filled):  # what it can give itself, until there is no more
+                old = extra, filled
+                acl = [e for e in cluster.acl if (e["path"], e["ugid"]) not in extra]
+                acl += [entry(name, "Administrator", path) for path, name in extra]
+                rights = after(who, groups, acl, filled)
+                for name in who:
+                    filled = filled or "Sys.Modify" in rights[name]["/access"]
+                    more = {(path, one) for path in self.PATHS if ADMIN in rights[name][path]
+                            for one in {name, name.partition("!")[0]}}
+                    extra = tuple(sorted({*extra, *more}))
+            state = (who, tuple(sorted(groups.items())), extra, filled)
+            if state in seen:
+                continue
+            seen.append(state)
+            found += [(did, some) for some in rights.values()]
+            if any(ADMIN in some["/"] for some in rights.values()) or len(did) > 2:
+                continue
+            for name in who:
+                there, users = rights[name], [*self.USERS, *(n for n in who if "new" in n)]
+                whole = "User.Modify" in there["/access/groups"]
+                mine = [g for g in groups
+                        if whole or "User.Modify" in there[f"/access/groups/{g}"]]
+                changes = [set(some) for size in range(len(mine) + 1)
+                           for some in itertools.combinations(mine, size)]
+                makes = "Realm.AllocateUser" in there["/access/realm/pve"]
+                for user in users:
+                    if not whole and not any(user in groups[g] for g in mine):
+                        continue
+                    now = {g for g in groups if user in groups[g]}
+                    for some in [c for c in changes if c or whole] + [now | c for c in changes]:
+                        new = {g: groups[g] | {user} if g in some else groups[g] - {user}
+                               for g in groups}
+                        queue.append(((who, new, extra, filled), (*did, f"{user} in {some}")))
+                    if makes and "!" not in name and user.endswith("@pve"):
+                        new = (who | {user}, groups, extra, filled)
+                        queue.append((new, (*did, f"password of {user}")))
+                for some in changes if makes else ():
+                    new = {g: groups[g] | {"new@pve"} if g in some else groups[g] for g in groups}
+                    if some:
+                        queue.append(((who | {"new@pve"}, new, extra, filled), (*did, "new user")))
+        return found
+
+    def test_the_rights_of_every_account(self):
+        """The rights that it works out itself, and if they go further down."""
+        for seed in range(500):
+            me, cluster = self.world(random.Random(seed))
+            world = quenvelt.read_world(cluster, me, quenvelt.Rights(cluster))
+            listed = {account["userid"] for account in cluster.answers["/access/users"]}
+            hidden = me.partition("!")[0] not in listed
+            if world is None:  # a token may not see in which groups its user is
+                self.assertTrue(hidden or "Sys.Audit" not in cluster.on("/access"), seed)
+            for name in {me, *listed} - {me if hidden else None} if world else ():
+                for path in self.PATHS:
+                    # Of the others, it cannot know which rights a hidden pool gives or takes.
+                    pools = {n: m for n, m in cluster.pools.items() if n in world.names}
+                    want = Cluster(None, cluster.acl, self.ROLES, cluster.groups, pools,
+                                   cluster.limited).rights_of(name, path)
+                    if path != "/pool/lab" or pools:
+                        got = world.privs(name, path)
+                        got = {right: int(stays) for right, stays in got.items()}
+                        self.assertEqual(got, want, (seed, name, path))
+
+    def test_every_change(self):
+        """What it says is possible, and what it does not say is not."""
+        seen = collections.Counter()
+        for seed in range(150):
+            me, cluster = self.world(random.Random(seed))
+            report, found = cluster.examine(), self.everything(cluster, me)
+            full = any(ADMIN in rights["/"] for _, rights in found)
+            says = [step for step in report["full_control"] if "only" not in step]
+            known = not report["unknown"] and "Pool.Audit" in cluster.on("/pool/lab")
+            with self.subTest(seed=seed, me=me, acl=cluster.acl, groups=cluster.groups,
+                              pools=cluster.pools, limited=cluster.limited):
+                self.assertLessEqual(bool(says), full)
+                seen["full", full] += 1
+                if full:
+                    self.assertTrue(report["full_control"] or report["unknown"])
+                    continue
+                opens = any(
+                    {AGENT_RIGHT, ADMIN} & rights["/vms/100"]
+                    or {"VM.Console", "VM.PowerMgmt"} <= rights["/vms/100"]  # its boot menu
+                    for _, rights in found)
+                ways = report["guests"][0]["ways"] if report["guests"] else []
+                ways = [step for step in ways if not step.get("reads")]
+                sure = [step for step in ways if "is in no pool" not in step.get("only", "")
+                        and "not in the pool" not in step.get("only", "")]
+                self.assertLessEqual(bool(sure), opens, ways)
+                seen["guest", opens] += 1
+                if known and report["guests"]:
+                    self.assertEqual(bool(ways), opens, ways)
+                if known and report["backups"] and report["backups"][0]["seen"] == 2:
+                    count = 0
+                    for old in (False, True):
+                        count += any(
+                            {"Datastore.AllocateSpace", ADMIN} & rights["/storage/bk"]
+                            and {"VM.Backup", ADMIN} & rights["/vms/100"]
+                            or old and {"Datastore.Allocate", ADMIN} & rights["/storage/bk"]
+                            for _, rights in found)
+                    entry_ = report["backups"][0]
+                    self.assertEqual(entry_["deletable"] + entry_["maybe"], count, entry_["ways"])
+                    seen["backups", count] += 1
+        self.assertGreater(min(seen.values()), 5, seen)
 
 
 class Versions(unittest.TestCase):
@@ -3640,7 +4601,6 @@ class Versions(unittest.TestCase):
             report = self.examine(rights, more=more)
             self.assertEqual(report["full_control"], [])
             self.assertEqual(report["maybe"]["tokens"], ["root@pam"])
-            self.assertEqual(report["maybe"]["nodes"], ["two"])
             text = quenvelt.show(report)
             self.assertIn("Full control of Proxmox: MAYBE", text)
             self.assertIn("but only if you connect to node two and it has libpve-access-control "
@@ -3652,13 +4612,15 @@ class Versions(unittest.TestCase):
             report = self.examine(rights, more=more)
             self.assertEqual(len(report["full_control"]), count)
             self.assertEqual(report["maybe"]["tokens"], [])
-            self.assertNotIn("nodes", report["maybe"])
         more["/nodes"] = [{"node": name} for name in ("one", "three", "two")]
         more.update({"/nodes/three/version": {}, "/nodes/three/storage": [],
                      "/nodes/three/network": []})
-        self.assertEqual(self.examine(rights, more=more)["maybe"]["nodes"], ["three"])
+        need = "and it has libpve-access-control older than 9.2.1"
+        self.assertEqual(self.examine(rights, more=more)["maybe"]["only"],
+                         f"if you connect to node three {need}")
         more["/nodes/two/apt/versions"] = []
-        self.assertEqual(self.examine(rights, more=more)["maybe"]["nodes"], ["three", "two"])
+        self.assertEqual(self.examine(rights, more=more)["maybe"]["only"],
+                         f"if you connect to one of the nodes three, two {need}")
         more["/nodes/two/version"] = {"version": "8.4.1"}
         found = self.examine(rights, more=more)["full_control"]
         self.assertEqual(found[0]["only"], "if you connect to node two, which is older")
@@ -3869,6 +4831,12 @@ class Roots(unittest.TestCase):
         self.assertIn("Full control of Proxmox: YES", self.text)
         self.assertIn("because of the full control above", self.text)
         self.assertEqual(self.monitor("VM.Monitor", whole=()), [])
+        # Nobody but root starts a guest that is locked, but the lock of a running one is no matter.
+        for status, lock, only in (("stopped", "backup", "once it is not locked any more (backup)"),
+                                   ("stopped", "suspended", None), ("running", "backup", None)):
+            found = self.monitor("VM.Monitor", "VM.PowerMgmt", **{
+                "/cluster/resources": [guest(100, status=status, lock=lock)]})
+            self.assertEqual(found[0].get("only"), only)
         self.assertEqual(self.monitor("VM.Console"), [])
         self.assertEqual(self.monitor("VM.Monitor", kind="lxc"), [])
         self.assertEqual(self.monitor("VM.Monitor", version="9.0.3"), [])
@@ -3881,9 +4849,15 @@ class Roots(unittest.TestCase):
         self.assertNotIn("only", found[0])
         found = self.monitor("VM.Monitor", status="stopped")
         self.assertEqual(found[0]["only"], "once somebody starts it")
+        self.assertEqual(found[0]["needs"], ["Sys.Modify on /", "VM.Monitor on guest 100"])
         self.assertIn("Full control of Proxmox: MAYBE", self.text)
         self.assertNotIn("because of the full control above", self.text)
         self.assertIn("change settings of the whole cluster", self.text)
+        found = self.monitor("VM.Monitor", "VM.PowerMgmt")
+        self.assertEqual(found[0]["needs"], ["Sys.Modify on /", "VM.Monitor on guest 100"])
+        # It does not know where a guest is that the server does not list.
+        self.assertEqual(self.control({"/": ["Sys.Modify"], "/vms/300": ["VM.Monitor"]}, "8.4.1"),
+                         [])
         # Whoever hands out rights on it can take this one as well.
         self.assertIn(f"{ADMIN} on guest 100", self.monitor(ADMIN)[0]["needs"])
         # A new one needs no disk.
@@ -3900,6 +4874,57 @@ class Roots(unittest.TestCase):
         found = self.control(pool, "8.4.1", **{"/pools": [{"poolid": "lab"}]})
         self.assertIn("on a new guest in the pool lab", found[0]["needs"][-1])
         self.assertEqual(self.monitor(new=new, version="9.0.3"), [])
+
+    def test_a_guest_that_is_gone(self):
+        """The backup of a former guest is no guest that it can start."""
+        listed = "/nodes/one/storage/bk/content?backup"
+        item = {**backup(100, 1), "subtype": "qemu"}
+        whole = ["Datastore.Audit", "Datastore.Allocate"]
+        rights = {"/": ["Sys.Modify"], "/storage/bk": whole}
+        for power in ([], ["VM.PowerMgmt"]):
+            new = ["VM.Monitor", *power]
+            given = {"stores": [BACKUPS], listed: [item], SAVED: "scsi0: x:vm-100-disk-0\n"}
+            for left in (
+                {"/cluster/resources": [], "/cluster/nextid": "100"},
+                {"kind": "lxc"},  # a container has this number now
+            ):
+                there = ["VM.Audit"] if "kind" in left else []
+                found = self.control(rights, "8.4.1", new=new + there, **left, **given)
+                self.assertEqual(found, [], (power, left))
+                self.assertIn("Full control of Proxmox: no", self.text)
+            # It is there, but the server does not list it.
+            refused = quenvelt.Refused(400, "x", "VM 100 already exists")
+            hidden = {"/cluster/resources": [], "/cluster/nextid": refused, **given}
+            found = self.control(rights, "8.4.1", new=new, **hidden)
+            self.assertEqual(len(found), 1)
+            self.assertEqual(found[0].get("only"), None if power else "if it runs")
+            hidden.update({"/nodes": [{"node": "one"}, {"node": "two"}], "/nodes/two/storage": []})
+            found = self.control(rights, "8.4.1", new=new, **hidden)
+            self.assertIn("if the guest is on node one", found[0]["only"])
+
+    def test_a_number_that_is_free(self):
+        """Somebody may only create guests with a few numbers."""
+        want = "run commands as root on node one with the monitor of a new guest"
+        new = ["VM.Allocate", "VM.Monitor", "VM.PowerMgmt"]
+
+        def ask(mine=new, free="300", number=300, **more):
+            rights = {"/": ["Sys.Modify"], f"/vms/{number}": mine}
+            return self.control(rights, "8.4.1", **{"/cluster/nextid": free}, **more)
+
+        self.assertEqual(ask(), [{"how": want, "needs": [
+            "Sys.Modify on /", "VM.Allocate, VM.Monitor, VM.PowerMgmt on the new guest 300"]}])
+        for missing in new:
+            self.assertEqual(ask([right for right in new if right != missing]), [], missing)
+        self.assertEqual(ask([ADMIN])[0]["needs"][1], f"{ADMIN} on the new guest 300")
+        # The number is taken. With VM.Audit, the server would list the guest.
+        taken = quenvelt.Refused(400, "x", "VM 300 already exists")
+        self.assertEqual(ask(free=taken), [])
+        self.assertEqual(how(ask([*new, "VM.Audit"])), [want])
+        self.assertNotIn("new guest", str(ask(["VM.Audit", *new], number=100, free=taken)))
+        # The rights on all of them are enough.
+        none = {"/cluster/resources": [], "/cluster/nextid": "300"}
+        found = self.control({"/": ["Sys.Modify"], "/vms/300": new}, "8.4.1", new=new, **none)
+        self.assertEqual(found[0]["needs"][1], f"{', '.join(new)} on a new guest")
 
     def test_a_node_that_does_not_say_its_version(self):
         found = self.monitor("VM.Monitor", version="")
@@ -3943,13 +4968,14 @@ class Roots(unittest.TestCase):
             self.assertEqual(how(found), [want.format("re")])
             self.assertEqual(found[0]["needs"], [
                 "Mapping.Modify on /mapping/dir", "Mapping.Use on /mapping/dir",
-                "VM.Config.Disk on guest 100", "VM.PowerMgmt on guest 100"])
+                f"VM.Config.Disk, {agent}, VM.PowerMgmt on guest 100"])
             self.assertEqual(found[0]["only"], "if it gets into guest 100")
             for missing in mine:
                 left = [right for right in mine if right != missing]
                 found = self.folder(*left, version=version)
                 if missing == "VM.PowerMgmt":
                     self.assertIn("after its next restart", found[0]["only"])
+                    self.assertNotIn("None", str(found))
                     self.assertIn("Full control of Proxmox: MAYBE", self.text)
                 else:
                     self.assertEqual(found, [], missing)
@@ -3964,8 +4990,10 @@ class Roots(unittest.TestCase):
         found = self.folder(*self.INSIDE, top=[ADMIN])
         self.assertIn(f"{ADMIN} on /mapping/dir", found[0]["needs"])
         # Or to change one that is there
+        listed = {"/cluster/mapping/dir": [{"id": "share"}]}
         for there, count in ((self.FOLDER, 1), (["Mapping.Use"], 0), (["Mapping.Modify"], 0)):
-            found = self.folder(*self.INSIDE, top=[], rights={"/mapping/dir/share": there})
+            found = self.folder(*self.INSIDE, top=[], rights={"/mapping/dir/share": there},
+                                **listed)
             self.assertEqual(len(found), count)
         self.assertEqual(self.folder(*self.INSIDE, top=[], rights={"/mapping/pci/x": self.FOLDER}),
                          [])
@@ -3973,9 +5001,45 @@ class Roots(unittest.TestCase):
         found = self.folder(*self.INSIDE, status="stopped")
         self.assertEqual(how(found), [want.format("")])
         self.assertEqual(found[0]["only"], "if it gets into guest 100")
+        # Version 8 starts it with a restore, but then it has the settings of the backup.
+        stores = [BACKUPS, DISKS]
+        found = self.folder("VM.Config.Disk", "VM.Monitor", "VM.Backup", status="stopped",
+                            version="8.4.1", stores=stores,
+                            rights={"/storage/bk": SPACE, "/storage/disks": SPACE})
+        self.assertEqual(how(found), [want.format("")])
+        self.assertTrue(found[0]["only"].startswith("once somebody starts it"))
         self.assertEqual(self.folder(*self.INSIDE, "VM.Console", kind="lxc"), [])
         self.assertEqual(self.folder("VM.Config.Disk", "VM.PowerMgmt", "VM.GuestAgent.FileRead"),
                          [])
+
+    def test_which_folders_it_can_change(self):
+        """A permission stays when somebody deletes what it is for."""
+        share, sure = "/mapping/dir/share", "if it gets into guest 100"
+        there, gone = {"/cluster/mapping/dir": [{"id": "share"}]}, {"/cluster/mapping/dir": []}
+
+        def ask(top, own, listed, **more):
+            found = self.folder(*self.INSIDE, top=top, rights={share: own}, **listed, **more)
+            return [(step["needs"][:2], step["only"]) for step in found]
+
+        both = [f"Mapping.Modify on {share}", f"Mapping.Use on {share}"]
+        self.assertEqual(ask([], self.FOLDER, there), [(both, sure)])
+        self.assertEqual(ask([], self.FOLDER, gone), [])
+        still = f"if the folder mapping share is still there and {sure}"
+        self.assertEqual(ask([], self.FOLDER, {}), [(both, still)])
+        self.assertEqual(ask([], [ADMIN], gone), [
+            ([f"{ADMIN} on {share}",
+              f"VM.Config.Disk, {AGENT_RIGHT}, VM.PowerMgmt on guest 100"], still)])
+        # Whoever may add folders can delete this one and add it again.
+        new = ["Mapping.Modify on /mapping/dir", f"Mapping.Use on {share}"]
+        for listed in (there, gone, {}):
+            found = ask(["Mapping.Modify"], ["Mapping.Use"], listed, down={"/mapping/dir": []})
+            self.assertEqual(found, [(new, sure)])
+            self.assertEqual(ask(["Mapping.Modify"], ["Mapping.Audit"], listed,
+                                 down={"/mapping/dir": []}), [])
+        # One without an entry of its own can have more rights than what is above it.
+        for listed, count in ((there, 1), (gone, 0)):
+            found = self.folder(*self.INSIDE, top=["Mapping.Audit"], down=self.FOLDER, **listed)
+            self.assertEqual([step["needs"][:2] for step in found], [both] * count)
 
     def test_share_it_with_a_new_guest(self):
         """The CD or the disk image of the account is root in there."""
@@ -4131,7 +5195,7 @@ class OlderBackups(unittest.TestCase):
 
     def test_only_what_it_reads_counts(self):
         """For many guests the newest one is enough, so there is a lot left for the others."""
-        drive = "ide2: disks:x-cloudinit,media=cdrom\n"
+        drive = "ide2: disks:vm-100-cloudinit,media=cdrom\n"
         mine = ["VM.Allocate", "VM.PowerMgmt", "VM.Config.Cloudinit"]
         numbers = range(1, 9)
         listed = [backup(n, day) for n in numbers for day in (1, 2, 3)]
@@ -4149,7 +5213,7 @@ class OlderBackups(unittest.TestCase):
     def test_a_number_that_had_another_kind_of_guest(self):
         former = {**backup(100, 1), "subtype": "lxc", "volid": "bk:backup/vzdump-lxc-100-x.tar"}
         items = {self.LISTED: [former, backup(100, 2)]}
-        texts = {former["volid"]: "cmode: shell\n", backup(100, 2)["volid"]: ""}
+        texts = {former["volid"]: "cmode: shell\nunprivileged: 1\n", backup(100, 2)["volid"]: ""}
         mine = ["VM.Allocate", "VM.PowerMgmt", "VM.Console"]
         with mock.patch.object(self, "MINE", mine):
             now, before = self.examine(items, texts, {"ostype": "win11"})
@@ -4286,7 +5350,8 @@ class Disks(unittest.TestCase):
                           **{"/nodes/one/qemu/101/config": {"agent": 1}})
         self.assertEqual(how(found), [want])
         self.assertEqual(found[0]["needs"],
-                         [disk, "Datastore.Audit on /storage/disks", f"{disk} on guest 101"])
+                         [disk, "Datastore.Audit on /storage/disks",
+                          f"{disk}, {AGENT_RIGHT} on guest 101"])
         self.assertTrue(found[0]["only"].endswith("and if it gets into guest 101"))
         # One of these is not enough, on either side.
         for mine, storage, on in (
@@ -4452,6 +5517,63 @@ class Disks(unittest.TestCase):
                   "/storage/b": WHOLE_STORAGE, "/storage/disks": SPACE, **(rights or {})}
         report = self.examine(rights, **{**answers, **more})
         return next((entry for entry in report["guests"] if entry["id"] == 100), None)
+
+    def test_a_disk_that_is_only_named_in_a_text(self):
+        """The notes of a guest can be anything. Only a setting for a disk uses one."""
+        name = "b:100/vm-100-disk-0.qcow2"
+        config = "/nodes/two/qemu/101/config"
+        for key, value, count in (
+            ("description", name, 1), ("description", f"file={name}", 1),
+            ("description", f"{name}, an old disk", 1), ("tags", name, 1), ("name", name, 1),
+            ("scsi1", f"{name},size=8G", 0), ("unused3", name, 0), ("efidisk0", name, 0),
+            ("tpmstate0", f"file={name}", 0), ("vmstate", name, 0),
+        ):
+            found = self.unseen([{"volid": name}], **{config: {key: value}})
+            self.assertEqual(len(found["ways"]) if found else 0, count, (key, value))
+
+    def test_a_disk_opens_the_next_guest(self):
+        """The first guest has only a disk of node one in common with the others."""
+        disk = {number: {"scsi0": f"{store}:vm-{number}-disk-0,size=8G", "ostype": "win11"}
+                for number, store in ((100, "far"), (101, "far"), (102, "near"))}
+        disk[100]["agent"] = 1
+        far = {"storage": "far", "type": "nfs", "content": "images", "shared": 1}
+        near = {"storage": "near", "type": "lvm", "content": "images"}
+        mine = ["VM.Audit", "VM.Config.Disk", "VM.PowerMgmt"]
+
+        def look(first, mine=mine):
+            rights = {"/vms/100": [*mine, *first], "/vms/101": mine, "/vms/102": mine,
+                      "/storage/far": WHOLE_STORAGE, "/storage/near": WHOLE_STORAGE}
+            fake = Fake(rights, answers={
+                "/nodes": [{"node": "one"}, {"node": "two"}], "/nodes/two/network": [],
+                "/cluster/resources": [guest(n, node="one" if n == 100 else "two") for n in disk],
+                "/nodes/one/storage": [far], "/nodes/two/storage": [far, near],
+                "/nodes/one/qemu/100/config": disk[100],
+                **{f"/nodes/two/qemu/{n}/config": disk[n] for n in (101, 102)}})
+            return [entry["ways"] for entry in quenvelt.examine(fake, "bob@pve")["guests"]]
+
+        found = look([AGENT_RIGHT])
+        want = "stop it, attach its disk to guest {} and open it there"
+        self.assertEqual([how(ways) for ways in found[1:]],
+                         [[want.format(100)], [want.format(101)]])
+        self.assertIn("if it gets into guest 101", found[2][0]["only"])
+        self.assertIn("VM.PowerMgmt on guest 101", found[2][0]["needs"][-1])
+        self.assertIn(f"VM.Config.Disk, {AGENT_RIGHT} on guest 100", found[2][0]["needs"])
+        self.assertEqual(look([]), [[], [], []])
+        # Two guests are never the way into each other.
+        found = look(["VM.Console"])
+        self.assertNotIn("101", str(found[0]))
+        self.assertNotIn("102", str(found[1]))
+
+    def test_a_template_is_never_stopped(self):
+        """If the server does not list it, only its disk or its backup says what it is."""
+        disk = {"volid": "b:100/base-100-disk-0.qcow2"}
+        found = self.unseen([disk], rights={"/vms/100": ["VM.PowerMgmt"]})["ways"]
+        self.assertEqual(how(found), ["attach its disk read-only to guest 101 and open it there"])
+        self.assertNotIn("VM.PowerMgmt", found[0]["needs"])
+        disk = {"volid": "b:100/vm-100-disk-0.qcow2"}
+        found = self.unseen([disk], rights={"/vms/100": ["VM.PowerMgmt"]})["ways"]
+        self.assertEqual(how(found), ["stop it, attach its disk to guest 101 and open it there"])
+        self.assertIn("VM.PowerMgmt", found[0]["needs"])
 
     def test_the_same_number_on_two_nodes(self):
         """The disks of one number may be from other guests, so each has a place of its own."""
@@ -4689,7 +5811,8 @@ class Disks(unittest.TestCase):
         found = ways(*mine)
         self.assertEqual(how(found), [first + run])
         self.assertEqual(found[0]["needs"], mine)
-        self.assertEqual(found[0]["only"], f"{clones} and {only}")
+        since = "with qemu-server 9.2.25 or later"
+        self.assertEqual(found[0]["only"], f"{clones} and {since} and {only}")
         for missing in mine:
             self.assertEqual(ways(*(right for right in mine if right != missing)), [])
         # Version 8 asks for another right.
@@ -4698,31 +5821,230 @@ class Disks(unittest.TestCase):
         self.assertEqual(found[0]["needs"], old)
         self.assertEqual(found[0]["only"], only)
         self.assertEqual(ways("VM.Allocate", *old[1:], version="8.4.1"), [])
-        # Only a newer one looks for linked clones.
-        for package, both in (("9.2.24", only), ("9.2.25", f"{clones} and {only}")):
-            listed = [{"Package": "qemu-server", "OldVersion": package}]
-            found = ways(*mine, **{"/nodes/one/apt/versions": listed})
+        # So does version 9 up to one of its packages. Only from then on, it looks for clones.
+        old[2:] = [AGENT_RIGHT]
+        for package, rights, others, both in (
+            ("9.2.24", old, mine, only),
+            ("9.2.25", mine, old, f"{clones} and {only}"),
+        ):
+            listed = {"/nodes/one/apt/versions": [
+                {"Package": "qemu-server", "OldVersion": package}]}
+            found = ways(*rights, **listed)
+            self.assertEqual(found[0]["needs"], rights)
             self.assertEqual(found[0]["only"], both)
+            self.assertEqual(ways(*others, **listed), [])
         self.assertIn(clones, ways(*mine, version="10.0.1")[0]["only"])
+        self.assertEqual(ways(*old, version="10.0.1"), [])
+        # If nobody knows how old it is, both together are enough in any case.
+        found = ways("VM.Config.Options", *mine)
+        self.assertEqual(found[0]["needs"], ["VM.Config.Options", *mine[:1], *mine[1:]])
+        self.assertEqual(found[0]["only"], f"{clones} and {only}")
+        self.assertEqual(
+            ways(*old)[0]["only"], f"{clones} and with qemu-server older than 9.2.25 and {only}"
+        )
         # Every disk counts, but not one that it does not use, nor a CD.
         for more, count in (({"scsi1": "files:100/base-100-disk-1.raw"}, 0),
                             ({"efidisk0": "files:100/base-100-disk-1.raw"}, 0),
                             ({"tpmstate0": "files:100/base-100-disk-1.raw"}, 0),
-                            ({"scsi1": "hidden:base-100-disk-1"}, 0),
-                            ({"scsi0": "none"}, 0),
+                            ({"scsi1": "hidden:base-100-disk-1"}, 1),
+                            ({"scsi0": "none"}, 0), ({"scsi1": "/dev/sdb"}, 1),
                             ({"efidisk0": "disks:base-100-disk-1"}, 1),
                             ({"unused0": "files:100/vm-100-disk-1.raw"}, 1),
                             ({"ide2": "files:iso/x.iso,media=cdrom"}, 1)):
             config = {"agent": 1, "scsi0": "disks:base-100-disk-0", **more}
-            self.assertEqual(len(ways(*mine, config=config)), count, more)
+            found = ways(*mine, config=config)
+            self.assertEqual(len(found), count, more)
+            self.assertEqual("ZFS" in str(found), "hidden" in str(more))
+        found = ways(*mine, stores=())  # an account with rights on guests only
+        self.assertTrue(found[0]["only"].startswith(
+            "if the storage disks, which it may not list, is one with ZFS or Ceph RBD and "))
         self.assertEqual(ways(*mine, stores=[{**zfs, "type": "lvmthin"}]), [])
         # A container
         found = ways("VM.Config.Options", "VM.PowerMgmt", "VM.Console", kind="lxc", config={
             "rootfs": "disks:basevol-100-disk-0", "cmode": "shell"})
         self.assertTrue(found[0]["how"].startswith(first))
         self.assertNotIn("only", found[0])
+        # A guest that is none, one that it cannot read, and one that is gone
+        plain = {"/cluster/resources": [guest(100, status="stopped")],
+                 "/nodes/one/qemu/100/config": {"agent": 0, "scsi0": "disks:vm-100-disk-0"}}
+        self.assertEqual(ways(*mine, **plain), [])
+        plain = {"/nodes/one/qemu/100/config": quenvelt.Refused(500, "no")}
+        self.assertEqual(ways(*mine, **plain), [])
         # Only to read files is no reason to change it.
         self.assertEqual(ways(*mine[:2], "VM.GuestAgent.FileRead"), [])
+
+    def test_which_storage_can_write_to_the_disk_of_a_template(self):
+        """The server marks a file as fixed and a thin volume as read-only, but nothing else."""
+        turned = "turn it back into a normal guest, "
+        run = "start it and open its console, which is a root shell"
+        agent = "start it and run commands or set a password as root or SYSTEM with the guest agent"
+        disk, space = "VM.Config.Disk", "Datastore.AllocateSpace"
+        full = {"content": "images,rootdir"}
+
+        def ways(name, *mine, kind="qemu", rights=(AUDIT,), more=(), version="9.3.1", **config):
+            stores = [{**DISKS, **full, "type": name}, *more]
+            power = {"qemu": ["VM.Allocate", AGENT_RIGHT], "lxc": ["VM.Config.Options",
+                                                                   "VM.Console"]}[kind]
+            if not config:
+                config = {"qemu": {"agent": 1, "scsi0": "disks:base-100-disk-0"},
+                          "lxc": {"rootfs": "disks:base-100-disk-0", "cmode": "shell"}}[kind]
+            listed = [{"Package": "qemu-server", "OldVersion": "9.2.26"}]
+            answers = {"/cluster/resources": [{**guest(100, kind, status="stopped"),
+                                               "template": 1}],
+                       f"/nodes/one/{kind}/100/config": {"template": 1, **config},
+                       "/nodes/one/storage": stores, "/version": {"version": version},
+                       "/nodes/one/apt/versions": listed}
+            allowed = {"/vms/100": ["VM.Audit", "VM.PowerMgmt", *power, *mine],
+                       "/storage/disks": [*rights], "/nodes/one": ["Sys.Audit"],
+                       **{f"/storage/{entry['storage']}": [AUDIT, space] for entry in more}}
+            found = quenvelt.examine(Fake(allowed, answers=answers), "bob@pve")
+            return found["guests"][0]["ways"]
+
+        clones, only = "if it has no linked clones", "if the agent runs in the guest and allows it"
+        lets = "if the storage disks lets root write to the disk of a template"
+        for name, as_it_is in (("zfspool", ""), ("zfs", ""), ("rbd", ""), ("dir", None),
+                               ("btrfs", None), ("lvmthin", None), ("nfs", f"{lets} and "),
+                               ("cifs", f"{lets} and "), ("cephfs", f"{lets} and "),
+                               ("glusterfs", f"{lets} and ")):
+            found = ways(name)
+            self.assertEqual(how(found), [turned + agent] * (as_it_is is not None), name)
+            for step in found:
+                self.assertEqual(step["only"], f"{as_it_is}{clones} and {only}")
+            # It can also move the disk, but only to another storage or to another format.
+            self.assertEqual(ways(name, disk), found)
+            self.assertEqual(ways(name, rights=[AUDIT, space]), found)
+            moves = [f"{turned}move its disk, {agent}"]
+            files = name in ("dir", "btrfs", "nfs", "cifs", "cephfs", "glusterfs")
+            want = [turned + agent] if as_it_is == "" else moves if files else []
+            found = ways(name, disk, rights=[AUDIT, space])
+            self.assertEqual(how(found), want, name)
+            other = {**DISKS, **full, "storage": "other", "type": "lvmthin"}
+            found = ways(name, disk, more=[other])
+            self.assertEqual(how(found), [turned + agent] if as_it_is == "" else moves, name)
+            if as_it_is != "":
+                self.assertEqual(found[0]["only"], f"{clones} and {only}")
+                self.assertEqual(found[0]["needs"], [
+                    "VM.Allocate", disk, f"{space} on /storage/other", "VM.PowerMgmt",
+                    AGENT_RIGHT])
+            for wrong in ({"content": "iso"}, {"type": "nvmeof"}, {"active": 0}):
+                self.assertEqual(how(ways(name, disk, more=[{**other, **wrong}])),
+                                 how(ways(name)), (name, wrong))
+            # A container starts only in a folder of ZFS, but it can move its disk to where it is.
+            as_it_is = name == "zfspool"
+            self.assertEqual(how(ways(name, kind="lxc")), [turned + run] * as_it_is, name)
+            found = ways(name, disk, kind="lxc", rights=[AUDIT, space])
+            moves = f"{turned}{'' if as_it_is else 'move its disk, '}{run}"
+            self.assertEqual(how(found), [moves], name)
+            self.assertNotIn("only", found[0])
+        # Every disk counts for a virtual machine, only the first one for a container.
+        both = {"agent": 1, "scsi0": "disks:base-100-disk-0", "scsi1": "disks:base-100-disk-1"}
+        found = ways("dir", disk, rights=[AUDIT, space], **both)
+        self.assertEqual(how(found), [f"{turned}move its disks, {agent}"])
+        self.assertEqual(found[0]["needs"].count(f"{space} on /storage/disks"), 1)
+        thin = {**DISKS, "storage": "thin", "type": "lvmthin"}
+        both["scsi1"] = "thin:base-100-disk-1"
+        found = ways("zfspool", disk, rights=[AUDIT, space], more=[thin], **both)
+        self.assertEqual(how(found), [f"{turned}move its disk, {agent}"])
+        self.assertIn(f"{space} on /storage/disks", found[0]["needs"])
+        both["scsi0"] = "disks:100/base-100-disk-0.raw"  # that one has nowhere to go
+        self.assertEqual(ways("zfspool", disk, more=[thin], **both), [])
+        both["scsi1"] = "disks:vm-100-disk-1"  # and this one was never fixed
+        both["scsi0"] = "disks:vm-100-disk-0"
+        self.assertEqual(how(ways("lvm", **both)), [turned + agent])
+        root = {"rootfs": "disks:basevol-100-disk-0", "mp0": "thin:base-100-disk-1,mp=/x",
+                "cmode": "shell"}
+        self.assertEqual(how(ways("zfspool", kind="lxc", more=[thin], **root)), [turned + run])
+        # The server moves no disk of a protected container, but it may switch that off.
+        root = {"rootfs": "disks:base-100-disk-0", "protection": 1, "cmode": "shell"}
+        self.assertEqual(
+            how(ways("dir", disk, kind="lxc", rights=[AUDIT, space], **root)),
+            ["turn it back into a normal guest without protection, move its disk, " + run])
+        hidden = "if the storage disks, which it may not list, is one with ZFS"
+        found = ways("dir", kind="lxc", rights=())
+        self.assertEqual((how(found), found[0]["only"]), ([turned + run], hidden))
+
+    def test_write_to_the_disk_of_a_template_from_another_guest(self):
+        """Where the storage lets it, a new guest can also start from that disk."""
+        for name, opens in (("zfspool", True), ("rbd", True), ("zfs", True), ("lvmthin", False),
+                            ("dir", False), ("nfs", False), ("lvm", True)):
+            volume = "disks:vm-100-disk-0" if name == "lvm" else "disks:base-100-disk-0"
+            given = {"/cluster/resources": [{**guest(100, status="stopped"), "template": 1},
+                                            guest(101)],
+                     "status": "stopped", "config": {"scsi0": volume, "template": 1},
+                     "/nodes/one/storage": [{**DISKS, "type": name}]}
+            found = self.ways(storage=WHOLE_STORAGE, **given)
+            self.assertEqual(how(found), [
+                f"attach its disk{'' if opens else ' read-only'} to guest 101 and open it there"])
+            self.assertTrue(found[0]["reads"])  # it does not run, so there is nothing to take over
+            self.assertNotIn("VM.PowerMgmt", found[0]["needs"])
+            found = self.ways(storage=WHOLE_STORAGE, new=["VM.Allocate", ADMIN], **given)
+            self.assertEqual("start its disk as a new guest and open that" in how(found), opens)
+        # A container never gets one of these as a disk of its own, but the folders of ZFS.
+        for name, volume, count in (("rbd", "base-100-disk-0", 0),
+                                    ("zfspool", "basevol-100-disk-0", 1)):
+            given = {"/cluster/resources": [{**guest(100, "lxc", status="stopped"), "template": 1},
+                                            guest(101, "lxc")],
+                     "status": "stopped", "config": {"rootfs": f"disks:{volume}"},
+                     "/nodes/one/storage": [{**DISKS, "type": name}]}
+            found = self.ways(kinds=("lxc", "lxc"), storage=WHOLE_STORAGE, **given)
+            self.assertEqual(len(found), count, name)
+
+    def test_the_rights_to_get_into_the_other_guest(self):
+        """Without these, nobody opens the disk there."""
+        disk, power = "VM.Config.Disk", "VM.PowerMgmt"
+        whole = "Datastore.Allocate on /storage/disks"
+        for mine, config, needs in (
+            ([AGENT_RIGHT], {"agent": 1}, [AGENT_RIGHT]),
+            (["VM.Config.Cloudinit", power], {"ide2": "disks:vm-101-cloudinit,media=cdrom"},
+             ["VM.Config.Cloudinit", power]),
+            (["VM.Console", power], {}, ["VM.Console", power]),
+            ([ADMIN], {}, None),
+        ):
+            more = {"/nodes/one/qemu/101/config": {"scsi0": "disks:vm-101-disk-0", **config}}
+            found = self.ways(on=[disk, *mine], status="stopped", **more)
+            self.assertEqual(how(found), ["attach its disk to guest 101 and open it there"])
+            want = f"{ADMIN} on guest 101"
+            if needs:
+                self.assertEqual(found[0]["needs"][0], whole)
+                want = f"{', '.join([disk, *needs])} on guest 101"
+            self.assertEqual(found[0]["needs"][-1], want)
+            for missing in needs or ():  # and the program goes by them
+                left = [right for right in mine if right != missing]
+                for step in self.ways(on=[disk, *left], status="stopped", **more):
+                    self.assertNotIn(missing, str(step["needs"]))
+                    self.assertGreater(len(step["only"]), len(found[0]["only"]) - 1)
+            # The same to copy the disk
+            found = self.ways("VM.Clone", on=[disk, *mine], storage=SPACE, **more)
+            self.assertEqual(how(found), ["copy its disk to guest 101 and open it there"])
+            self.assertEqual(found[0]["needs"][-1], want)
+
+    def test_a_copy_of_the_other_guest_does_not_have_the_disk(self):
+        """It has to get into the guest that the disk is attached to."""
+        new = ["VM.Allocate", "VM.PowerMgmt", AGENT_RIGHT]
+        space = [AUDIT, *SPACE, "Datastore.Allocate"]
+        more = {"/nodes/one/qemu/101/config": {"scsi0": "disks:vm-101-disk-0", "agent": 1},
+                "/nodes/one/qemu/100/config": {"scsi0": "disks:vm-100-disk-0", "agent": 0},
+                "/cluster/nextid": "900"}
+        rights = {"/vms/100": ["VM.Audit"], "/vms/101": ["VM.Audit", "VM.Clone", "VM.Config.Disk"],
+                  "/vms/900": [*new, "VM.Audit"], "/storage/disks": space}
+        guests = self.examine(rights, **more)["guests"]
+        ways = {entry["id"]: how(entry["ways"]) for entry in guests}
+        self.assertEqual(ways[100], [])
+        self.assertEqual(ways[101], ["clone it as the new guest 900 and open that"])
+        self.assertNotIn("copy", guests[1]["ways"][0])  # this is only for the program itself
+
+    def test_the_best_of_the_other_guests(self):
+        """A disk that a container cannot wait for can still go into a virtual machine."""
+        config = {"agent": 1, "scsi0": "disks:vm-102-disk-0"}
+        more = {"/cluster/resources": [guest(100, "lxc"), guest(101, "lxc"), guest(102)],
+                "/nodes/one/qemu/102/config": config}
+        disk = "VM.Config.Disk"
+        rights = {"/vms/102": ["VM.Audit", disk, AGENT_RIGHT]}
+        found = self.ways(kinds=("lxc", "lxc"), rights=rights, **more)
+        self.assertEqual(how(found), ["attach its disk read-only to guest 102 and open it there"])
+        self.assertTrue(found[0]["reads"])
+        found = self.ways("VM.PowerMgmt", kinds=("lxc", "lxc"), rights=rights, **more)
+        self.assertEqual(how(found), ["stop it, attach its disk to guest 101 and open it there"])
 
     def test_the_disks_of_a_template(self):
         """Nothing can write to them, so nothing starts from them, but they can be read."""
@@ -5219,7 +6541,7 @@ class Changes(unittest.TestCase):
         """A copy needs the right on the network of the guest."""
         answers = {"/nodes/one/storage": [DISKS], "/nodes/one/network": [],
                    "/nodes/one/qemu/100/config": {"agent": 1, "net0": "virtio=x,bridge=vmbr0"}}
-        roles = {"Clone": ["VM.Audit", "VM.Clone", "VM.Allocate", "VM.PowerMgmt"],
+        roles = {"Clone": ["VM.Audit", "VM.Clone"],
                  "Use": ["SDN.Use"], "Change": ["User.Modify"], "Space": SPACE,
                  "New": ["VM.Allocate", "VM.PowerMgmt", AGENT_RIGHT]}
         path = "/sdn/zones/localnetwork/vmbr0"
@@ -5231,6 +6553,174 @@ class Changes(unittest.TestCase):
                               roles=roles, who=self.CHANGE, **answers)
             self.assertEqual(how(found), [f"{self.ADD}clone it as a new guest and open that"])
             self.assertEqual("if network vmbr0 is not in the pool dark" in found[0]["only"], want)
+
+    def test_rights_on_one_storage_or_guest(self):
+        """A note names what comes with a change and is in no list now."""
+        note = "it gets rights on {}, which it may not list now, if it does this first: "
+        roles = {"Fill": [*WHOLE_STORAGE, *SPACE], "Copy": ["VM.Audit", "VM.Clone"]}
+        empty = {"/cluster/resources": []}
+
+        def notes(*acl, groups=("ops",), **more):
+            groups = {name: set() for name in groups}
+            return self.cluster(*acl, groups=groups, roles=roles, **{**empty, **more}).examine()
+
+        found = notes(entry("ops", "Fill", "/storage/bk"))
+        self.assertEqual(len(found["notes"]), 1)
+        self.assertIn(note.format("storage bk"), found["notes"][0])
+        self.assertIn('the group "ops"', found["notes"][0])
+        found = notes(entry("ops", "Copy", "/vms/100"))
+        self.assertIn(note.format("guest 100"), found["notes"][0])
+        found = notes(entry("ops", "Copy", "/vms/100"), entry("ops", "Fill", "/storage/bk"))
+        self.assertIn(note.format("guest 100 and storage bk"), found["notes"][0])
+        # The permission can be left over from a guest that is gone.
+        gone = {"/cluster/nextid": "100"}
+        self.assertEqual(notes(entry("ops", "Copy", "/vms/100"), **gone)["notes"], [])
+        # Only to see its name is nothing, and what it lists already is in the report.
+        self.assertEqual(notes(entry("ops", "See", "/vms/100"))["notes"], [])
+        found = notes(entry("ops", "Copy", "/vms/100"), entry("bob@pve", "See", "/vms/100"),
+                      **{"/cluster/resources": [guest(100)]})
+        self.assertEqual(found["notes"], [])
+        # So is a guest that it then gets into.
+        found = notes(entry("ops", "All", "/vms/100"))
+        self.assertEqual(found["notes"], [])
+        self.assertEqual(len(found["guests"][0]["ways"]), 1)
+        # All of them say it once.
+        found = notes(entry("ops", "Copy", "/vms"), entry("ops", "Copy", "/vms/100"))
+        self.assertEqual(len(found["notes"]), 1)
+        self.assertIn(note.format("all guests"), found["notes"][0])
+        # Of many, it describes only the first.
+        names = [f"g{number}" for number in range(8)]
+        acl = [entry(name, "Copy", f"/vms/{200 + n}") for n, name in enumerate(names)]
+        found = notes(*acl, groups=names,
+                      **{"/cluster/nextid": quenvelt.Refused(400, "x", "already exists")})
+        self.assertEqual(len(found["notes"]), quenvelt.SHOWN + 1)
+        self.assertIn("give it rights on more that it may not list now: guest 205, guest 206, "
+                      "guest 207", found["notes"][-1])
+
+    def test_many_groups(self):
+        """One group for every guest is nothing special. It says so if it gives up."""
+        numbers = range(100, 160)
+        groups = {f"g{number}": set() for number in numbers}
+        acl = [entry("bob@pve", "PVEAuditor", "/vms"),
+               *[entry(f"g{number}", "Agent", f"/vms/{number}") for number in numbers]]
+        answers = {"/cluster/resources": [guest(number) for number in numbers],
+                   **{f"/nodes/one/qemu/{number}/config": {"agent": 1} for number in numbers}}
+        report = self.cluster(*acl, groups=groups, **answers).examine()
+        self.assertEqual(sum(bool(entry["ways"]) for entry in report["guests"]), 60)
+        with mock.patch.object(quenvelt, "RESULTS", 7):
+            report = self.cluster(*acl, groups=groups, **answers).examine()
+        self.assertEqual(sum(bool(entry["ways"]) for entry in report["guests"]), 7)
+        self.assertEqual(report["unknown"], [quenvelt.TOO_MANY])
+        text = quenvelt.show(report)
+        self.assertIn("Guests it can take over: at least 7 of 60", text)
+        self.assertIn("Backups it can delete: at least 0 of 0", text)
+
+    def test_many_notes(self):
+        """Only the first few of those that say the same for another group."""
+        numbers = range(100, 100 + quenvelt.SHOWN + 3)
+        groups = {f"g{number}": set() for number in numbers}
+        acl = [entry("bob@pve", "PVEAuditor", "/vms"), entry("bob@pve", "Store", "/storage"),
+               *[entry(f"g{number}", "Disk", f"/vms/{number}") for number in numbers]]
+        roles = {"Store": [*WHOLE_STORAGE, *SPACE], "Disk": ["VM.Audit", "VM.Config.Disk"]}
+        for some, shown in ((numbers, quenvelt.SHOWN), (numbers[:2], 3)):  # one, the other, both
+            answers = {f"/nodes/one/qemu/{number}/config": {
+                "scsi0": f"disks:vm-{number}-disk-0"} for number in some}
+            report = self.cluster(*acl, groups=groups, roles=roles, **{
+                "/cluster/resources": [guest(number) for number in some],
+                "/nodes/one/storage": [DISKS], **answers}).examine()
+            alike = [note for note in report["notes"] if note.startswith("if you control")]
+            self.assertEqual(len(alike), shown)
+            self.assertEqual(len({note.split(":")[1] for note in alike}), shown)
+            more = [note for note in report["notes"] if " more of these" in note]
+            self.assertEqual(len(more), int(shown == quenvelt.SHOWN))
+            for note in more:
+                self.assertRegex(note, r"^\d+ more .*: if you control the \.\.\.$")
+
+    def test_mixes_of_many_groups(self):
+        """It cannot try all, but it knows which of them take something away."""
+        def world(count, *acl):
+            groups = {f"g{number}": set() for number in range(count)}
+            fake = self.cluster(*acl, groups=groups, roles=roles)
+            return quenvelt.read_world(fake, "bob@pve", quenvelt.Rights(fake)), sorted(groups)
+
+        def mixes(count, *acl, me="bob@pve"):
+            known, names = world(count, *acl)
+            climb = quenvelt.Climb(Fake({}), "bob@pve", known, quenvelt.Release("9.3.1"))
+            return climb.mixes(known, names, me), climb.cut
+
+        roles = {"Con": ["VM.Audit", "VM.Console"], "Net": ["SDN.Use"], "Pow": ["VM.PowerMgmt"]}
+        names = tuple(f"g{number}" for number in range(6))
+        single = [(name,) for name in names]
+        found, cut = mixes(4)
+        self.assertEqual((len(found), cut), (15, False))
+        self.assertEqual(mixes(6), ([*single, names], False))
+        self.assertEqual(mixes(6, entry("g1", "Con", "/vms/100"), entry("g2", "Con", "/vms"))[0],
+                         [*single, names])
+        without = [*single, names[:1] + names[2:], names]
+        for acl in ([entry("g1", "NoAccess", "/storage")],
+                    [entry("g1", "Pow", "/vms/100"), entry("g2", "Con", "/vms")],
+                    [entry("g1", "Pow", "/vms/100"), entry("g2", "Con", "/")],
+                    [entry("g1", "Pow", "/vms/100"), entry("bob@pve", "Con", "/vms")],
+                    [entry("g1", "Net", "/vms/100"), entry("g1", "Con", "/vms")]):
+            self.assertCountEqual(mixes(6, *acl)[0], without)
+        # Nobody asks for this privilege there, and the entry of bob does not count for others.
+        acl = [entry("g1", "Pow", "/vms/100"), entry("g2", "Net", "/vms")]
+        self.assertEqual(len(mixes(6, *acl)[0]), 7)
+        acl = [entry("g1", "Pow", "/vms/100"), entry("bob@pve", "Con", "/vms")]
+        self.assertEqual(len(mixes(6, *acl, me=None)[0]), 7)
+        denied = [entry(name, "NoAccess", "/storage") for name in names[:5]]
+        self.assertFalse(mixes(6, *denied[:4])[1])
+        self.assertTrue(mixes(6, *denied)[1])  # so it says that there may be more
+        # Two of six are needed, and a third one takes the rights away.
+        acl = [entry("g0", "Con", "/vms/100"), entry("g3", "Pow", "/vms/100"),
+               entry("g5", "NoAccess", "/vms/100")]
+        report = self.cluster(*acl, groups={name: set() for name in names}, roles=roles,
+                              **{"/nodes/one/qemu/100/config": {"ostype": "l26"}}).examine()
+        self.assertEqual(report["unknown"], [])
+        self.assertIn("VM.PowerMgmt", report["guests"][0]["ways"][0]["needs"])
+
+    def test_a_guest_that_may_be_in_one_of_two_pools(self):
+        """Both explain its rights of now. A group has more in only one of them."""
+        acl = [entry("bob@pve", "See", "/pool/a"), entry("bob@pve", "See", "/pool/b"),
+               entry("ops", "Agent", "/pool/a/x"), entry("new", "Agent", "/pool/a")]
+        for pool, where in ((acl[0], "a"), (acl[1], "b")):
+            found = self.ways(*acl, groups={"ops": set(), "new": set()}, pools={
+                where: ["/vms/100"]})
+            self.assertEqual([step["only"] for step in found], [
+                "if it is not in the pool b and if the agent runs in the guest and allows it"])
+            self.assertTrue(how(found)[0].startswith('create a new user in the group "new"'), pool)
+
+    def test_a_number_with_backups_of_both_kinds(self):
+        """Each of them is a guest of its own that somebody deleted."""
+        saved = [backup(150, 2, subtype="lxc"), backup(150, 1)]
+        saved[0]["volid"] = saved[0]["volid"].replace("qemu", "lxc")
+        report = self.cluster(
+            entry("bob@pve", "Use", "/"), who=[], roles={"Use": [
+                "VM.Allocate", "VM.PowerMgmt", "VM.Console", *WHOLE_STORAGE, *SPACE]},
+            **{"/cluster/resources": [], "/cluster/nextid": "150",
+               "/nodes/one/storage": [BACKUPS, DISKS], SAVED: "ostype: l26\n",
+               "/nodes/one/storage/bk/content?backup": saved}).examine()
+        self.assertEqual([(entry["id"], entry["type"]) for entry in report["guests"]],
+                         [(150, "lxc"), (150, "qemu")])
+        self.assertEqual([len(entry["ways"]) for entry in report["guests"]], [1, 1])
+
+    def test_rights_that_nothing_explains(self):
+        """A storage in two pools that it does not see. A note says that it is left out."""
+        acl = [entry("bob@pve", "PVEAuditor", "/storage/bk"),
+               entry("a", "Space", "/pool/dark"), entry("a", "Allot", "/pool/deep"),
+               entry("ops", "Store", "/storage/bk")]
+        roles = {"Space": SPACE, "Allot": ["Datastore.AllocateTemplate"],
+                 "Store": [*WHOLE_STORAGE, *SPACE]}
+        for pools, count in (({"dark": ["/storage/bk"], "deep": ["/storage/bk"]}, 1),
+                             ({"dark": ["/storage/bk"]}, 0)):
+            report = self.cluster(*acl, groups={"a": {"bob@pve"}, "ops": set()}, pools=pools,
+                                  roles=roles, **{"/nodes/one/storage": [BACKUPS]}).examine()
+            self.assertEqual(report["unknown"], [
+                "the permissions that it can see do not explain its rights on /storage/bk"] * count)
+        report = self.cluster(*acl, groups={"a": {"bob@pve"}}, pools={
+            "dark": ["/storage/bk"], "deep": ["/storage/bk"]}, roles=roles, who=self.BOB[:1],
+            **{"/nodes/one/storage": [BACKUPS]}).examine()
+        self.assertEqual(report["unknown"], [])  # it can change nothing
 
     def test_leave_a_group_that_denies_a_pool(self):
         """It does not know the guests in there, but that it gets rights on them."""
@@ -5259,7 +6749,7 @@ class Changes(unittest.TestCase):
     def test_a_node_after_a_change(self):
         """Another group lets it use the monitor of version 8, or share a folder of the node."""
         roles = {"Whole": ["Sys.Modify"], "Watch": ["VM.Audit", "VM.Monitor"],
-                 "Folder": ["Mapping.Modify", "Mapping.Use"],
+                 "Folder": ["Mapping.Modify", "Mapping.Use"], "Look": ["Mapping.Audit"],
                  "Disk": ["VM.Audit", "VM.Config.Disk", "VM.PowerMgmt", AGENT_RIGHT]}
 
         # On version 8, one who may change all users could make a token for root@pam.
@@ -5267,10 +6757,10 @@ class Changes(unittest.TestCase):
                *(entry("bob@pve", "PVEUserAdmin", f"/access/{path}")
                  for path in ("groups/ops", "groups/own", "realm/pve"))]
 
-        def control(*acl, version="9.3.1"):
+        def control(*acl, version="9.3.1", **more):
             groups = {"ops": set(), "own": {"bob@pve"}}
             return self.cluster(*acl, groups=groups, roles=roles, who=who,
-                                **{"/version": {"version": version}}).examine()
+                                **{"/version": {"version": version}}, **more).examine()
 
         monitor = entry("ops", "Whole", "/", 0), entry("ops", "Watch", "/vms/100")
         report = control(*monitor, version="8.4.1")
@@ -5292,11 +6782,99 @@ class Changes(unittest.TestCase):
         self.assertIn("share a folder of node one", report["full_control"][0]["how"])
         self.assertEqual(control(folder[0])["full_control"], [])
         self.assertEqual(control(folder[1])["full_control"], [])
+        # It may not list this one now, so it does not know if it is still there.
+        folder = entry("ops", "Folder", "/mapping/dir/share"), folder[1]
+        gone = {"/cluster/mapping/dir": []}
+        only = control(*folder, **gone)["full_control"][0]["only"]
+        self.assertIn("if the folder mapping share is still there", only)
+        sees = entry("bob@pve", "Look", "/mapping/dir/share")
+        self.assertEqual(control(*folder, sees, **gone)["full_control"], [])
+        report = control(*folder, sees, **{"/cluster/mapping/dir": [{"id": "share"}]})
+        self.assertNotIn("still there", report["full_control"][0]["only"])
         # Without a change it is the shorter way.
         report = control(*monitor, *(entry("bob@pve", e["roleid"], e["path"], 0) for e in monitor),
                          version="8.4.1")
         self.assertEqual(how(report["full_control"]), [
             "run commands as root on node one with the monitor of guest 100"])
+
+    def test_backups_that_need_another_account_first(self):
+        """The conditions for this account also count for what it can delete."""
+        factor = "if it gets past the second factor that the realm pve asks for"
+        sees = [entry("bob@pve", "PVEAuditor", "/access"),
+                entry("bob@pve", "Change", "/access/groups")]
+        resets = entry("bob@pve", "Realm", "/access/realm/pve")
+        stores = [entry(who, "Store", "/storage/bk") for who in ("bob@pve", "ann@pve")]
+        ann = entry("ann@pve", "Backup", "/vms/100")
+        own = entry("bob@pve", "Backup", "/vms/100")
+        ops = [entry("ops", "Backup", "/vms/100")]
+        roles = {"Change": ["User.Modify"], "Realm": ["Realm.AllocateUser"],
+                 "Backup": ["VM.Backup"], "Store": [*WHOLE_STORAGE, *SPACE]}
+
+        def counts(*acl, tfa="type=oath", number=1, turn=False):
+            realm = {"realm": "pve", "type": "pve", **({"tfa": tfa} if tfa else {})}
+            fake = Cluster("bob@pve", [*sees, *stores, *acl], roles, {"ops": set()}, **{
+                "/access/users": [{"userid": "bob@pve"}, {"userid": "ann@pve"}],
+                "/access/domains": [realm], "/access/tfa": [], "/nodes/one/storage": [BACKUPS],
+                "/nodes/one/storage/bk/content?backup": [
+                    backup(100, when) for when in range(1, number + 1)]})
+            climb = quenvelt.climb
+
+            def turned(*args):
+                full, found, unknown = climb(*args)
+                return full, found[::-1], unknown
+
+            with mock.patch.object(quenvelt, "climb", turned if turn else climb):
+                self.found = fake.examine()["backups"][0]
+            return self.found["deletable"], self.found["maybe"]
+
+        self.assertEqual(counts(ann, resets), (0, 1))
+        self.assertEqual(self.found["ways"], [{
+            "how": "set a new password for ann@pve and delete 1 more of them", "only": factor,
+            "needs": ["User.Modify on /access/groups", "Realm.AllocateUser on /access/realm/pve",
+                      "VM.Backup", "Datastore.AllocateSpace on /storage/bk"]}])
+        self.assertEqual(counts(ann, resets, number=2), (1, 1))  # it can prune the older one
+        self.assertEqual(counts(ann, resets, tfa=None), (1, 0))
+        self.assertEqual(counts(ann, resets, own), (1, 0))
+        self.assertEqual(counts(ann), (0, 0))
+        for turn in (False, True):  # a way without a condition counts first
+            self.assertEqual(counts(ann, resets, *ops, turn=turn), (1, 0))
+            self.assertEqual(len(self.found["ways"]), 1)
+            self.assertIn('add bob@pve to the group "ops"', self.found["ways"][0]["how"])
+
+    def test_a_note_names_the_condition(self):
+        """What it gets later may depend on the second factor of another account."""
+        acl = [entry("bob@pve", "PVEAuditor", "/access"),
+               entry("bob@pve", "PVEUserAdmin", "/access"),
+               entry("ann@pve", "PVEVMUser", "/vms")]
+        for tfa, end in (({}, "ann@pve"), ({"tfa": "type=oath"}, "ann@pve (if it gets past the "
+                         "second factor that the realm pve asks for)")):
+            fake = Cluster("bob@pve", acl, **{
+                "/access/users": [{"userid": "bob@pve"}, {"userid": "ann@pve"}],
+                "/access/domains": [{"realm": "pve", "type": "pve", **tfa}], "/access/tfa": []})
+            note = [note for note in fake.examine()["notes"] if "may not list now" in note]
+            self.assertEqual(note, [
+                "it gets rights on all guests, which it may not list now, if it does this first: "
+                f"set a new password for {end}"])
+
+    def test_a_hidden_pool_that_takes_rights_away(self):
+        """Its own entry on a storage does not count then, and this is no contradiction."""
+        acl = [entry("bob@pve", "PVEAuditor", "/access"),
+               entry("bob@pve", "PVEUserAdmin", "/access"),
+               entry("bob@pve", "PVEAuditor", "/storage/bk"), entry("ops", "PVEVMUser", "/vms"),
+               entry("bob@pve", "NoAccess", "/pool/lab")]
+        fake = Cluster("bob@pve", acl, groups={"ops": set()}, pools={"lab": ["/storage/bk"]}, **{
+            "/access/users": [{"userid": "bob@pve"}]})
+        self.assertEqual(fake.on("/storage/bk"), {})
+        report = fake.examine()
+        self.assertEqual(report["unknown"], [])
+        self.assertIn('rights on all guests', report["notes"][0])
+        # Without such a pool, the server does not say why.
+        fake = Cluster("bob@pve", acl[:-1], groups={"ops": set()}, **{
+            "/access/users": [{"userid": "bob@pve"}]})
+        rights_of = fake.rights_of
+        fake.rights_of = lambda who, path: {} if path == "/storage/bk" else rights_of(who, path)
+        rights = quenvelt.Rights(fake)
+        self.assertIsNone(quenvelt.read_world(fake, "bob@pve", rights))
 
     def test_a_login_server_of_its_own(self):
         """Such a realm believes whatever its server says, and it may choose another server."""
@@ -5328,6 +6906,7 @@ class Changes(unittest.TestCase):
         self.assertEqual(full(ann, sees, entry("bob@pve", "Realms", "/access/realm/corp")), [])
         # Nobody there who can do more
         self.assertEqual(full(sees, realm), [])
+        self.assertEqual(self.maybe, [])
         self.assertEqual(full(entry("ann@corp", "PVEVMUser", "/vms"), sees, realm), [])
         # Members of a group, and a token that does this
         fake = self.cluster(entry("ops", "Administrator"), sees, realm, who=(), roles=roles,
@@ -5337,6 +6916,9 @@ class Changes(unittest.TestCase):
         token = [entry("bob@pve!t", "Realms", "/access/realm"),
                  entry("bob@pve!t", "PVEAuditor", "/access")]
         self.assertEqual(how(full(ann, sees, realm, *token, user="bob@pve!t")), [ldap])
+        own = [{**step, "ugid": "ann@corp!t"} for step in token]  # its user can do more than this
+        own += [entry("ann@corp", role, "/access/realm") for role in ("Administrator", "Realms")]
+        self.assertEqual(how(full(ann, *own, user="ann@corp!t")), [ldap])
         # The second factor of the realm is a setting of the realm, but not that of the user.
         self.assertEqual(how(full(ann, sees, realm, tfa="oath")), [
             f"switch off the second factor of the realm corp, {ldap}"])
@@ -5349,14 +6931,24 @@ class Changes(unittest.TestCase):
         self.assertEqual(how(found), [f"remove the second factor of ann@corp, {ldap}"])
         self.assertNotIn("only", found[0])
         self.assertIn("User.Modify on /access/groups", found[0]["needs"])
+        both = [*token, entry("bob@pve!t", "PVEUserAdmin", "/access")]
+        found = full(ann, sees, change, realm, *both, factors=factor, user="bob@pve!t")
+        self.assertEqual(how(found), [ldap])  # a token may not remove it
+        self.assertEqual(found[0]["only"], "if it gets past the second factor of this user")
         # It does not list the second factors of all users.
-        found = full(ann, {**sees, "propagate": 0}, realm)
+        some = {**sees, "propagate": 0}
+        found = full(ann, some, realm)
         self.assertEqual(found[0]["only"], "if this user has no second factor")
+        fake = self.cluster(ann, some, realm, entry("bob@pve", "PVEUserAdmin", "/access/groups/x"),
+                            who=(), roles=roles, groups={"x": {"ann@corp"}},
+                            **{"/access/domains": [{"realm": "corp", "type": "ldap"}]})
+        self.assertEqual([step for step in fake.examine()["full_control"] if "only" in step], [])
         # One that is switched off stays so, unless it may change this user.
         off = [{"userid": "ann@corp", "enable": 0}]
         self.assertEqual(full(ann, sees, realm, users=off), [])
         found = full(ann, sees, change, realm, users=off)
         self.assertIn("switched off, but it can switch it on", found[0]["only"])
+        self.assertIn("User.Modify on /access/groups", found[0]["needs"])
         # Another user of the realm may only have rights on a guest.
         report = self.cluster(entry("ann@corp", "Agent", "/vms/100"), sees, realm,
                               entry("bob@pve", "See", "/vms"), who=(), roles=roles,
@@ -5373,8 +6965,163 @@ class Changes(unittest.TestCase):
              users=[{"userid": "ann@corp"}])
         self.assertEqual(self.maybe[0], "ann@corp")
         self.assertNotIn("*", self.maybe)
+        users = [{"userid": name} for name in ("ann@corp", "eve@pve", "bob@corp")]
+        for right, more in (("PVEAuditor", []), ("See", ["*"])):
+            acl = [{**step, "ugid": "bob@corp"}
+                   for step in (realm, entry("", right, "/access/groups"))]
+            full(ann, *acl, users=users, user="bob@corp")
+            self.assertEqual(self.maybe, ["ann@corp", *more])
+        # A user that it can also make a token for is only named once.
+        fake = self.cluster(ann, realm, entry("bob@pve", "PVEUserAdmin", "/access/groups/x"),
+                            who=(), roles=roles, groups={"x": {"ann@corp"}}, **{
+                                "/version": {"version": "8.4.1"}, "/access/users": users,
+                                "/access/domains": [{"realm": "corp", "type": "ldap"}]})
+        self.assertEqual(sorted(fake.examine()["maybe"]["users"]), ["*", "ann@corp", "bob@corp"])
         full(ann, realm, kind="pam")
         self.assertNotIn("MAYBE", self.text)
+
+    def test_what_a_login_from_a_provider_cannot_do(self):
+        """Such a user has no password in Proxmox, which some changes ask for."""
+        roles = {"Realms": ["Realm.Allocate"], "Change": ["User.Modify", "Realm.AllocateUser"]}
+        first = "send the logins of the realm corp to an OpenID provider of its own and log in as "
+        words = "log in as ann@corp and set a new password"
+        for kind, words in (("openid", None), ("ldap", words)):
+            realms = [{"realm": "pve", "type": "pve"}, {"realm": "corp", "type": kind}]
+            fake = self.cluster(
+                entry("bob@pve", "PVEAuditor", "/access"), entry("eve@pve", "Administrator"),
+                entry("bob@pve", "Realms", "/access/realm", 0),
+                entry("ann@corp", "Change", "/access"), who=(), roles=roles,
+                **{"/access/domains": realms, "/access/users": [
+                    {"userid": name} for name in ("bob@pve", "ann@corp", "eve@pve")]})
+            found = fake.examine()["full_control"]
+            self.assertEqual(len(found), bool(words))
+            if words:
+                self.assertIn(words, found[0]["how"])
+            else:
+                self.assertNotIn(first, str(found))
+
+    def test_a_group_from_a_provider(self):
+        """Whoever adds a realm says in which groups its users are, if their names fit."""
+        roles = {"Realms": ["Realm.Allocate"]}
+        sees = entry("bob@pve", "PVEAuditor", "/access")
+        realm = entry("bob@pve", "Realms", "/access/realm")
+
+        def full(group, version="9.3.1", realms=(), acl=(sees, realm), role="Administrator"):
+            fake = self.cluster(
+                *acl, entry(group, role), who=(), roles=roles, groups={group: set()},
+                **{"/access/domains": [{"realm": "pve", "type": "pve"}, *realms],
+                   "/version": {"version": version}})
+            self.report = fake.examine()
+            return self.report["full_control"]
+
+        end = 'log in as a new user in the group "{}", which gives it every right'
+        new = "add the realm {} with an OpenID provider of its own and "
+        found = full("staff-office")
+        self.assertEqual(found, [{"how": new.format("office") + end.format("staff-office"),
+                                  "needs": ["Realm.Allocate on /access/realm"]}])
+        self.assertEqual(len(full("staff-office", "8.4.1")), 1)
+        self.assertEqual(full("staff-office", "8.3.1"), [])
+        self.assertEqual(full("staff-office", acl=(sees,)), [])
+        for group in ("staff", "-office", "staff-", "staff-o", "staff-1st", "staff-pam",
+                      "staff-" + "x" * 33):
+            groups = [{"realm": "pam", "type": "pam"}]
+            self.assertEqual(full(group, realms=groups), [], group)
+        # Every - can be the one between both names.
+        self.assertIn("add the realm b-cd with", full("a-b-cd")[0]["how"])
+        # A realm that is there has to be of this kind.
+        office = {"realm": "office", "type": "openid"}
+        self.assertEqual(how(full("staff-office", realms=[office])), [
+            "send the logins of the realm office to an OpenID provider of its own and "
+            + end.format("staff-office")])
+        for kind in ("ldap", "ad"):
+            self.assertEqual(full("staff-office", realms=[{**office, "type": kind}]), [])
+        # A group with fewer rights
+        full("staff-office", role="Agent", acl=(sees, realm, entry("bob@pve", "See", "/vms")))
+        join = 'log in as a new user in the group "staff-office"'
+        self.assertEqual(how(self.report["guests"][0]["ways"]),
+                         [new.format("office") + f"{join} and {self.RUNS}"])
+        # If it does not see what the groups may do, it can only say which ones it can join.
+        sees = entry("bob@pve", "PVEAuditor", "/access/groups")
+        for version, want in (("9.3.1", ["staff-office"]), ("8.3.1", [])):
+            self.assertEqual(full("staff-office", version, acl=(sees, realm)), [])
+            self.assertEqual(self.report["maybe"]["groups"], want)
+
+    def test_remove_an_entry_that_gives_it_less(self):
+        """Some rights on a path are enough to remove the entries of others there."""
+        roles = {"Less": ["VM.Audit", "VM.Allocate"]}
+        sees = [entry("bob@pve", "PVEAuditor", "/access")]
+        whole = entry("bob@pve", "Agent", "/vms")
+
+        def ways(*acl, groups=None, user="bob@pve", **more):
+            return self.ways(*sees, *acl, who=(), roles=roles, groups=groups, user=user, **more)
+
+        found = ways(whole, entry("bob@pve", "Less", "/vms/100"))
+        self.assertEqual(found, [{
+            "how": f"remove the permissions of bob@pve on /vms/100 and {self.RUNS}",
+            "needs": ["VM.Allocate on /vms/100", AGENT_RIGHT],
+            "only": "if the agent runs in the guest and allows it"}])
+        # It needs this right there, and it can only remove what it has itself.
+        roles["Other"] = ["VM.Audit", "VM.Console"]
+        self.assertNotIn("remove", str(ways(whole, entry("bob@pve", "Other", "/vms/100"))))
+        self.assertNotIn("remove", str(ways(whole, entry("bob@pve", "NoAccess", "/vms/100"))))
+        self.assertNotIn("remove", str(ways(entry("bob@pve", "Less", "/vms/100"))))
+        # The entries of its groups
+        groups = {"a": {"bob@pve"}, "b": {"bob@pve"}, "c": set()}
+        acl = [entry(name, "Less", "/vms/100") for name in "abc"]
+        found = ways(entry("bob@pve", "Agent", "/vms"), *acl, groups=groups)
+        self.assertIn('remove the permissions of the group "a" and the group "b" on /vms/100 and',
+                      found[0]["how"])
+        # A token has those of its user as well.
+        token = [{**step, "ugid": "bob@pve!t", "type": "token"} for step in (sees[0], whole)]
+        found = ways(whole, entry("bob@pve", "Less", "/vms/100"), *token, user="bob@pve!t")
+        self.assertEqual(found, [])  # it has no right on this guest itself
+        roles["More"] = ["VM.Audit", "VM.Allocate", AGENT_RIGHT]
+        less = {**entry("bob@pve", "Less", "/vms/100"), "ugid": "bob@pve!t", "type": "token"}
+        whole = entry("bob@pve", "More", "/vms")
+        found = ways(whole, *token, less, user="bob@pve!t")
+        self.assertIn("remove the permissions of bob@pve!t on /vms/100 and", found[0]["how"])
+        found = ways(whole, entry("bob@pve", "Less", "/vms/100"), *token, less, user="bob@pve!t")
+        self.assertIn("of bob@pve and bob@pve!t on /vms/100 and", found[0]["how"])
+        whole = entry("bob@pve", "Agent", "/vms")
+        # Without the right to see all entries, there is only a note.
+        fake = self.cluster(whole, entry("bob@pve", "Less", "/vms/100"), who=(), roles=roles)
+        self.assertEqual(fake.examine()["notes"], [
+            "with VM.Allocate on /vms/100, it may remove the permissions there that give it less "
+            f"than it has on others. This would add: {AGENT_RIGHT}"])
+
+    def test_remove_an_entry_on_another_path(self):
+        """The same goes for storages, pools and networks, and for some of them at once."""
+        roles = {"Store": ["Datastore.Allocate", AUDIT], "Space": [*SPACE, AUDIT],
+                 "Net": ["SDN.Allocate", "SDN.Audit"], "Both": ["SDN.Use", "SDN.Audit"],
+                 "Copy": ["VM.Audit", "VM.Clone"], "Pool": ["Pool.Allocate", "Pool.Audit"],
+                 "New": ["VM.Allocate", "VM.PowerMgmt", AGENT_RIGHT, "Pool.Audit"]}
+        sees = [entry("bob@pve", "PVEAuditor", "/access")]
+        lan = "/sdn/zones/localnetwork/vmbr0"
+        config = {"agent": 1, "scsi0": "disks:vm-100-disk-0", "net0": "virtio=x,bridge=vmbr0"}
+        answers = {"/nodes/one/storage": [DISKS], "/nodes/one/qemu/100/config": config}
+        acl = [*sees, entry("bob@pve", "New", "/vms"), entry("bob@pve", "Copy", "/vms/100"),
+               entry("bob@pve", "Space", "/storage"), entry("bob@pve", "Both", "/sdn")]
+        store, net = entry("bob@pve", "Store", "/storage/disks"), entry("bob@pve", "Net", lan)
+
+        def ways(*more, version="9.3.1", **given):
+            return self.ways(*acl, *more, who=(), roles=roles,
+                             **{**answers, "/version": {"version": version}, **given})
+
+        end = " and clone it as a new guest and open that"
+        self.assertEqual(how(ways()), [end[5:]])
+        self.assertEqual(how(ways(store)),
+                         [f"remove the permissions of bob@pve on /storage/disks{end}"])
+        for version, only in (("9.3.1", False), ("9.2.1", True), ("8.4.1", None)):
+            found = [step for step in ways(net, version=version) if lan in step["how"]]
+            old = ["with libpve-access-control 9.2.3 or later" in step["only"] for step in found]
+            self.assertEqual(old, [] if only is None else [only], version)
+        self.assertEqual(how(ways(net, store)), [
+            f"remove the permissions of bob@pve on {lan}, /storage/disks{end}"])
+        # The rights of a pool do not count for new guests in it while it has less there.
+        acl[1] = entry("bob@pve", "New", "/pool")
+        self.assertEqual(ways(entry("bob@pve", "Pool", "/pool/lab"), pools={"lab": []})[0]["how"],
+                         "remove the permissions of bob@pve on /pool/lab and clone it as a new "
+                         "guest in the pool lab and open that")
 
     def test_a_better_way_after_a_change(self):
         """A way under a condition does not hide one without any."""
@@ -5615,6 +7362,40 @@ class Report(unittest.TestCase):
         found, text = others({"/": [ADMIN], "/nodes/one": ["Sys.PowerMgmt"]})
         self.assertEqual(found, [])
         self.assertNotIn("may lead further", text)
+
+    def test_a_linux_password_on_one_of_the_nodes(self):
+        """It counts what the node allows that somebody connects to, not only the first one."""
+        package = "libpve-access-control"
+        rights = {"/access/realm/pam": ["Realm.AllocateUser"],
+                  "/access/groups/staff": ["User.Modify"], "/nodes": ["Sys.Audit"]}
+
+        def ask(versions, packages, first="one", **more):
+            answers = {"/nodes": [{"node": node, **more.get(node, {})} for node in versions],
+                       "/version": {"version": versions[first]},
+                       "/access/groups": [{"groupid": "staff", "users": ""}]}
+            for node, version in versions.items():
+                answers[f"/nodes/{node}/version"] = {"version": version}
+                answers[f"/nodes/{node}/storage"] = []
+                answers[f"/nodes/{node}/apt/versions"] = [
+                    {"Package": package, "OldVersion": packages[node]}] if node in packages else []
+            fake = Fake(rights, {"/nodes": ["Sys.Audit"]}, answers=answers)
+            found = quenvelt.examine(fake, "bob@pve")["others"]
+            self.assertTrue(all("password of a Linux account" in step["how"] for step in found))
+            return [step.get("only") for step in found]
+
+        mixed, old = {"one": "9.3.1", "two": "8.4.1"}, f"with {package} older than 9.2.4"
+        for first in mixed:
+            self.assertEqual(ask(mixed, {"one": "9.2.4"}, first), ["if you connect to node two"])
+        new = dict.fromkeys(("one", "two"), "9.3.1")
+        self.assertEqual(ask(new, {"one": "9.2.4", "two": "9.2.4"}), [])
+        self.assertEqual(ask(new, {"one": "9.2.4", "two": "9.2.3"}), ["if you connect to node two"])
+        self.assertEqual(ask(new, {"one": "9.2.3", "two": "9.2.3"}), [None])
+        self.assertEqual(ask(new, {}), [old])
+        self.assertEqual(ask(new, {"one": "9.2.4"}), [f"if you connect to node two and {old}"])
+        self.assertEqual(ask(mixed, {}), ["if you connect to node two",
+                                          f"if you connect to node one and {old}"])
+        # Nobody can connect to one that is off.
+        self.assertEqual(ask(mixed, {"one": "9.2.4"}, two={"status": "offline"}), [])
 
     def test_note_about_guests_that_are_not_listed(self):
         for privs, notes in ((["VM.Backup"], 1), (["Datastore.Audit"], 0), (["VM.Audit"], 0)):
@@ -5873,6 +7654,15 @@ class Login(unittest.TestCase):
         self.server.server_close()
         with self.assertRaisesRegex(quenvelt.Failure, "no answer from .*refused"):
             self.api.get("/version")
+
+    def test_a_question_that_the_server_refuses(self):
+        """The message says which one it was."""
+        given = ["127.0.0.1", "-P", str(self.server.server_port), "-u", "bob@pve!t", "-p", "x"]
+        for status, want in ((403, "did not answer the question /version: 403 Forbidden"),
+                             (401, r"refused the login of bob@pve!t")):
+            with mock.patch.object(Server, "status", status):
+                with self.assertRaisesRegex(quenvelt.Failure, "127.0.0.1 " + want):
+                    quenvelt.main(given)
 
     def test_other_errors_of_the_login(self):
         with mock.patch.object(Server, "status", 500):
