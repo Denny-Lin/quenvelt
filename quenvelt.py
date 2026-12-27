@@ -69,6 +69,9 @@ STARTS_AGAIN = {  # but going back to a snapshot does not, if the guest runs bef
     "qemu": Rule("qemu-server", "9.2.16", (9, 2, 29)),
     "lxc": Rule("pve-container", "6.1.21", (9, 2, 31)),
 }
+# What a way into a virtual machine changes with one of these alone counts at once, while it runs:
+# the settings for cloud-init and the medium in a drive.
+CHANGE_AT_ONCE = {"VM.Config.Cloudinit"}, {"VM.Config.Network"}, {"VM.Config.CDROM"}
 KNOWS_GUESTS = {  # no restore over another guest without allow-identity-mismatch
     "qemu": Rule("qemu-server", "9.2.21", (9, 2, 33)),
     "lxc": Rule("pve-container", "6.1.25", (9, 2, 33)),
@@ -98,6 +101,8 @@ SNAPSHOTS_OF_FILES = {"lvm", *FOLDERS} - SNAPSHOTS
 NO_SNAPSHOTS = {*NO_NEW_DISKS, "esxi"}
 ONLY_THE_NEWEST = {"zfspool", "zfs", "lvm"}  # a guest cannot go back to an older one there
 SHARED_FOLDERS = (8, 4)  # the first version that lets a virtual machine open a folder of its node
+# It takes the first of these for a folder, and the others if some settings are in the way.
+FOLDER_SETTINGS = ["VM.Config.Disk", "VM.Config.HWType", "VM.Config.Memory", "VM.Config.CPU"]
 # Before, such a machine only starts if its settings have a plain number as the size of its memory
 # and not "current=2048", or with NUMA.
 SHARES_WITHOUT_SIZE = Rule("qemu-server", "9.2.16", (9, 2, 29))
@@ -183,7 +188,10 @@ NOT_CHANGED = "if it still has the settings of its last backup"  # when it may n
 SAME_AS_NOW = "if the snapshot, which could not be read, has the same settings as the guest now"
 # The settings with which somebody with few rights gets furthest.
 MOST_OPEN = {
-    "qemu": {"agent": 1, "ostype": "l26", "ide2": "x:vm-1-cloudinit,media=cdrom"},
+    "qemu": {
+        "agent": 1, "ostype": "l26", "ide2": "x:vm-1-cloudinit,media=cdrom",
+        "ide3": "none,media=cdrom", "boot": "order=ide3",
+    },
     "lxc": {"cmode": "shell"},
 }
 # Where a copy comes from. The settings of a backup may be others than those of the guest.
@@ -201,13 +209,14 @@ Place = collections.namedtuple("Place", "words name rights needs known stop duri
 # or if the way into it changed them, if it did so, see plug, and this way.
 Machine = collections.namedtuple(
     "Machine",
-    "name kind node rights more only users mine config changed plug how",
-    defaults=[False, ("", (), None, False), ""],
+    "name kind node rights more only users mine config changed plug how after placed",
+    defaults=[False, ("", (), None, False), "", None, {}],
 )
 # What a way has only for the program: if it leads into a copy, this copy as a machine, the settings
-# that the guest has afterwards, None if nobody knows them, and if it is only there for the disks
-# of other guests, as there is a better one.
-INSIDE = ("copy", "machine", "then", "spare")
+# that the guest has afterwards, None if nobody knows them, if it is only there for the disks of
+# other guests, as there is a better one, and after a move into a pool, the rights on the guest, the
+# path of the pool, and the rights that come from it.
+INSIDE = ("copy", "machine", "then", "spare", "after")
 DISK_ELSEWHERE = (
     "it can start the disk of another guest, or a copy of it, as a new guest, but whether it can "
     "open the disk of this one there was not looked into"
@@ -2667,14 +2676,17 @@ def vm_ways(rights, config, cd, version, instead=None, image=None):
         (images, own), needs = cd, ["VM.Config.CDROM", *power]
         only = ENCRYPTED
         order = [] if starts_from_cd(config or {}) else ["VM.Config.Disk"]
+        alone = own and rights.issuperset(order)
         # With a screen, it can choose the CD in the boot menu.
-        if {"VM.PowerMgmt", "VM.Console"} <= rights and screen is not None:
+        if {"VM.PowerMgmt", "VM.Console"} <= rights and screen is not None and not (
+            screen and alone
+        ):
             if not own:
                 only += " and one of the CD images starts a system"
             only = also(only, screen or None)
             how = f"{first}start it from another CD and open its disk"
             ways.append(way(how, *needs, "VM.Console", *shows, *images, only=only))
-        elif own and rights.issuperset(order):
+        elif alone:
             how = "upload a CD image that opens the disk by itself and start it from that"
             how += other
             ways.append(way(how, *needs, *order, *images, only=also(only, later)))
@@ -3861,25 +3873,27 @@ class Guests:
             return self.taken(settings, guest["node"], f"guest {guest['vmid']}", has)
 
         # Without what waits for its next start, which can be in the way.
-        drops = power and guest.get("status") == "stopped" and not resumes(config)
+        drops = power and guest.get("status") in ("stopped", "running") and not resumes(config)
         drops = drops and self.later(guest, config or {}) != config
         able = config is not None and "VM.Snapshot" in mine and (drops or not power) and (
             self.takes_snapshots(kind, guest["node"], config)
         )
         if able is not False and not (known or "").startswith("once"):
             by_snapshot = (["VM.Snapshot"], "restart it with a snapshot", None)
-            for step in direct(config, by_snapshot, False):
+            its = mine - {"VM.PowerMgmt"} if runs else mine
+            for step in self.direct_ways(guest, its, config, by_snapshot):
                 when = known
-                if runs and any(need.startswith("VM.Config.") for need in step["needs"]):
+                changes = {need for need in step["needs"] if need.startswith("VM.Config.")}
+                if runs and changes and not (kind == "qemu" and changes in CHANGE_AT_ONCE):
                     # The guest has to stop first, or the change is not in the snapshot.
                     if version.has(asks):
                         continue
                     when = version.before(asks)
-                how, needs = step["how"], step["needs"]
+                how, needs = step["how"], [*dict.fromkeys([*step["needs"], *start])]
                 if "VM.Snapshot" not in needs:
                     if runs:
                         continue
-                    needs = [*needs, "VM.Snapshot", *start]
+                    needs = [*step["needs"], "VM.Snapshot", *start]
                     how = f"start it with a snapshot and {how}"
                 reads = {"reads": True} if step.get("reads") else {}
                 only = also(able, when, locked, step.get("only"), busy(config))
@@ -4100,7 +4114,13 @@ class Guests:
             as_now = replace == "itself" and guest.get("privileged")
             other = replace == "itself" and guest.get("uid") and uid_of(config)
             other = replace is True or bool(other) and other != guest["uid"]
-            asked = list(self.asked_for(config, kind, version, restored, other, as_now))
+            spots = places(node)
+            # In older versions, a privileged one can take the place of another with VM.Allocate.
+            fewer = version.has(NEW_ONES_UNPRIVILEGED) is not False or replace and not all(
+                held(place.during, "VM.Allocate") for place in spots
+            )
+            fewer = fewer and not as_now
+            asked = list(self.asked_for(config, kind, version, restored, other, fewer))
             settings, users = [*settings, *asked], None
             if settings and not candidate[0].options:
                 continue  # the server takes none for a backup in such an old format
@@ -4117,7 +4137,7 @@ class Guests:
             changed = "" if node == home else f" {'on' if restored else 'to'} node {node}"
             changed += f" without {' and '.join(missing)}" if less else ""
             changed += f"{' and' * less} with {' and '.join(settings)}" if settings else ""
-            for place in places(node):
+            for place in spots:
                 second = self.second(place) if "VM.Clone" in extra else ""
                 if second is None:
                     # Known gap: this only looks for a second number with the same rights.
@@ -4187,15 +4207,16 @@ class Guests:
         return version.either(NO_TEMPLATE_AGAIN, "VM.Config.Options", "VM.Allocate", rights)
 
     @staticmethod
-    def asked_for(config, kind, version, restored, other, as_now):
-        """Options without which newer versions refuse a restore, unless they are not needed.
+    def asked_for(config, kind, version, restored, other, fewer):
+        """Options without which the server can refuse a restore, unless they are not needed.
 
-        other is True if the backup is not of the guest that it replaces, and as_now if this is a
-        container that is privileged already.
+        other is True if the backup is not of the guest that it replaces, and fewer if a container
+        must not get more rights than before.
         """
         if restored and kind == "lxc" and config and not is_on(config.get("unprivileged")):
-            # Without this, it takes Sys.Modify on /. All versions know this option.
-            if not as_now and version.has(NEW_ONES_UNPRIVILEGED) is not False:
+            # A new privileged one takes Sys.Modify on / in newer versions. In place of one that is
+            # not, it takes VM.Allocate in all of them. All versions know this option.
+            if fewer:
                 yield "unprivileged=1"
         knows = version.has(KNOWS_GUESTS[kind]) if other else False
         if knows is not False:  # an older version does not know this one, and then refuses it
@@ -4250,7 +4271,7 @@ class Guests:
         found = [step for step in found if not never(also(known, step.get("only")))]
         if not found:
             return None
-        step = min(found, key=lambda step: "only" in step)  # best without a condition
+        step = min(found, key=rank)
         opens = ["VM.PowerMgmt", *(need for need in step["needs"] if " on " not in need)]
         if starts and DRIVES.isdisjoint(step["needs"]):
             opens = [need for need in opens if need != "VM.PowerMgmt"]
@@ -4515,6 +4536,7 @@ class Guests:
         if self.new_pool:
             pools.append(("/pool", None, self.new_pool))
         moves, tried = [], set()
+        opens = any(held(there, "VM.Config.Disk") for there in (mine, *(one[2] for one in pools)))
         for path, name, there in pools:
             needed = [*needs, held(there, "Pool.Allocate", path)]
             if (name and name == home) or None in needed:
@@ -4524,24 +4546,29 @@ class Guests:
             if same in tried:
                 continue  # another pool with the same rights gives the same answer
             tried.add(same)
-            found = self.ways(guest, config, after, moved=True)
+            sure = [step["after"][0] for step in self.stones(moves, mine) if is_sure([step])]
+            if any(self.tools(after) <= self.tools(rights) for rights in sure):
+                continue  # this one gives it nothing more
+            found = self.ways(guest, config, after, mine)
             found = [step for step in found if not step.get("reads")]
             pool = f"the pool {name}" if name else "a new pool"
-            for step in self.also_inside(found):
+            for step in self.also_inside(found, mine | after):
                 needs_there = after & there - mine
                 needs_all = [f"{n} on {path}" if n in needs_there else n for n in step["needs"]]
                 how = f"move it into {pool} and {step['how']}"
                 kept = {key: step[key] for key in ("copy", "then") if key in step}
+                kept["after"] = after, path, needs_there
                 known = also(only, self.old_pool(name), step.get("only"))
                 moves.append(way(how, *needed, *needs_all, only=known, **kept))
-            if is_sure(self.inside(moves)):
+            if not opens and is_sure(moves):
                 break
-        return self.also_inside(moves)
+        return self.also_inside(moves, mine)
 
-    def also_inside(self, ways):
-        """The best way, and the best one into the guest itself if the first leads into a copy."""
+    def also_inside(self, ways, mine):
+        """The best way, and those after which the guest can open the disks of others."""
         first = best(ways)
-        return first + (best(self.inside(ways)) if first and "copy" in first[0] else [])
+        others = [step for step in self.by_tools(ways, mine) if step is not first[0]]
+        return first + [{**step, "spare": True} for step in others]
 
     def ask_agent(self, guest, mine, ways):
         """Ask the agent of a guest what it allows, once, if one of the ways needs it.
@@ -4612,7 +4639,10 @@ class Guests:
             for step in ways
         ]
 
-    def ways(self, guest, config, mine, moved=False):
+    def ways(self, guest, config, mine, moved=None):
+        """The ways to take over a guest. If it is in another pool by then, moved are the rights
+        on it before that.
+        """
         ways = []
         if guest.get("status") != "deleted":
             right, only = "Permissions.Modify", None
@@ -4676,11 +4706,14 @@ class Guests:
                 now -= then  # a start would end these
             if kind == "lxc" and not found:
                 found = self.overwrite_ways(guest, config, mine)
-            if running and "VM.PowerMgmt" in mine and blocked(guest, "VM.PowerMgmt"):
+            keys = []
+            if may_run(guest) and "VM.PowerMgmt" in mine and blocked(guest, "VM.PowerMgmt"):
                 # The lock keeps it from a restart, but not from its console.
                 keys = self.direct_ways(guest, mine - {"VM.PowerMgmt"}, config)
                 keys = [step for step in keys if step["how"].startswith("press Ctrl+Alt+Del")]
-                found += keys if config is not None else []
+                keys = keys if config is not None else []
+            for step in keys if off else ():
+                step["only"] = also(step.get("only"), "if it runs now")
             for step in found if off else ():
                 if step["how"] in now:
                     step["only"] = also(step.get("only"), "if it runs now")
@@ -4697,7 +4730,7 @@ class Guests:
                     step["needs"].append("VM.PowerMgmt")
                 if busy:
                     step["only"] = also(step.get("only"), busy)
-            ways += [unlocked(guest, step, mine) for step in found]
+            ways += [unlocked(guest, step, mine) for step in found + keys]
             self.wait_for_node(guest, ways)
         # What the backup says, if it cannot see the guest
         saved = config if guest["visible"] else guest.get("saved")
@@ -4721,8 +4754,14 @@ class Guests:
             return found
 
         tries, spare = [go_back], []
-        # A copy is a way too, but only a guest that it gets into itself can open other disks.
-        opens = not moved and guest["visible"] and held(mine, "VM.Config.Disk") and not template
+        # A copy is a way too, but only a guest that it gets into itself can open other disks, and
+        # only with this right, which can come from a pool.
+        pools, own = [moved or ()], mine | (moved or set())
+        if not moved and held(mine, "VM.Allocate"):
+            pools = [*self.pools.values(), self.new_pool or ()]
+        opens = guest["visible"] and not template
+        opens = opens and any(held(rights, "VM.Config.Disk") for rights in (mine, *pools))
+        gains = opens and any(self.tools(there) - self.tools(mine) for there in pools)
         if not moved:
             tries = [
                 lambda: self.move_ways(guest, config, mine),
@@ -4734,9 +4773,10 @@ class Guests:
             ]
         for more in tries:
             least = min(map(rank, ways), default=(4, 0))
-            inner = min(map(rank, self.inside(ways + spare)), default=(4, 0)) if opens else least
-            if least == inner == (0, 0):
-                break
+            stones = self.stones(ways + spare, own) if opens else ways
+            inner = min(map(rank, stones), default=(4, 0))
+            if least == inner == (0, 0) and not (gains and not moved and more is tries[0]):
+                continue
             # One that is no better can still work where the others do not.
             known = {step.get("only") for step in ways}
             for step in more():
@@ -4744,8 +4784,12 @@ class Guests:
                 if "spare" not in step and (rank(step) < least or same):
                     ways.append(step)
                     least = min(least, rank(step))
-                elif opens and rank(step) < inner:
-                    spare += [{**step, "spare": True} for step in self.inside([step])]
+                elif opens and (rank(step) < inner or "after" in step or (
+                    step.get("then") and rank(step) == inner
+                )):
+                    # With other settings, it may see a new disk without a restart. And with other
+                    # rights, it may change more.
+                    spare += [{**step, "spare": True} for step in self.stones([step], own)]
         looks = [name for name in ("Sys.Audit", "Sys.Modify") if name in mine]
         if running and kind == "qemu" and looks and version >= (9,):
             if "Sys.Modify" in self.rights.ask("/"):
@@ -5126,26 +5170,27 @@ class Guests:
             known = self.rights.unsure(f"/vms/{owner}", f"guest {owner}") if other else None
         return needs, nodes, known
 
-    def plug(self, guest, config, step):
+    def plug(self, guest, config, step, mine):
         """What it takes until this guest sees a new disk: the words, the rights, a condition, and
-        if its storage has to take snapshots.
+        if its storage has to take snapshots. mine are the rights on it when it gets the disk.
 
         One that runs only sees it at once with hotplug, which can be off.
         """
-        number, mine = guest["vmid"], guest["mine"]
-        config = step["then"] if "then" in step else config
+        number, config = guest["vmid"], step["then"] if "then" in step else config
+        after, path, _ = step.get("after") or (guest["mine"], None, ())
+        asks = {need.removesuffix(f" on {path}") for need in step["needs"]}
         # To go back to a new snapshot restarts the guest without the changes that wait for that.
         snapshot = "with a snapshot" in step["how"]
         starts = "restart it" in step["how"] and not snapshot or not may_run(guest)
         if "then" in step:  # the server starts it in the same step
             starts = "once somebody starts it" in step.get("only", "")
-        starts_plain = ("VM.PowerMgmt" in step["needs"] or starts) and not snapshot
+        starts_plain = ("VM.PowerMgmt" in asks or starts) and not snapshot
         if guest["type"] == "lxc" or starts_plain:
             return "", (), None, False
         parts = re.split(r"[,;\s]+", str((config or {}).get("hotplug", 1)))
         if config is not None and {"1", "disk"} & {*parts}:
             return "", (), None, False
-        if "Permissions.Modify" in step["needs"]:  # it gives itself all others
+        if "Permissions.Modify" in asks:  # it gives itself all others
             return ", restart that guest", (), None, False
         if config is not None and "VM.Config.HWType" in mine and not {"cpu", "memory"} & {*parts}:
             return " with hotplug=disk", ["VM.Config.HWType"], None, False
@@ -5153,18 +5198,19 @@ class Guests:
             return "", (), None, True
         back = only = None
         if "then" not in step:
-            back, only = self.stays_open(guest, config, step["how"])
+            back, only = self.stays_open(guest, config, step["how"], after)
         first = f", withdraw the waiting change of {back} there" if back else ""
-        if "VM.PowerMgmt" in mine:
+        if "VM.PowerMgmt" in mine | after:
             return f"{first}, restart that guest", ["VM.PowerMgmt"], only, False
         wait = f"once somebody restarts guest {number}"
         if config is None:
             wait, snapshot = f"if guest {number} sees a new disk while it runs", False
         return first, (), also(only, wait), snapshot
 
-    def stays_open(self, guest, config, how):
+    def stays_open(self, guest, config, how, mine):
         """What it takes so that this way into a guest still works after a restart, which applies
-        the changes that wait for it: the changes to withdraw, and a condition.
+        the changes that wait for it: the changes to withdraw, and a condition. mine are the rights
+        on the guest, which can be others after a move into a pool.
         """
         only = NOTHING_WAITS.format(f"guest {guest['vmid']}")
         later = config and self.later(guest, config)
@@ -5172,7 +5218,7 @@ class Guests:
             return None, only
 
         def works(settings):
-            found = self.direct_ways(guest, guest["mine"], settings, None, "agent" in guest)
+            found = self.direct_ways(guest, mine, settings, None, "agent" in guest)
             return any(how.endswith(step["how"]) for step in found)
 
         if later == config or works(later):
@@ -5209,35 +5255,47 @@ class Guests:
         machines, configs = [], dict(now)
         for guest, ways in found:
             off = self.off(guest)  # this counts for all of them, see wait_for_node
-            right, number = held(guest["mine"], "VM.Config.Disk"), guest["vmid"]
-            ways = self.inside(ways + guest.get("spare", [])) if right and guest["visible"] else []
+            number, before = guest["vmid"], guest["mine"]
+            fits = guest["visible"] and not guest.get("template")
+            ways = self.stones(ways + guest.get("spare", []), before) if fits else []
             ways = [without(step, off) for step in ways] if off else ways
             plain = [step for step in ways if "then" not in step]
-            first, other = best(plain), [step for step in ways if "then" in step]
-            if first and "with a snapshot" in first[0]["how"]:  # not every disk has snapshots
-                first += best(step for step in plain if "with a snapshot" not in step["how"])
+            first, other = self.by_tools(plain, before), [step for step in ways if "then" in step]
+            if any("with a snapshot" in step["how"] for step in first):
+                # Not every disk has snapshots.
+                rest = [step for step in plain if "with a snapshot" not in step["how"]]
+                first += [step for step in self.by_tools(rest, before) if step not in first]
             for step in first + other:
-                if trouble(step) > 1 or guest.get("template"):
+                if trouble(step) > 1:
                     continue
                 only = f"if it gets into guest {number}" if "only" in step else None
                 only = also(only, self.rights.unsure(f"/vms/{number}", f"guest {number}"), off)
                 if guest.get("lock"):
                     only = also(only, f"once guest {number} is not locked any more")
-                rights = [right, *(need for need in step["needs"] if " on " not in need)]
-                if "Permissions.Modify" in rights:  # this is enough for the others
-                    rights = ["Permissions.Modify"]
                 more = [need for need in step["needs"] if " on " in need]
                 more = [re.sub(" on it$", f" on guest {number}", need) for need in more]
                 users, then = guest.get("users"), step.get("then")
                 if "then" in step and guest["type"] == "lxc":
                     users = None if then is None else users_of(then)
-                machines.append(
-                    Machine(
-                        *(f"guest {number}", guest["type"], guest["node"], rights, more, only),
-                        *(users, guest["mine"], then, "then" in step),
-                        self.plug(guest, configs.get(number), step), step["how"],
+                after, path, new = step.get("after") or (before, None, ())
+                # It can change the disks before a move into a pool, or with other rights after it.
+                # If it does that before, it can still start the guest after it.
+                for mine in (after,) if before <= after else (after, before):
+                    placed = [n for n in new if mine is after or n == "VM.PowerMgmt"]
+                    right = held(mine, "VM.Config.Disk")
+                    if not right:
+                        continue
+                    rights = [right, *(need for need in step["needs"] if " on " not in need)]
+                    if "Permissions.Modify" in rights:  # this is enough for the others
+                        rights = ["Permissions.Modify"]
+                    machines.append(
+                        Machine(
+                            *(f"guest {number}", guest["type"], guest["node"], rights, more, only),
+                            *(users, mine, then, "then" in step),
+                            *(self.plug(guest, configs.get(number), step, mine), step["how"]),
+                            *(after, {name: f"{name} on {path}" for name in placed}),
+                        )
                     )
-                )
         return sorted(machines, key=lambda one: rank({"only": also(one.only, one.plug[2])}))
 
     def restored_machines(self, kind, _=None):
@@ -5271,11 +5329,41 @@ class Guests:
         """The ways into the guest itself, and not into a copy or only to its files."""
         return [step for step in ways if not (step.get("reads") or step.get("copy"))]
 
+    def stones(self, ways, mine):
+        """The ways after which the guest can open the disks of others, as it can change its own.
+
+        mine are the rights on it before a move into a pool.
+        """
+        return [
+            step
+            for step in self.inside(ways)
+            if any(held(m, "VM.Config.Disk") for m in (mine, *step.get("after", ())[:1]))
+        ]
+
+    @staticmethod
+    def tools(rights):
+        """Those of these privileges on a guest with which it can change more of it."""
+        rights = GUEST_RIGHTS if "Permissions.Modify" in rights else rights
+        return {name for name in rights if name.startswith("VM.Config.") or name == "VM.PowerMgmt"}
+
+    def by_tools(self, ways, mine):
+        """The best of the ways that stones returns. The account can have other privileges in every
+        pool, so this has the best one for all that no better way gives it as well.
+        """
+        chosen = []
+        for step in sorted(self.stones(ways, mine), key=rank):
+            has = self.tools(step.get("after", [mine])[0])
+            if not any(has <= others for others, _ in chosen):
+                chosen.append((has, step))
+        return [step for _, step in chosen]
+
     @staticmethod
     def through(machine, *rights):
-        """What it takes to use this guest, with more rights on it."""
-        rights = dict.fromkeys([*machine.rights, *rights])
-        return [*machine.more, f"{', '.join(rights)} on {machine.name}"]
+        """What it takes to use this guest, with more rights on it. Some can come from a pool."""
+        rights, placed = dict.fromkeys([*machine.rights, *rights]), machine.placed
+        more = dict.fromkeys([*machine.more, *(placed[need] for need in rights if need in placed)])
+        rights = [need for need in rights if need not in placed]
+        return [*more, *([f"{', '.join(rights)} on {machine.name}"] if rights else [])]
 
     def disk_ways(self, guest, disks, machines, config, owners):
         """Open the disks of a guest in another one that it controls, or start them as a new one.
@@ -5352,6 +5440,8 @@ class Guests:
                         waits = wait
                     elif status == "stopped" and not (still or stop):
                         waits = "for more than its files once somebody starts it"
+                    elif off and locked:
+                        waits = f"for more than its files {locked}"
                     how = f"attach {words}{' read-only' if only_reads else ''}"
                     runs = None
                     is_there = machine.kind == "qemu" and machine.name.startswith("guest ")
@@ -5362,7 +5452,7 @@ class Guests:
                         "and open it there",
                         *[*(() if live else power), *attached, *self.through(machine, *asks)],
                         only=also(
-                            *(secret, waits, denied, None if live else locked),
+                            *(secret, waits, denied, None if live or off else locked),
                             *(whose, machine.only, until, saves or None, runs),
                         ),
                         **({} if live or power or waits and off else {"reads": True}),
@@ -5825,6 +5915,7 @@ class Guests:
             guest, starts, power, later = numbers.get(machine.name), "", [], None
             if guest:
                 off, right = guest.get("status") == "stopped", held(machine.mine, "VM.PowerMgmt")
+                right = right or held(machine.after or (), "VM.PowerMgmt")
                 starts, power = f", {'' if off else 're'}start it", [right] if right else []
                 later = None if right else "once somebody starts it" if off else LATER
             config = machine.config
@@ -5836,7 +5927,8 @@ class Guests:
                 if self.unread(guest):
                     later = also(NOTHING_WAITS.format(machine.name), later)
                 elif now and not off and not known:
-                    back, only = self.stays_open(guest, now, machine.how)
+                    rights = machine.after or machine.mine
+                    back, only = self.stays_open(guest, now, machine.how, rights)
                     starts = f", withdraw its waiting change of {back}{starts}" if back else starts
                     later = also(only, later) or None
                 if right:  # if somebody else starts it, that one needs the device anyway
@@ -5862,6 +5954,23 @@ class Guests:
                     "it can start the disk of a guest, or a copy of it, as a new guest and offer "
                     "folders of the nodes to guests. Both together were not looked into"
                 )
+        numbers = []
+        for guest, ways in self.found if self.folder()[0] else ():
+            before = {name for name in FOLDER_SETTINGS if held(guest["mine"], name)}
+            for step in self.stones(ways + guest.get("spare", []), guest["mine"]):
+                after = step.get("after", [()])[0]
+                after = {name for name in FOLDER_SETTINGS if held(after, name)}
+                if after and guest["type"] == "qemu" and not (before <= after or after <= before):
+                    numbers.append(str(guest["vmid"]))
+                    break
+        if numbers:
+            some = ", ".join(numbers[:SHOWN])
+            some += f" and {len(numbers) - SHOWN} more" if len(numbers) > SHOWN else ""
+            yield (
+                "it can change some settings only before a move into a pool, and others only after "
+                "it. Whether both together let it share a folder of the node was not looked into "
+                f"for guest{'s' * (len(numbers) > 1)} {some}"
+            )
 
     def settings_for_folder(self, machine, guest, configs):
         """What to change so that this one starts with a folder: privileges, words, a condition."""

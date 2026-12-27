@@ -8178,14 +8178,15 @@ class Disks(unittest.TestCase):
         def ask(by, its, now, then, version, is_open=False):
             disk, mine = {"rootfs": "disks:subvol-101-disk-0"}, {
                 "snapshot": ["VM.Snapshot.Rollback", "VM.Console"],
-                "backup": ["VM.Backup", "VM.PowerMgmt", "VM.Console"], "now": ["VM.Console"]}[by]
+                "backup": ["VM.Backup", "VM.PowerMgmt", "VM.Console"], "now": ["VM.Console"],
+                "all": ["VM.Backup", "VM.Allocate", "VM.PowerMgmt", "VM.Console"]}[by]
             rights = {"/vms/100": ["VM.Audit"], "/storage/disks": [*WHOLE_STORAGE, *SPACE],
                       "/vms/101": ["VM.Audit", "VM.Config.Disk", *mine]}
             lxc, more = "/nodes/one/lxc/101", {}
             if by == "snapshot":
                 more = {f"{lxc}/snapshot": [{"name": "old", "snaptime": 5}],
                         f"{lxc}/snapshot/old/config": {**disk, "cmode": "shell", **then}}
-            elif by == "backup":
+            elif by in ("backup", "all"):
                 rights["/storage/bk"] = ["Datastore.Allocate", AUDIT]
                 more = {"more": [BACKUPS], "/nodes/one/storage/bk/content?backup": [{
                             **backup(101, 1), "volid": "bk:backup/vzdump-lxc-101-x.tar.zst"}],
@@ -8217,15 +8218,18 @@ class Disks(unittest.TestCase):
         self.assertEqual(ask("snapshot", whole, one, whole, "9.3.1"), loses)
         # A restore keeps the flag, but not the lines with users of its own.
         for its, now, then, after in ((one, low, one, True), (whole, whole, one, False),
-                                      (whole, one, whole, True), (low, low, low, True),
+                                      (whole, one, whole, False), (low, low, low, True),
                                       (one, one, low, True)):
             self.assertEqual(ask("backup", its, now, then, "8.4.1"), loses * after,
                              (its, now, then))
+        # It takes VM.Allocate to get one that is not unprivileged any more.
+        self.assertEqual(ask("all", whole, one, whole, "8.4.1"), loses)
         self.assertEqual(ask("backup", low, low, one, "8.4.1"), [])
         # Its console may be open now as well, but its users are others.
         for by, its, now, then, after in (
             ("snapshot", one, low, one, True), ("snapshot", low, one, low, True),
-            ("snapshot", low, one, one, False), ("backup", whole, one, whole, True),
+            ("snapshot", low, one, one, False), ("all", whole, one, whole, True),
+            ("backup", whole, one, whole, False),
             ("backup", one, low, one, True), ("backup", low, one, one, False),
         ):
             self.assertEqual(ask(by, its, now, then, "8.4.1", True), loses * after,
@@ -11869,6 +11873,312 @@ class Together(unittest.TestCase):
         found = quenvelt.examine(fake, "bob@pve")["full_control"]
         self.assertEqual(found[0]["needs"][1],
                          "Pool.Allocate, VM.Allocate, VM.Monitor on a new guest in a new pool")
+
+    def test_rights_that_only_a_pool_has(self):
+        """After a move into the pool, the guest can do more for the disks of others and a folder.
+        The pools exclude each other, so one with fewer rights may not hide the other."""
+        folder, disk = ["Mapping.Modify", "Mapping.Use"], "VM.Config.Disk"
+        enters = ["Pool.Allocate", "VM.PowerMgmt"]
+        for version, agent in (("8.4.21", "VM.Monitor"), ("9.3.1", AGENT_RIGHT)):
+            hot, memory = {"hotplug": "disk,memory"}, {"memory": "current=2048", "hotplug": "disk"}
+            hot["memory"], plain = 2048, {"memory": 2048}
+            for its, extra, pools, want in (
+                (plain, [], {"lab": [disk]}, f"{disk} on /pool/lab"),
+                (plain, [], {"lab": []}, None),
+                (plain, [disk], {"lab": []}, f"{disk}, VM.Allocate on guest 100"),
+                (hot, [disk], {"lab": ["VM.Config.HWType"]}, "VM.Config.HWType on /pool/lab"),
+                (hot, [], {"lab": [disk], "repair": [disk, "VM.Config.HWType"]},
+                 "VM.Config.HWType on /pool/repair"),
+                (hot, [], {"lab": [disk, "VM.Config.HWType"], "repair": [disk]},
+                 "VM.Config.HWType on /pool/lab"),
+                (hot, [], {"lab": [disk], "repair": [disk]}, None),
+                *(((memory, [], {"lab": [disk], "repair": [disk, "VM.Config.Memory"]},
+                    "VM.Config.Memory on /pool/repair"),) if version < "9" else ()),
+            ):
+                roles = {name: [agent, *enters, *some] for name, some in pools.items()}
+                roles.update(mine=["VM.Audit", "VM.Allocate", *extra], folders=folder,
+                             see=["Sys.Audit", "Pool.Audit"], other=["VM.Audit", disk],
+                             stores=[AUDIT])
+                paths = {"mine": "/vms/100", "other": "/vms/200", "stores": "/storage/disks",
+                         "folders": "/mapping/dir", **{name: f"/pool/{name}" for name in pools}}
+                acl = [entry("bob@pve", role, path) for role, path in paths.items()]
+                acl += [entry("bob@pve", "see", path) for path in ("/access", "/pool")]
+                off = {"status": "stopped"}
+                fake = Cluster("bob@pve", acl, roles, pools={name: [] for name in pools}, **{
+                    "/version": {"version": version}, "/nodes/one/storage": [DISKS],
+                    "/pools": [{"poolid": name} for name in pools],
+                    "/cluster/resources": [{**guest(100), **off}, {**guest(200), **off}],
+                    "/nodes/one/qemu/100/config": {
+                        "ostype": "win10", "agent": 1, "scsi0": "disks:x", **its},
+                    "/nodes/one/qemu/200/config": {
+                        "ostype": "win10", "scsi0": "disks:200/vm-200-disk-0.raw"}})
+                report, case = quenvelt.examine(fake, "bob@pve"), (version, its, extra, pools)
+                found = report["full_control"]
+                self.assertEqual(["share a folder" in step["how"] for step in found],
+                                 [True] * bool(want), case)
+                for step in found:
+                    self.assertIn(want, step["needs"], case)
+                    self.assertIn("if it gets into guest 100", step["only"], case)
+                    self.assertNotIn("once somebody", step["only"], case)
+                ways = {each["id"]: each["ways"] for each in report["guests"]}
+                self.assertEqual(any("to guest 100" in one for one in how(ways[200])),
+                                 bool(extra or any(disk in some for some in pools.values())), case)
+                self.assertEqual(len(ways[100]), 1, case)  # the others are only for the disks
+
+    def test_the_right_to_start_comes_with_the_next_pool(self):
+        """It can change the disks in the first pool only, and start the guest in the other."""
+        plug, power = "VM.Config.HWType", ["VM.PowerMgmt"]
+        for first, then, hotplug, want in (
+            (["Pool.Allocate"], power, "disk", 1), (["Pool.Allocate"], [], "disk", 0),
+            ([], power, "disk", 0), (["Pool.Allocate", plug], power, "disk,memory", 1),
+            # Known gap: with some of the settings before the move, and some after it.
+            (["Pool.Allocate"], [*power, plug], "disk,memory", 0),
+            (["Pool.Allocate"], power, "disk,memory", 0),
+        ):
+            roles = {"old": ["VM.Allocate", "VM.Config.Disk", *first],
+                     "lab": ["Pool.Allocate", AGENT_RIGHT, *then], "mine": ["VM.Audit"],
+                     "folders": ["Mapping.Modify", "Mapping.Use"],
+                     "see": ["Sys.Audit", "Pool.Audit"]}
+            acl = [entry("bob@pve", role, path) for role, path in (
+                ("old", "/pool/old"), ("lab", "/pool/lab"), ("mine", "/vms/100"),
+                ("folders", "/mapping/dir"), ("see", "/access"), ("see", "/pool"))]
+            fake = Cluster("bob@pve", acl, roles, pools={"old": ["/vms/100"], "lab": []}, **{
+                "/pools": [{"poolid": "old"}, {"poolid": "lab"}],
+                "/cluster/resources": [{**guest(100), "status": "stopped", "pool": "old"}],
+                "/nodes/one/qemu/100/config": {
+                    "ostype": "win10", "agent": 1, "memory": 2048, "scsi0": "disks:x",
+                    "hotplug": hotplug}})
+            report, case = quenvelt.examine(fake, "bob@pve"), (first, then, hotplug)
+            self.assertEqual(len(report["full_control"]), want, case)
+            for step in report["full_control"]:
+                self.assertNotIn("once somebody", step["only"])
+                for need in ("VM.PowerMgmt", "Pool.Allocate"):
+                    self.assertIn(f"{need} on /pool/lab", step["needs"], case)
+                self.assertIn("Pool.Allocate on /pool/old", step["needs"], case)
+            self.assertEqual("not looked into for guest 100" in str(report["unknown"]),
+                             plug in then, case)
+
+    def test_a_sure_way_does_not_hide_the_rights_of_a_pool(self):
+        """It gets into the guest now, but only changes its disks after a move into the pool."""
+        now, shell = "VM.Console", "open its console, which is a root shell"
+        for more, count in (([now, "VM.Allocate"], 1), ([now], 0), (["VM.Allocate"], 1)):
+            roles = {"mine": ["VM.Audit", *more], "other": ["VM.Audit"],
+                     "pool": ["Pool.Allocate", "VM.Config.Disk", now],
+                     "less": ["Pool.Allocate", now], "stores": WHOLE_STORAGE,
+                     "see": ["Sys.Audit", "Pool.Audit"]}
+            acl = [entry("bob@pve", role, path) for role, path in (
+                ("mine", "/vms/100"), ("other", "/vms/200"), ("pool", "/pool/lab"),
+                ("less", "/pool/first"), ("stores", "/storage/disks"), ("see", "/access"),
+                ("see", "/pool"))]
+            fake = Cluster("bob@pve", acl, roles, pools={"first": [], "lab": []}, **{
+                "/nodes/one/storage": [{**DISKS, "type": "zfspool"}],
+                "/pools": [{"poolid": "first"}, {"poolid": "lab"}],
+                "/cluster/resources": [guest(100, "lxc"), guest(200, "lxc")],
+                "/nodes/one/lxc/100/config": {
+                    "rootfs": "disks:subvol-100-disk-0", "cmode": "shell"},
+                "/nodes/one/lxc/200/config": {"rootfs": "disks:subvol-200-disk-0"}})
+            ways = {each["id"]: each["ways"]
+                    for each in quenvelt.examine(fake, "bob@pve")["guests"]}
+            first = "" if now in more else "move it into the pool first and "
+            self.assertEqual(how(ways[100]), [first + shell])
+            into = [step for step in ways[200] if "to guest 100" in step["how"]]
+            self.assertEqual(len(into), count)
+            for step in into:
+                self.assertIn("VM.Config.Disk on /pool/lab", step["needs"])
+
+    def test_a_pool_with_a_way_that_opens_no_other_disk(self):
+        """A pool can bring a better way for the guest alone, or not bring the right to its disks.
+        That may not hide what the account can do with it for others."""
+        disk, folder = "VM.Config.Disk", ["Mapping.Modify", "Mapping.Use"]
+        snapshot, off = ["VM.Console", "VM.Snapshot"], {"status": "stopped"}
+        for status, mine, pools, want in (
+            (off, [], {"lab": [disk, *snapshot]}, "once somebody starts it"),
+            (off, [], {"lab": [disk, *snapshot, "VM.Migrate"]}, "once somebody starts it"),
+            (off, [disk], {"lab": [*snapshot, "VM.Migrate"]}, "once somebody starts it"),
+            (off, [], {"lab": [*snapshot, "VM.Migrate"]}, None),
+            ({}, [], {"lab": [disk, "VM.Monitor"]}, "after its next restart"),
+            ({}, [], {"lab": [disk, "VM.Monitor"],
+                      "repair": [disk, "VM.Monitor", "VM.PowerMgmt"]}, "if it gets into guest 100"),
+        ):
+            roles = {name: ["Pool.Allocate", *some] for name, some in pools.items()}
+            roles.update(mine=["VM.Audit", "VM.Allocate", *mine], folders=folder,
+                         see=["Sys.Audit", "Pool.Audit"], stores=[AUDIT])
+            acl = [entry("bob@pve", name, f"/pool/{name}") for name in pools]
+            acl += [entry("bob@pve", role, path) for role, path in (
+                ("mine", "/vms/100"), ("folders", "/mapping/dir"), ("see", "/access"),
+                ("see", "/pool"), ("stores", "/storage/disks"))]
+            fake = Cluster("bob@pve", acl, roles, pools={name: [] for name in pools}, **{
+                "/version": {"version": "8.4.21"}, "/pools": [{"poolid": name} for name in pools],
+                "/nodes/one/storage": [{**DISKS, "type": "zfspool"}],
+                "/cluster/resources": [{**guest(100), **status}],
+                "/nodes/one/qemu/100/config": {
+                    **self.BOOT, "agent": 1, "memory": 2048, "scsi0": "disks:vm-100-disk-0"}})
+            found, case = quenvelt.examine(fake, "bob@pve")["full_control"], (status, mine, pools)
+            self.assertEqual(len(found), int(want is not None), case)
+            for step in found:
+                self.assertTrue(step["only"].startswith(want), (case, step["only"]))
+
+    def test_a_restart_with_the_right_of_the_next_pool(self):
+        """The guest gets the disk in the old pool, and shows it after a restart in the new one."""
+        for power, want in ((["VM.PowerMgmt"], "restart that guest"), ([], None)):
+            roles = {"old": ["VM.Allocate", "VM.Config.Disk", "Pool.Allocate"],
+                     "mine": ["VM.Audit"], "lab": ["Pool.Allocate", AGENT_RIGHT, *power],
+                     "stores": WHOLE_STORAGE,
+                     "see": ["Sys.Audit", "Pool.Audit"]}
+            acl = [entry("bob@pve", role, path) for role, path in (
+                ("old", "/pool/old"), ("lab", "/pool/lab"), ("mine", "/vms/100"),
+                ("mine", "/vms/200"), ("stores", "/storage/disks"), ("see", "/access"),
+                ("see", "/pool"))]
+            fake = Cluster("bob@pve", acl, roles, pools={"old": ["/vms/100"], "lab": []}, **{
+                "/pools": [{"poolid": "old"}, {"poolid": "lab"}],
+                "/nodes/one/storage": [{**DISKS, "type": "zfspool"}],
+                "/cluster/resources": [{**guest(100), "pool": "old"},
+                                       {**guest(200), "status": "stopped"}],
+                "/nodes/one/qemu/100/config": {
+                    "ostype": "win10", "agent": 1, "hotplug": "0", "scsi0": "disks:x"},
+                "/nodes/one/qemu/200/config": {
+                    "ostype": "win10", "scsi0": "disks:vm-200-disk-0"}})
+            ways = quenvelt.examine(fake, "bob@pve")["guests"][-1]["ways"]
+            into = [step for step in ways if "to guest 100" in step["how"]]
+            self.assertEqual(len(into), 1)
+            self.assertEqual("restart that guest" in into[0]["how"], bool(want))
+            self.assertEqual("VM.PowerMgmt on /pool/lab" in into[0]["needs"], bool(want))
+            self.assertEqual("once somebody restarts guest 100" in into[0]["only"], not want)
+
+    def test_a_restore_that_keeps_a_container_unprivileged(self):
+        """In place of such a container, one with more rights takes VM.Allocate in all versions."""
+        space = [*SPACE, AUDIT]
+        for version, right, now, asks in (
+            ("9.3.1", "VM.Backup", 1, True), ("8.4.21", "VM.Backup", 1, True),
+            ("8.4.21", "VM.Allocate", 1, False),
+        ):
+            found = self.look(
+                {"/vms/101": ["VM.Audit", "VM.Backup"], "/storage/disks": space,
+                 "/vms/102": ["VM.Audit", "VM.Console", "VM.PowerMgmt", right],
+                 "/storage/bk": space},
+                {101: ("lxc", {"rootfs": "disks:x", "cmode": "shell"}, {"status": "stopped"}),
+                 102: ("lxc", {"rootfs": "disks:y", "cmode": "tty", "unprivileged": now},
+                       {"status": "stopped"})}, [DISKS, BACKUPS], version)
+            over = [step["how"] for step in found[101] if "over guest 102" in step["how"]]
+            self.assertEqual(["unprivileged=1" in one for one in over], [asks], (version, right))
+
+    def test_a_change_that_counts_at_once(self):
+        """It is in a new snapshot, although the machine runs. A new boot order is not."""
+        drive = {**self.BOOT, "scsi0": "disks:x", "ide2": "disks:vm-100-cloudinit,media=cdrom"}
+        first = {**self.BOOT, "scsi0": "disks:x", "ide2": "none,media=cdrom",
+                 "boot": "order=ide2;scsi0"}
+        for config, mine, works in (
+            (drive, ["VM.Config.Cloudinit"], True), (first, ["VM.Config.CDROM"], True),
+            ({**first, "boot": "order=scsi0"}, ["VM.Config.CDROM", "VM.Config.Disk"], False),
+            ({**drive, "ide2": "none,media=cdrom"}, ["VM.Config.Cloudinit", "VM.Config.CDROM"],
+             False),
+        ):
+            for version in ("8.4.21", "9.3.1"):
+                found = self.look(
+                    {"/vms/100": ["VM.Audit", "VM.Snapshot", *mine], "/storage/disks": [AUDIT],
+                     "/storage/cds": [AUDIT, "Datastore.AllocateTemplate"]},
+                    {100: ("qemu", config, {})}, [{**DISKS, "type": "rbd"}, ISOS], version)[100]
+                sure = [step for step in found if "with a snapshot" in step["how"]
+                        and "after its next restart" not in step.get("only", "")]
+                self.assertEqual(len(sure), int(works or version < "9"), (config, version))
+
+    def test_a_snapshot_that_starts_from_a_cd(self):
+        """Then it does not take the right to change the boot order."""
+        now = {**self.BOOT, "scsi0": "disks:x", "ide2": "none,media=cdrom", "boot": "order=scsi0"}
+        snapshot = "/nodes/one/qemu/100/snapshot"
+        for boot, count in (("order=ide2;scsi0", 1), ("order=scsi0", 0)):
+            found = self.look(
+                {"/vms/100": ["VM.Audit", "VM.Config.CDROM", "VM.Snapshot.Rollback",
+                              "VM.PowerMgmt"],
+                 "/storage/disks": [AUDIT], "/storage/cds": [AUDIT, "Datastore.AllocateTemplate"]},
+                {100: ("qemu", now, {})}, [{**DISKS, "type": "rbd"}, ISOS],
+                **{snapshot: [{"name": "old", "snaptime": 1}],
+                   f"{snapshot}/old/config": {**now, "boot": boot}})[100]
+            self.assertEqual(["go back" in step for step in how(found)], [True] * count)
+
+    def test_the_best_way_into_a_copy(self):
+        """One that somebody else has to wait for comes after one with a condition of the guest."""
+        found = self.look(
+            {"/vms/100": ["VM.Audit", "VM.Clone"], "/storage/disks": [AUDIT, *SPACE],
+             "/nodes/one": ["Sys.Audit"], "/nodes/two": ["Sys.Audit"]},
+            {100: ("qemu", {**self.BOOT, "agent": 1, "scsi0": "disks:x"},
+                   {"status": "stopped", "node": "two"})}, (), "9.3.1",
+            ["VM.Allocate", "VM.PowerMgmt", "VM.Console", AGENT_RIGHT],
+            **{"/nodes": [{"node": "one"}, {"node": "two"}], "/nodes/two/storage": [DISKS],
+               "/nodes/one/version": {"version": "9.3.1"},
+               "/nodes/two/version": {"version": "8.4.21"}})[100]
+        self.assertEqual(how(found), ["clone it as a new guest and open that"])
+        self.assertNotIn("VM.Monitor", found[0]["only"])
+
+    def test_a_restart_that_drops_what_waits(self):
+        """A normal restart applies the change, and then there is no cloud-init drive any more."""
+        drive = "disks:vm-100-cloudinit,media=cdrom"
+        for status in ("running", "stopped"):
+            for more in ([], ["VM.PowerMgmt"]):
+                found = self.look(
+                    {"/vms/100": ["VM.Audit", "VM.Config.Cloudinit", "VM.Snapshot", *more],
+                     "/storage/disks": [AUDIT]},
+                    {100: ("qemu", {**self.BOOT, "scsi0": "disks:x", "ide2": drive},
+                           {"status": status})}, [{**DISKS, "type": "rbd"}],
+                    **{"/nodes/one/qemu/100/pending": [{"key": "ide2", "value": drive,
+                                                        "delete": 1}]})[100]
+                self.assertEqual(["with a snapshot" in step for step in how(found)],
+                                 [True] * int(status == "running" or bool(more)), (status, more))
+
+    def test_a_snapshot_with_another_hotplug(self):
+        """It shows a new disk at once, so it is better for the disk of another guest."""
+        now = {**self.BOOT, "scsi0": "disks:vm-102-disk-0", "hotplug": "0", "agent": 1}
+        opens = ["VM.Audit", "VM.Config.Disk", "VM.Console", AGENT_RIGHT]
+        snapshot = "/nodes/one/qemu/102/snapshot"
+        for hotplug, want in (("disk", "which first loses everything newer"), ("0", None)):
+            found = self.look(
+                {"/vms/101": ["VM.Audit", "VM.Config.Disk", "VM.PowerMgmt"],
+                 "/vms/102": [*opens, "VM.Snapshot.Rollback"],
+                 "/storage/disks": WHOLE_STORAGE},
+                {101: ("qemu", {**self.BOOT, "scsi0": "disks:vm-101-disk-0"},
+                       {"status": "stopped"}), 102: ("qemu", now, {})},
+                [{**DISKS, "type": "rbd"}],
+                **{snapshot: [{"name": "old", "snaptime": 1}],
+                   f"{snapshot}/old/config": {**now, "hotplug": hotplug}})[101]
+            self.assertEqual("once somebody restarts" in found[0]["only"], not want)
+            self.assertIn(want or "attach", found[0]["how"])
+
+    def test_a_cd_that_needs_no_screen(self):
+        """The right to the console takes nothing away from a CD that starts by itself."""
+        serial = {**self.BOOT, "scsi0": "disks:x", "ide2": "none,media=cdrom",
+                  "boot": "order=ide2;scsi0", "vga": "serial0", "serial0": "socket"}
+        for more in ([], ["VM.Console"]):
+            found = self.look(
+                {"/vms/100": ["VM.Audit", "VM.Config.CDROM", "VM.PowerMgmt", *more],
+                 "/storage/cds": [AUDIT, "Datastore.AllocateTemplate"]},
+                {100: ("qemu", serial, {})}, [ISOS])[100]
+            self.assertEqual(found[0]["only"], quenvelt.ENCRYPTED)
+
+    def test_a_locked_guest_that_may_run(self):
+        """Its console works in any case, if it runs."""
+        for status, want in (("running", None), ("unknown", "if it runs now"), ("stopped", 0)):
+            found = self.look(
+                {"/vms/100": ["VM.Audit", "VM.Console", "VM.PowerMgmt"]},
+                {100: ("qemu", {**self.BOOT, "scsi0": "disks:x"},
+                       {"status": status, "lock": "backup"})})[100]
+            keys = [step for step in found if step["how"].startswith("press Ctrl+Alt+Del")]
+            self.assertEqual(len(keys), int(want != 0), status)
+            for step in keys:
+                self.assertEqual("if it runs now" in step["only"], bool(want), status)
+
+    def test_a_lock_only_keeps_it_from_more_than_the_files(self):
+        """Nobody has to stop the owner of the disk, so the disk opens at once."""
+        waits = "for more than its files once it is not locked any more (backup)"
+        for lock, want in (({"lock": "backup"}, True), ({}, False)):
+            found = self.look(
+                {"/vms/100": ["VM.Audit", AGENT_RIGHT, "VM.Config.Disk"],
+                 "/vms/101": ["VM.Audit", "VM.Config.Disk", "VM.PowerMgmt"],
+                 "/storage/disks": WHOLE_STORAGE},
+                {100: ("qemu", {**self.BOOT, "agent": 1, "scsi0": "disks:vm-100-disk-0"}, {}),
+                 101: ("qemu", {**self.BOOT, "scsi0": "disks:vm-101-disk-0"},
+                       {"status": "stopped", **lock})}, [{**DISKS, "type": "rbd"}])[101]
+            into = [step for step in found if "to guest 100" in step["how"]]
+            self.assertEqual([waits in step["only"] for step in into], [want])
 
 
 class Report(unittest.TestCase):
