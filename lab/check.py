@@ -585,7 +585,8 @@ def backup_user():
     except urllib.error.HTTPError as error:
         text = f"{error.code} {error.reason}"
     same("backup: reads /etc/shadow out of the backup server", "root:" in text, True)
-    unread = "vault: can read the files inside 1 backup"  # it has read this one, so there is no condition
+    # It has read this one, so there is no condition.
+    unread = "vault: can read the files inside 1 backup, in virtual machines only from known file systems"
     same("backup: the tool says so", unread in quenvelt.show(r).split("\n  "), True)
     # The node may delete there first, and then only add backups.
     node("qm create 350 --memory 64 --scsi0 disks:1; vzdump 350 --storage vault --mode stop; sleep 1; vzdump 350 --storage vault --mode stop")
