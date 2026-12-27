@@ -101,7 +101,7 @@ Exit code: 0 done, whatever it found, 1 error, 2 wrong usage, 130 stopped with C
 - **Conditions** are in brackets after a way. `if` is something that `quenvelt` could not find out,
   or that you have to do, such as connecting to another node. `with` names the package version that
   is needed. `once` and `after` are things that have not happened yet, such as somebody starting the
-  guest.
+  guest. This can also be your own account, if it has the privilege for that.
 - Two texts in brackets are hints and no conditions. `the account is switched off, but it can switch
   it on` is one. The other is `for more than its files once somebody starts it`: the account can
   open the files on the disk now, but it controls the running guest only after somebody starts it.
@@ -136,16 +136,16 @@ These words can also be in the answer:
 
 | Text | Meaning |
 |---|---|
-| `(name not visible)` | the server does not list this guest for the account |
+| `(name not visible)` | the server does not list this guest for the account, or its node is off and the server does not know the name |
 | `(deleted)` | the guest is gone, but a backup or disk of it is left |
 | `prune, which leaves the newest backup of every guest` | the account can delete the older backups, but not the newest one |
 | `delete those without a guest number in their name` | backups that somebody has renamed, for example. Those of a deleted guest still have its number |
 | `1 protected, but it can remove the protection` | one of the backups in the number above is protected |
-| `withdraw its waiting change of agent`, `with revert=agent` | undo a change that waits for the next restart, Revert in the web interface |
+| `withdraw its waiting change of agent`, `with revert=hotplug` | undo a change that waits for the next restart, Revert in the web interface |
 | `which applies its waiting changes` | the restart also puts these changes into effect |
 | `resume it` | start a virtual machine that is suspended to disk |
 | `template=0`, `hotplug=1`, `idmap=...` and others | settings to use in this step |
-| `unprivileged=1`, `allow-identity-mismatch=1` | options for the restore. Newer versions refuse it without them. Older versions do not know `allow-identity-mismatch`. If `quenvelt` cannot read the version, it adds `if the server asks for it` |
+| `unprivileged=1`, `allow-identity-mismatch=1` | options for the restore. Newer versions refuse it without them. All versions know `unprivileged`, but older ones do not know `allow-identity-mismatch`. If `quenvelt` cannot read the version, it adds `if the server asks for it` to this one |
 | `not-listed` in a path | a zone that the account may not list |
 
 A line can have several steps, such as `take bob@pve out of the group "guests" and run commands
@@ -154,7 +154,10 @@ A line can have several steps, such as `take bob@pve out of the group "guests" a
 A privilege without a path is one on the guest itself. If the line ends with another guest, only the
 privileges after the last path are on that one. In `VM.Clone, Datastore.AllocateSpace on
 /storage/disks, VM.Allocate, VM.PowerMgmt, VM.Console on a new guest`, `VM.Clone` is on the guest
-itself, and the last three are on the new guest.
+itself, and the last three are on the new guest. `on it in the pool lab` means the guest itself once
+it is in that pool. A privilege right before that can be one that it only takes before the move. In
+the JSON output, all that it takes after the move is one entry in `needs`. `Pool.Allocate` is always
+on the pool: with `on a new guest in a new pool`, the account makes this pool first.
 
 Be careful if you use a way in a test. Some restart a guest. Some delete data, such as everything
 that is newer than a snapshot or backup, or another guest. Some change the password of a real user,
@@ -169,7 +172,7 @@ of a start or lists `VM.PowerMgmt`.
 |---|---|
 | `host`, `user`, `version` | what was asked, as which account, and the version of Proxmox VE |
 | `full_control` | list of ways to full control. Empty if there is none |
-| `maybe` | leads that it could not settle: `groups` that it can put a user into and `users` that it can log in as, if it may not see what they are allowed to do, and users that it can make `tokens` for under the condition in `only`. This field is only there if `tokens` is not empty. `*` stands for names that it may not list |
+| `maybe` | leads that it could not settle: `groups` that it can put a user into and `users` that it can log in as, if it may not see what they are allowed to do, and users that it can make `tokens` for under the condition in `only`. `only` is only there if `tokens` is not empty. `*` stands for names that it may not list |
 | `unknown` | why there may be a way to full control, or into more guests, that was not found. An empty `full_control` only means `no` if this and the lists in `maybe` are empty too |
 | `guests` | list with one entry for each guest, see below |
 | `backups` | list with one entry for each storage that can hold backups, see below |
@@ -183,7 +186,7 @@ An entry in `guests`:
 
 | Field | Content |
 |---|---|
-| `id`, `name`, `type`, `status`, `template` | what the server says about the guest. `template` is also false if it is not known |
+| `id`, `name`, `type`, `status`, `template` | what the server says about the guest. If its node is off, `name` can be `null` and `status` is `unknown`. `template` is also false if it is not known |
 | `visible` | false if the server does not list the guest for this account. Then `name` is `null`, `status` is `deleted` if only backups or disks are left and `null` if not, and `type` comes from a backup or a disk, or is `null` |
 | `ways` | the ways into the guest. Empty if it found none |
 | `unknown` | why ways may be missing |
@@ -200,7 +203,7 @@ An entry in `backups`:
 | `opened` | how many of them `quenvelt` read the settings of. In a storage of the type `pbs`, the account can read single files out of these, and out of the other ones if the server allows it |
 | `deletable`, `maybe` | how many the account can delete, and how many more under a condition |
 | `protected` | how many of those in `deletable` and `maybe` are protected |
-| `guests` | the numbers of the guests that these backups belong to |
+| `guests` | the numbers of the guests that the backups in `deletable` and `maybe` belong to. A backup without a guest number in its name is not in it |
 | `ways` | the ways to delete them |
 | `unknown` | why there may be more backups |
 
