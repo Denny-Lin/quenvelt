@@ -11,6 +11,7 @@ over, and which backups can it delete. It only reads and changes nothing.
 import argparse
 import collections
 import copy
+import datetime
 import errno
 import getpass
 import hashlib
@@ -103,6 +104,8 @@ RESTORE = "restore its backup"
 TOO_MANY = "there are more changes of roles, groups and users than it tried"
 DRIVES = "VM.Config.CDROM"  # to put in a CD or add a cloud-init drive
 DRIVE = r"(scsi|sata|ide|virtio)\d+"  # the settings of a virtual machine for its disks and CDs
+# All settings with a volume of the guest. In others, such as the notes, it is only text.
+VOLUME = rf"{DRIVE}|(efidisk|tpmstate|mp|unused)\d+|rootfs|vmstate"
 COPIES_SNAPSHOTS = "if its storage can copy a snapshot"
 KNOWS_BACKUP = "if it knows the name of a backup"
 KNOWS_OTHER = "if it knows the name of another backup"
@@ -1445,27 +1448,63 @@ class Climb:
         than now, the nearest first, and if there may be more.
         """
         first = self.rights_of(self.start)
-        seen, queue, full, found, tries = [first], [self.start], [], [], 0
-        for state in queue:
-            for new in self.steps(state):
-                tries += 1
-                if tries > TRIES:
-                    return full, found, True
-                mine = self.rights_of(new)
-                if any(all(old.get(key, -1) >= mine[key] for key in mine) for old in seen):
-                    continue
-                seen.append(mine)
+        seen, full, found = [(self.start, first)], [], []
+
+        def beaten(mine, others):
+            """Does one of these have the same rights or more?"""
+            return any(all(old.get(key, -1) >= mine[key] for key in mine) for old in others)
+
+        def go_on(briefly):
+            """Try what comes next, also after what this adds. False if there was too much."""
+            look = self.relevant if briefly else dict
+            tries, known = 0, [look(mine) for _, mine in seen]
+            for number, (state, mine) in enumerate(seen):
                 if ("/", "Permissions.Modify") in mine:
-                    full.append(new)
-                    if not new.only:
-                        return full, found, False
                     continue
-                queue.append(new)
-                more = [key for key in mine if first.get(key, -1) < mine[key]]
-                paths = [key[0] for key in more if isinstance(key, tuple)]
-                if ("/", "Sys.Modify") in more or any(map(self.USEFUL.match, paths)):
-                    found.append(new)
-        return full, found, False
+                others = known[:number] + known[number + 1 :] if briefly else ()
+                if beaten(known[number], others):
+                    continue
+                for new in self.steps(state):
+                    tries += 1
+                    if tries > TRIES:
+                        return False
+                    then = self.rights_of(new)
+                    if beaten(look(then), known):
+                        continue
+                    seen.append((new, then))
+                    known.append(look(then))
+                    if ("/", "Permissions.Modify") in then:
+                        full.append(new)
+                        if not new.only:
+                            return True
+                        continue
+                    more = [key for key in then if first.get(key, -1) < then[key]]
+                    paths = [key[0] for key in more if isinstance(key, tuple)]
+                    if ("/", "Sys.Modify") in more or any(map(self.USEFUL.match, paths)):
+                        found.append(new)
+            return True
+
+        # A few groups can be mixed in many ways. If these are too many, it only goes on from the
+        # states that no other one beats.
+        done = go_on(False) or go_on(True)
+        return full, found, not done
+
+    # The privileges that the server asks for on such a path. Pools pass on all of theirs.
+    ASKED = {"vms": "VM Sys", "storage": "Datastore", "sdn": "SDN", "mapping": "Mapping",
+             "nodes": "Sys", "access": "User Group Realm Sys"}
+
+    @classmethod
+    def relevant(cls, found):
+        """The same rights without those that nobody asks for on this path."""
+        asked = {f"/{top}": (*names.split(), "Permissions") for top, names in cls.ASKED.items()}
+
+        def counts(key):
+            if not isinstance(key, tuple) or "." not in key[1]:
+                return True
+            names = asked.get("/" + key[0].split("/")[1])
+            return not names or key[1].split(".")[0] in names
+
+        return {key: stays for key, stays in found.items() if counts(key)}
 
     @classmethod
     def before(cls, state):
@@ -3338,8 +3377,9 @@ class Guests:
         found, used = {}, set()
         for guest, _ in guests:
             if guest["visible"]:
-                for value in configs.get(guest["vmid"], {}).values():
-                    used.add((volume_in(value), guest["node"]))
+                for setting, value in configs.get(guest["vmid"], {}).items():
+                    if re.fullmatch(VOLUME, setting):
+                        used.add((volume_in(value), guest["node"]))
         volumes = {volume for volume, _ in used}
         changes = any("VM.Config.Disk" in privs for privs in self.rights.entries.values())
         for name, storage in sorted(self.storages.items()):
@@ -3416,8 +3456,7 @@ class Guests:
         machines = []
         for guest, ways in found:
             right, number = held(guest["mine"], "VM.Config.Disk"), guest["vmid"]
-            inside = [step for step in ways if not (step.get("reads") or step.get("copy"))]
-            for step in best(inside) if right and guest["visible"] else ():
+            for step in best(self.inside(ways)) if right and guest["visible"] else ():
                 if trouble(step) > 1 or guest.get("template"):
                     continue
                 only = f"if it gets into guest {number}" if "only" in step else None
@@ -3431,6 +3470,11 @@ class Guests:
                 name, kind = f"guest {number}", guest["type"]
                 machines.append(Machine(name, kind, guest["node"], rights, more, only))
         return sorted(machines, key=lambda machine: rank({"only": machine.only or ""}))
+
+    @staticmethod
+    def inside(ways):
+        """The ways into the guest itself, and not into a copy or only to its files."""
+        return [step for step in ways if not (step.get("reads") or step.get("copy"))]
 
     @staticmethod
     def through(machine, *rights):
@@ -3459,17 +3503,15 @@ class Guests:
             named = len(disks) > 1 if config is None else not main
             words = "its disk" + (f" {disk.name}" if named else "")
             system = "if a system is on it" if named else None
-            # One that it does not use has nothing to do with whether it runs.
-            free, found = off or disk.idle, rest if disk.idle else ways
+            # A template never runs, and it does not matter for a disk that is not in use.
+            fixed = self.fixed(disk.volume)
+            still = disk.idle or fixed or guest.get("template")
+            free, found = off or still, rest if disk.idle else ways
             first, power = "" if free or not stop else "stop it, ", [stop] if stop else []
             needs, nodes, denied = self.attach(guest, disk)
-            fixed, template = self.fixed(disk.volume), guest.get("template") and not disk.idle
             if first and blocked(guest, stop):
                 denied = also(denied, lock_of(guest))
-            if disk.idle or fixed or template:
-                power, reads = [], True
-            else:
-                reads = not stop
+            power, reads = ([], True) if still else (power, not stop)
             for machine in firsts(machines):
                 if needs and machine.node in nodes and self.takes(machine.kind, disk):
                     # A virtual machine can also open a disk that another guest is using.
@@ -3574,7 +3616,7 @@ class Guests:
 
     def all_disks(self, guests, found):
         """Add the ways that need another guest to open a disk. guests has the settings."""
-        machines, configs = self.machines(found), {}
+        configs, tried = {}, None
         for guest, config, _ in guests:
             if guest["visible"] and config is not None:
                 configs[guest["vmid"]] = config
@@ -3605,14 +3647,22 @@ class Guests:
             if self.is_free(number):  # the disks are left over
                 guest.update(status="deleted")
             entries.append((guest, [], disks))
-        for guest, ways, disks in entries:
-            least = min(map(rank, ways), default=(4, 0))
-            if least > (0, 0):
-                config = configs.get(guest["vmid"])
-                more = self.nodes.either(
-                    lambda: self.disk_ways(guest, disks, machines, config, owners)
-                )
-                ways += [step for step in more if rank(step) < least]
+        while True:  # a guest that it gets into with a disk can open the disks of others
+            machines = self.machines(found)
+            places = {(machine.kind, machine.node, machine.only is None) for machine in machines}
+            if tried is not None and places <= tried:
+                break
+            again, tried = tried is not None, places | (tried or set())
+            for guest, ways, disks in entries:
+                least = min(map(rank, ways), default=(4, 0))
+                if again and self.inside(ways):
+                    continue  # else each of two guests could be the way into the other one
+                if least > (0, 0):
+                    config = configs.get(guest["vmid"])
+                    more = self.nodes.either(
+                        lambda: self.disk_ways(guest, disks, machines, config, owners)
+                    )
+                    ways += [step for step in more if rank(step) < least]
         self.open_disks(
             [
                 (guest, disks if min(map(trouble, ways), default=4) > 2 else ())
@@ -3836,7 +3886,8 @@ class Guests:
             guest["mine"] = mine = self.rights.of_guest(number, guest["visible"])
             guests.append((guest, config, mine))
             right = next((r for r in ("VM.Allocate", "VM.Backup") if held(mine, r)), None)
-            if config is not None and right and not guest.get("template"):
+            unread = config is None and guest["visible"]
+            if (config is not None or unread) and right and not guest.get("template"):
                 # Two guests with the same rights are enough, one for the other. They have to be
                 # off. Newer versions always ask for the right to start it, which is the one to
                 # stop it as well.
@@ -3848,8 +3899,10 @@ class Guests:
                     known = also(known, f"if guest {number} is in no pool that denies it")
                 if guest.get("lock"):
                     known = also(known, f"once guest {number} is not locked any more")
+                if unread:
+                    known = also(known, f"if guest {number} is not protected")
                 same = (guest["type"], guest["node"], frozenset(mine), known is None)
-                if not is_on(config.get("protection")) and seen.get(same, 0) < 2:
+                if not is_on((config or {}).get("protection")) and seen.get(same, 0) < 2:
                     seen[same] = seen.get(same, 0) + 1
                     words = f"over guest {number}, which is then lost,"
                     place = Place(words, f"guest {number}", mine, [right], known, stop, mine)
@@ -3889,8 +3942,20 @@ class Guests:
 # ---------------------------------------------------------------------- backups
 
 
-# Only backups with the usual name are pruned.
-REGULAR = re.compile(r"vzdump-(lxc|qemu)-\d+-\d{4}_\d\d_\d\d-\d\d_\d\d_\d\d\.")
+def kind_in_name(volume):
+    """The kind of guest in the name that the server gives to a backup. None for other names,
+    which it does not prune.
+    """
+    file = str(volume).rpartition("/")[2]
+    found = re.fullmatch(
+        r"vzdump-(lxc|qemu|openvz)-[1-9]\d{2,8}-(\d{4})_(\d\d)_(\d\d)-(\d\d)_(\d\d)_(\d\d)"
+        r"\.(?:tgz|(?:tar|vma)(?:\.(?:gz|lzo|zst|bz2))?)",
+        file,
+    )
+    try:
+        return datetime.datetime(*map(int, found.groups()[1:])) and found[1] if found else None
+    except ValueError:  # there is no such day
+        return None
 
 
 def deletes(rights, mine, name, storage, seen):
@@ -3909,9 +3974,9 @@ def deletes(rights, mine, name, storage, seen):
 
     def group_of(item):
         """Pruning keeps one backup of each of these groups, the newest."""
-        if storage["type"] == "pbs" or REGULAR.search(str(item.get("volid"))):
-            return item.get("node"), item.get("vmid"), backup_kind(item)
-        return None
+        pbs = storage["type"] == "pbs"
+        kind = backup_kind(item) if pbs else kind_in_name(item.get("volid"))
+        return (item.get("node"), item.get("vmid"), kind) if kind else None
 
     for item in storage["backups"]:
         other = stays.setdefault(group_of(item), item)
@@ -4126,7 +4191,7 @@ def follow(guests, states, nodes, storages, before, notes):
         for what in found:
             if what not in known:
                 text = f"{what}. This is for what it can do if it does this first: "
-                into.setdefault(what, (state, text + Climb.before(state)))
+                into.setdefault(what, []).append((state, text + Climb.before(state)))
 
     unlisted, roots = {}, []
     for state, now in states:
@@ -4156,7 +4221,7 @@ def follow(guests, states, nodes, storages, before, notes):
                 add(set(entry["unknown"]) - set(entries[key]["unknown"]), state,
                     missing.setdefault(key, {}))
         add(more, state, missing.setdefault(None, {}))
-    notes += [text for _, text in missing.pop(None, {}).values()]
+    notes += [texts[0][1] for texts in missing.pop(None, {}).values()]
     told, dids = {f"guest {number}" for number, _ in better}, {}
     for words, did in unlisted.items():
         if words not in told:
@@ -4177,11 +4242,9 @@ def follow(guests, states, nodes, storages, before, notes):
         if any("Permissions.Modify" in step["needs"] for step in better.get(key, ())):
             continue  # this is enough for everything else
         sure = min(map(rank, entry["ways"]), default=(4, 0)) == (0, 0)
-        entry["unknown"] += [
-            text
-            for state, text in missing.get(key, {}).values()
-            if not sure or state is chosen.get(key)
-        ]
+        for texts in missing.get(key, {}).values():  # the state of its best way comes first
+            these = [text for state, text in texts if state is chosen.get(key)]
+            entry["unknown"] += (these or ([] if sure else [texts[0][1]]))[:1]
     return sorted(entries.values(), key=lambda entry: entry["id"]), roots
 
 

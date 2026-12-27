@@ -4112,6 +4112,35 @@ class Backups(unittest.TestCase):
         self.assertEqual((entry["deletable"], entry["guests"], entry["protected"]), (2, [100], 0))
         self.assertEqual(len(entry["ways"]), 2)
 
+    def test_a_backup_that_somebody_renamed(self):
+        """Pruning leaves it alone, and it is not the newest one that stays instead of another."""
+        whole = {"/storage/bk": ["Datastore.Allocate"]}
+        both = {"/storage/bk": SPACE, "/vms/100": ["VM.Backup"]}
+        date = "2026_01_0{}-01_00_00"
+
+        def item(day, name):
+            return backup(100, day, volid=f"bk:backup/{name.format(date.format(day))}")
+
+        usual = "vzdump-qemu-100-{}.vma.zst"
+        self.assertEqual(self.reach(whole, [item(1, usual), item(2, usual)])["deletable"], 1)
+        for name in ("vzdump-qemu-100-{}.before-upgrade.vma.zst", "vzdump-qemu-100-{}.vma.zst.vma",
+                     "vzdump-qemu-100-{}-old.vma", "my-vzdump-qemu-100-{}.vma",
+                     "vzdump-qemu-100-{}.vma.xz", "vzdump-qemu-100-x{}.vma",
+                     "vzdump-qemu-99-{}.vma", "vzdump-openvz-100-{}.tar",  # that is another kind
+                     "vzdump-qemu-0100-{}.vma"):
+            for items in ([item(1, name), item(2, usual)], [item(1, usual), item(2, name)],
+                          [item(1, name), item(2, name)][: 1 if "openvz" in name else 2]):
+                self.assertEqual(self.reach(whole, items)["deletable"], 0, name)
+                self.assertEqual(self.reach(both, items)["deletable"], len(items), name)
+        for end in ("tgz", "tar", "tar.gz", "tar.lzo", "tar.zst", "tar.bz2", "vma", "vma.bz2"):
+            items = [item(1, "vzdump-lxc-100-{}." + end), item(2, "vzdump-lxc-100-{}.tar")]
+            self.assertEqual(self.reach(whole, items)["deletable"], 1, end)
+        for day, count in (("2026_02_28-23_59_59", 1), ("2026_02_29-01_00_00", 0),
+                           ("2024_02_29-01_00_00", 1), ("2026_13_01-01_00_00", 0),
+                           ("2026_01_01-24_00_00", 0)):
+            items = [item(1, f"vzdump-qemu-100-{day}.vma"), item(9, usual)]
+            self.assertEqual(self.reach(whole, items)["deletable"], count, day)
+
     def test_backups_of_the_same_time(self):
         """Pruning keeps only one of them, such as when somebody packed one again."""
         rights = {"/storage/bk": ["Datastore.Allocate"]}
@@ -5430,6 +5459,63 @@ class Disks(unittest.TestCase):
                   "/storage/b": WHOLE_STORAGE, "/storage/disks": SPACE, **(rights or {})}
         report = self.examine(rights, **{**answers, **more})
         return next((entry for entry in report["guests"] if entry["id"] == 100), None)
+
+    def test_a_disk_that_is_only_named_in_a_text(self):
+        """The notes of a guest can be anything. Only a setting for a disk uses one."""
+        name = "b:100/vm-100-disk-0.qcow2"
+        config = "/nodes/two/qemu/101/config"
+        for key, value, count in (
+            ("description", name, 1), ("description", f"file={name}", 1),
+            ("description", f"{name}, an old disk", 1), ("tags", name, 1), ("name", name, 1),
+            ("scsi1", f"{name},size=8G", 0), ("unused3", name, 0), ("efidisk0", name, 0),
+            ("tpmstate0", f"file={name}", 0), ("vmstate", name, 0),
+        ):
+            found = self.unseen([{"volid": name}], **{config: {key: value}})
+            self.assertEqual(len(found["ways"]) if found else 0, count, (key, value))
+
+    def test_a_disk_opens_the_next_guest(self):
+        """The first guest has only a disk of node one in common with the others."""
+        disk = {number: {"scsi0": f"{store}:vm-{number}-disk-0,size=8G", "ostype": "win11"}
+                for number, store in ((100, "far"), (101, "far"), (102, "near"))}
+        disk[100]["agent"] = 1
+        far = {"storage": "far", "type": "nfs", "content": "images", "shared": 1}
+        near = {"storage": "near", "type": "lvm", "content": "images"}
+        mine = ["VM.Audit", "VM.Config.Disk", "VM.PowerMgmt"]
+
+        def look(first, mine=mine):
+            rights = {"/vms/100": [*mine, *first], "/vms/101": mine, "/vms/102": mine,
+                      "/storage/far": WHOLE_STORAGE, "/storage/near": WHOLE_STORAGE}
+            fake = Fake(rights, answers={
+                "/nodes": [{"node": "one"}, {"node": "two"}], "/nodes/two/network": [],
+                "/cluster/resources": [guest(n, node="one" if n == 100 else "two") for n in disk],
+                "/nodes/one/storage": [far], "/nodes/two/storage": [far, near],
+                "/nodes/one/qemu/100/config": disk[100],
+                **{f"/nodes/two/qemu/{n}/config": disk[n] for n in (101, 102)}})
+            return [entry["ways"] for entry in quenvelt.examine(fake, "bob@pve")["guests"]]
+
+        found = look([AGENT_RIGHT])
+        want = "stop it, attach its disk to guest {} and open it there"
+        self.assertEqual([how(ways) for ways in found[1:]],
+                         [[want.format(100)], [want.format(101)]])
+        self.assertIn("if it gets into guest 101", found[2][0]["only"])
+        self.assertIn("VM.PowerMgmt on guest 101", found[2][0]["needs"][-1])
+        self.assertIn(f"VM.Config.Disk, {AGENT_RIGHT} on guest 100", found[2][0]["needs"])
+        self.assertEqual(look([]), [[], [], []])
+        # Two guests are never the way into each other.
+        found = look(["VM.Console"])
+        self.assertNotIn("101", str(found[0]))
+        self.assertNotIn("102", str(found[1]))
+
+    def test_a_template_is_never_stopped(self):
+        """If the server does not list it, only its disk or its backup says what it is."""
+        disk = {"volid": "b:100/base-100-disk-0.qcow2"}
+        found = self.unseen([disk], rights={"/vms/100": ["VM.PowerMgmt"]})["ways"]
+        self.assertEqual(how(found), ["attach its disk read-only to guest 101 and open it there"])
+        self.assertNotIn("VM.PowerMgmt", found[0]["needs"])
+        disk = {"volid": "b:100/vm-100-disk-0.qcow2"}
+        found = self.unseen([disk], rights={"/vms/100": ["VM.PowerMgmt"]})["ways"]
+        self.assertEqual(how(found), ["stop it, attach its disk to guest 101 and open it there"])
+        self.assertIn("VM.PowerMgmt", found[0]["needs"])
 
     def test_the_same_number_on_two_nodes(self):
         """The disks of one number may be from other guests, so each has a place of its own."""
