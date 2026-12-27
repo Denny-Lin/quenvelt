@@ -118,12 +118,13 @@ in the log of the node.
 - **`YES`** or a way without brackets: the permissions and settings allow it, and nothing else is
   needed that `quenvelt` knows of. It does not try it.
 - **`(if ...)`** or `(once ...)` after a way: this also has to be true, and `quenvelt` could not
-  find out. `MAYBE` means that all ways to full control have such a condition.
+  find out. `MAYBE` means that all ways to full control have such a condition, or that there are
+  only leads, such as a group that the account can join without seeing what it may do.
 - **`Guests where ways may be missing`**: something could not be read, such as the settings of the
   guest. The line below says what.
 - **`What else it can do`**: rights on nodes, storages, networks and realms that may lead further.
   `quenvelt` does not work out what follows from them.
-- **`at least`** before a number: there may be more, and a line below says why.
+- **`at least`** before a number: there may be more, and the answer says why.
 - **`no`** means that none of the ways below was found, not that the account is harmless. If
   something that matters could not be read, it says `no way found, but there may be one`, and why.
 - **`unprivileged=1`** or **`allow-identity-mismatch=1`** in a way: newer versions refuse the
@@ -185,8 +186,9 @@ copy, or `SDN.Use` for its network. The answer has the full list for every guest
 
 `quenvelt` also looks at the settings that wait for the next restart, and at the last six backups
 in every storage and the last six snapshots of a guest, as these can have other settings than the
-guest has now. It reads about 500 of them in total and says so if there are more. In a
-cluster, it goes by the version of each node.
+guest has now. Of the older ones, it reads about 500 in total, and says so if there are more. In a
+cluster, it goes by the version of each node. In a path, `not-listed` stands for a zone that the
+account may not list.
 
 A guest that it can only read from, such as with an agent that gives out files or a disk that
 another guest is using, is in a list of its own and does not count as taken over. Mount such a disk
@@ -208,8 +210,8 @@ deleting there always has a condition.
 An account that may change users, groups or roles can become stronger step by step. It can join a
 group, leave or delete one that holds it back, log in as somebody else, or give rights to another
 account. `quenvelt` works out what it may do after each of these changes, without making any, and
-adds what it can take over then. This needs `Sys.Audit` on `/access`. It tries up to 2,000 changes
-and says so if there are more.
+adds what it can take over then. This needs `Sys.Audit` on `/access`. It tries up to about 4,000
+changes and says so if there are more.
 
 ## JSON
 
@@ -219,9 +221,9 @@ and says so if there are more.
 |---|---|
 | `host`, `user`, `version` | what was asked, as which account, and the version of Proxmox VE |
 | `full_control` | list of ways to full control. Empty if there is none |
-| `maybe` | `groups` that it can put a user into, `users` that it can log in as, and users that it can make `tokens` for, if it may not see what they are allowed to do. `*` stands for names that it may not list. `only` is the condition for all of these, if there is one |
+| `maybe` | `groups` that it can put a user into, `users` that it can log in as, and users that it can make `tokens` for, if it may not see what they are allowed to do. `*` stands for names that it may not list. `only` is the condition for the tokens, if there are any |
 | `unknown` | why there may be a way to full control, or into more guests, that was not found. An empty `full_control` only means `no` if this and the lists in `maybe` are empty too |
-| `guests` | list with `id`, `name`, `type`, `status`, `template` and `ways`. `visible` is false if the server does not list the guest for this account. `status` is `deleted` if only backups are left. If it is not listed, the `type` comes from a backup or is empty. `unknown` says why ways may be missing |
+| `guests` | list with `id`, `name`, `type`, `status`, `template` and `ways`. `visible` is false if the server does not list the guest for this account. `status` is `deleted` if only backups or disks are left. If it is not listed, the `type` comes from a backup or a disk, or is empty. `unknown` says why ways may be missing |
 | `backups` | list with one entry for each storage: `storage`, its `type`, how many backups are `seen`, `deletable`, `maybe` deletable under a condition, and of these `protected`, the numbers of their `guests`, `ways`, and `unknown` |
 | `others` | rights that may lead further |
 | `notes` | what else you should know, such as what could not be read |
