@@ -1044,13 +1044,15 @@ class World:
 
 
 def read_pools(api):
-    """The pools of every path that is in one, and the names of all pools that it can see."""
-    pools, names = {}, []
-    try:
-        found = [pool["poolid"] for pool in api.get("/pools")]
-    except (Refused, NoAnswer):
-        found = []
-    for name in found:
+    """The pools of every path that is in one, and the names of all pools that it can see.
+
+    The third value has the names of those as well whose members it could not read. It is None if
+    there is no list.
+    """
+    pools, names, listed = {}, [], None
+    with contextlib.suppress(Refused, NoAnswer):
+        listed = [pool["poolid"] for pool in api.get("/pools")]
+    for name in listed or ():
         try:
             members = [m for pool in api.get("/pools", poolid=name) for m in pool["members"]]
         except (Refused, NoAnswer, KeyError):
@@ -1058,7 +1060,7 @@ def read_pools(api):
         names.append(name)
         for path in {path for member in members for path in World.paths_of(member)}:
             pools.setdefault(path, set()).add(name)
-    return pools, names
+    return pools, names, listed
 
 
 def read_world(api, user, rights):
@@ -1095,10 +1097,10 @@ def read_world(api, user, rights):
     else:  # these can have members that it does not see
         unseen = {name for name in groups.keys() - listed if ("group", name) not in gone}
     doubtful = {name for name in groups.keys() - listed if ("group", name) not in gone}
-    pools, names = read_pools(api)
+    pools, names, there = read_pools(api)
     paths = {entry["path"] for entry in acl if entry["path"].startswith("/pool/")}
     absent = {path[len("/pool/") :] for path in paths if "Pool.Audit" in rights.ask(path)}
-    absent -= set(names)
+    absent = set() if there is None else absent - set(there)
     token = token_of(user)
     limits = [True]
     if token:
