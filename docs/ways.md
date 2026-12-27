@@ -21,7 +21,7 @@ one for containers. Only the one for this kind of guest counts.
 | log in as a user who can do everything, with a new password | `User.Modify` on a group of the user or on `/access/groups`, and `Realm.AllocateUser` on the realm, which has to be of the type `pve`. This is also enough to remove or replace a second factor. Not with a token |
 | log in as a user of another realm who can do everything, by sending the logins of that realm to a login server that the account controls | `Realm.Allocate` on `/access/realm`, for users of LDAP, Active Directory and OpenID Connect. Also with a token |
 | log in as a new user in a group, with an OpenID Connect provider that the account controls | `Realm.Allocate` on `/access/realm`, if the name of the group has the form `name-realm`. Since libpve-access-control 8.2.1 |
-| make an API token for `root@pam` or another user | `User.Modify` on a group of the user or on `/access/groups`, on Proxmox VE 8, and on 9 before libpve-access-control 9.2.1. Later versions only allow a token with privilege separation (`a limited API token` in the answer), which has no rights until the account gives it some. `quenvelt` leaves out those for `root@pam` |
+| make an API token for `root@pam` or another user | `User.Modify` on a group of the user or on `/access/groups`, on Proxmox VE 8, and on 9 before libpve-access-control 9.2.1. Later versions only allow a token with privilege separation (`a limited API token` in the answer), which has no rights until the account gives it some. `quenvelt` does not list such limited tokens for `root@pam` |
 | run commands on the node with the monitor of a virtual machine | `Sys.Modify` on `/` and `VM.Monitor`, only on Proxmox VE 8. This can also be a new virtual machine, with `VM.Allocate`, or one that the account first moves into a pool where it has `VM.Monitor` |
 | share a folder of the node, such as `/etc`, with a virtual machine | `Mapping.Modify` and `Mapping.Use` on `/mapping/dir` or on one folder mapping in it, `VM.Config.Disk`, and a way into the virtual machine, which can be a new one or a clone. Since Proxmox VE 8.4 |
 
@@ -47,7 +47,7 @@ list`, and you have to look up what they may do.
 | restart it without `VM.PowerMgmt` | `VM.Backup` and space for a backup, `VM.Snapshot` in some versions, see [Starts](#starts), or `VM.Migrate` for a container in a cluster |
 | copy it and open the copy: clone, also to another node, snapshot, backup, or a backup job of the cluster | one to make the copy and one to place it, see [Copies](#copies) |
 | attach its disk to another guest and open it there, or copy it into that one. This can also be a new guest or a clone | `VM.Config.Disk` on the guest that gets the disk, and one of these: `Datastore.Allocate` on the storage; `VM.Config.Disk` on the guest that the disk belongs to and `Datastore.Audit` on the storage; for a copy, `VM.Clone` on the guest that the disk belongs to. If the name of the disk has the number of the guest that gets it, `VM.Config.Disk` on that guest is enough |
-| move it into a pool where the account may do more, or restore it over itself into such a pool | To move it: `VM.Allocate` on the guest and `Pool.Allocate` on the new pool, and also on the pool where it is now. To restore it: `VM.Backup` or `VM.Allocate` on the guest or, before qemu-server 9.2.13 and pve-container 6.1.15, `VM.Allocate` on the pool. To restore it takes `Pool.Allocate` only if the account makes the pool first |
+| move it into a pool where the account may do more, or restore it over itself into such a pool | To move it: `VM.Allocate` on the guest and `Pool.Allocate` on the new pool, and also on the pool where it is now. To restore it: `VM.Backup` or `VM.Allocate` on the guest or, before qemu-server 9.2.13 and pve-container 6.1.15, `VM.Allocate` on the pool. A restore takes `Pool.Allocate` only if the account makes the pool first |
 | remove an entry in the permissions, if the account has more rights without it | `VM.Allocate` on the guest, or `Pool.Allocate` on a pool, `Datastore.Allocate` on a storage, or `SDN.Allocate` on a network since libpve-access-control 9.2.3 |
 | migrate it to a Proxmox VE that you control | `VM.Migrate`. Since qemu-server 9.2.13 and pve-container 6.1.15, also `VM.Audit` and `VM.Config.Disk`, and `VM.Config.Cloudinit` for a virtual machine that has a password for cloud-init or the setting `cicustom` |
 | turn a template back into a guest | `VM.Config.Options`. For virtual machines since qemu-server 9.2.25, `VM.Allocate` and any `VM.Config.*` instead. In most storages the disks of a template are read-only, and it also has to move them, with `VM.Config.Disk` and space in a storage |
@@ -64,8 +64,8 @@ list`, and you have to look up what they may do.
 - If a snapshot has the memory of a virtual machine, the machine goes on from that moment and does
   not boot. Before qemu-server 9.2.16, going back to it never needs `VM.PowerMgmt`, even if the
   machine is stopped. Since then, it needs `VM.PowerMgmt` if the machine is stopped.
-- With `VM.Snapshot`, the account can also take a new snapshot and go back to it at once. Where
-  going back takes no `VM.PowerMgmt`, see the first two points, that is a restart. It drops the
+- With `VM.Snapshot`, the account can also take a new snapshot and go back to it at once. If going
+  back takes no `VM.PowerMgmt` (see the first two points), this works like a restart. It drops the
   changes that wait for the next restart. All disks of the guest have to be able to have snapshots.
   In a folder, for example, only qcow2 files can.
 
