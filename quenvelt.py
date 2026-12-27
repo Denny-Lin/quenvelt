@@ -3783,7 +3783,7 @@ class Guests:
         return version.either(NO_TEMPLATE_AGAIN, "VM.Config.Options", "VM.Allocate", rights)
 
     @staticmethod
-    def asked_for(config, kind, version, restored, other, as_now=False):
+    def asked_for(config, kind, version, restored, other, as_now):
         """Options without which newer versions refuse a restore, unless they are not needed.
 
         other is True if the backup is not of the guest that it replaces, and as_now if this is a
@@ -5534,6 +5534,16 @@ def kind_in_name(volume):
         return None
 
 
+def owner_in_name(item):
+    """The number of its guest, as the name of a backup has it.
+
+    It can have zeros in front there. The server lists it without these, but takes it with them
+    if it asks for a right on the guest, and for another group of backups.
+    """
+    found = re.search(r":backup/(?:vzdump-[a-z]+-|(?:vm|ct)/)(0\d+)", str(item.get("volid")))
+    return found[1] if found else str(item.get("vmid"))
+
+
 def deletes(rights, mine, name, storage, seen):
     """The ways to delete backups in a storage, and what each of them deletes.
 
@@ -5549,8 +5559,10 @@ def deletes(rights, mine, name, storage, seen):
 
     def group_of(item):
         """Pruning keeps one backup of each of these groups, the newest."""
-        pbs = storage["type"] == "pbs"
-        kind = backup_kind(item) if pbs else kind_in_name(item.get("volid"))
+        pbs, owner = storage["type"] == "pbs", owner_in_name(item)
+        kind = kind_in_name(item.get("volid"))
+        if pbs:
+            kind = None if owner.startswith("0") else backup_kind(item)
         return (item.get("node"), item.get("vmid"), kind) if kind else None
 
     for item in storage["backups"]:
@@ -5560,7 +5572,9 @@ def deletes(rights, mine, name, storage, seen):
     for item in storage["backups"]:
         owner, own = item.get("vmid"), None
         if owner and space:
-            own = held(rights.of_guest(owner, int(owner) in seen), "VM.Backup")
+            number, theirs = owner_in_name(item), rights.of_guest(owner, int(owner) in seen)
+            theirs = rights.ask(f"/vms/{number}") if number.startswith("0") else theirs
+            own = held(theirs, "VM.Backup")
         if own:
             only = rights.unsure(f"/vms/{owner}", "their guest")
             kinds.setdefault(only, set()).add(own)

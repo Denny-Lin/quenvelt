@@ -4873,6 +4873,21 @@ class Backups(unittest.TestCase):
             self.assertEqual([line.startswith(note or "") for line in report["notes"]],
                              [True] * bool(note))
 
+    def test_a_number_with_zeros_in_front(self):
+        """A backup server can have it. It is no backup of the guest with that number."""
+        def saved(number, day):
+            return {"volid": f"bk:backup/vm/{number}/2026-01-0{day}T00:00:00Z", "subtype": "qemu",
+                    "vmid": int(number), "ctime": day, "node": "one"}
+
+        both = [saved(number, day) for number in ("100", "00100") for day in (1, 2)]
+        for backups, count in ((both, 1), (both[::-1], 1), (both[1:3], 0), (both[2:], 0)):
+            entry = self.reach({"/storage/bk": WHOLE_STORAGE}, backups, kind="pbs")
+            self.assertEqual((entry["seen"], entry["maybe"]), (len(backups), count))
+        # A right on the guest does not count for it, but one on all guests does.
+        for rights, vms, count in (({"/vms/100": ["VM.Backup"]}, (), 2), ({}, ["VM.Backup"], 4)):
+            entry = self.reach({"/storage/bk": SPACE, **rights}, both, kind="pbs", vms=vms)
+            self.assertEqual(entry["maybe"], count)
+
     def test_the_kind_of_a_backup(self):
         """Only the start of the file name says it, not the storage or what follows the number."""
         date = "2026_01_01-01_00_00"
@@ -4994,7 +5009,9 @@ class Backups(unittest.TestCase):
             for items in ([item(1, name), item(2, usual)], [item(1, usual), item(2, name)],
                           [item(1, name), item(2, name)][: 1 if "openvz" in name else 2]):
                 self.assertEqual(self.reach(whole, items)["deletable"], 0, name)
-                self.assertEqual(self.reach(both, items)["deletable"], len(items), name)
+                # A right on guest 100 is none on 0100.
+                count = sum("-0100-" not in one["volid"] for one in items)
+                self.assertEqual(self.reach(both, items)["deletable"], count, name)
         for end in ("tgz", "tar", "tar.gz", "tar.lzo", "tar.zst", "tar.bz2", "vma", "vma.bz2"):
             items = [item(1, "vzdump-lxc-100-{}." + end), item(2, "vzdump-lxc-100-{}.tar")]
             self.assertEqual(self.reach(whole, items)["deletable"], 1, end)
@@ -6715,6 +6732,8 @@ class Roots(unittest.TestCase):
         self.assertEqual(ask([], self.FOLDER, gone), [])
         still = f"if the folder mapping share is still there and {sure}"
         self.assertEqual(ask([], self.FOLDER, {}), [(both, still)])
+        for one in self.FOLDER:  # both of them are needed
+            self.assertEqual(ask([], [one], {}), [])
         self.assertEqual(ask([], [ADMIN], gone), [
             ([f"{ADMIN} on {share}",
               f"VM.Config.Disk, {AGENT_RIGHT}, VM.PowerMgmt on guest 100"], still)])
@@ -7316,6 +7335,7 @@ class Disks(unittest.TestCase):
             (low, one, "u:0:200000:65536;g:0:200000:65536"), ({}, high, "passthrough"),
             (one, high, "u:0:100000:65536;g:0:100000:65536"), ({}, one, "passthrough"),
             (maps(100000, 7), one, "u:0:100000:65536;g:0:7:65536"),
+            (maps(0, 7), one, "u:0:0:65536;g:0:7:65536"),
         ):
             self.assertIsNone(ask(its, other, "8.4.1"), (its, other))
             self.assertEqual(ask(its, other, "9.3.1"), want.format(f" with idmap={how_so}"))
@@ -8291,6 +8311,11 @@ class Disks(unittest.TestCase):
             moves = f"{turned}{'' if as_it_is else 'move its disk, '}{run}"
             self.assertEqual(how(found), [moves], name)
             self.assertNotIn("only", found[0])
+        # A storage can be for the disks of one kind only.
+        for kind, good, bad in (("qemu", "images", "rootdir"), ("lxc", "rootdir", "images")):
+            for content, count in ((good, 1), (bad, 0)):
+                other = {**DISKS, "storage": "other", "type": "lvmthin", "content": content}
+                self.assertEqual(len(ways("dir", disk, kind=kind, more=[other])), count, kind)
         # Every disk counts for a virtual machine, only the first one for a container.
         both = {"agent": 1, "scsi0": "disks:base-100-disk-0", "scsi1": "disks:base-100-disk-1"}
         found = ways("dir", disk, rights=[AUDIT, space], **both)
@@ -8933,6 +8958,18 @@ class Changes(unittest.TestCase):
         self.assertIn("Full control of Proxmox: no way found, but there may be one",
                       quenvelt.show(report))
 
+    def test_one_password_after_the_other(self):
+        """It knows the password that it has set, and the server asks for it at the next one."""
+        mine = [entry(who, role, path) for who, group in (("bob@pve", "a"), ("eve@pve", "b"))
+                for role, path in (("PVEAuditor", "/access"), ("PVEUserAdmin", "/access/realm/pve"),
+                                   ("PVEUserAdmin", f"/access/groups/{group}"))]
+        users = [{"userid": f"{name}@pve"} for name in ("bob", "eve", "ann")]
+        report = self.cluster(who=[*mine, entry("ann@pve", "Administrator")], groups={
+            "a": {"eve@pve"}, "b": {"ann@pve"}}, **{"/access/users": users}).examine()
+        self.assertEqual(how(report["full_control"]), [
+            "set a new password for eve@pve and set a new password for ann@pve, which gives it "
+            "every right"])
+
     def test_give_itself_every_right_first(self):
         """This entry stays when it leaves the group that has the right."""
         mine = [entry("bob@pve", "PVEAuditor", "/access"), entry("ops", "All", "/access", 0),
@@ -9289,6 +9326,19 @@ class Changes(unittest.TestCase):
                                   roles=roles, **{"/nodes/one/storage": [BACKUPS]}).examine()
             self.assertEqual(report["unknown"], [
                 "the permissions that it can see do not explain its rights on /storage/bk"] * count)
+        for many in (quenvelt.SHOWN, quenvelt.SHOWN + 2):
+            names = [f"/storage/bk{number}" for number in range(many)]
+            acl = [entry("a", "Space", "/pool/dark"), entry("a", "Allot", "/pool/deep"),
+                   *(entry(who, role, name) for name in names
+                     for who, role in (("bob@pve", "PVEAuditor"), ("ops", "Store")))]
+            stores = [{**BACKUPS, "storage": name[9:]} for name in names]
+            report = self.cluster(*acl, groups={"a": {"bob@pve"}, "ops": set()}, roles=roles,
+                                  pools=dict.fromkeys(("dark", "deep"), names),
+                                  **{"/nodes/one/storage": stores}).examine()
+            told = report["unknown"][0]
+            self.assertEqual(told.count("/storage/bk"), quenvelt.SHOWN)
+            self.assertEqual(told.endswith(" and 2 more"), many > quenvelt.SHOWN)
+            self.assertEqual("more" in told, many > quenvelt.SHOWN)
         report = self.cluster(*acl, groups={"a": {"bob@pve"}}, pools={
             "dark": ["/storage/bk"], "deep": ["/storage/bk"]}, roles=roles, who=self.BOB[:1],
             **{"/nodes/one/storage": [BACKUPS]}).examine()
@@ -10892,8 +10942,12 @@ class Login(unittest.TestCase):
             self.assertEqual(old.getresponse.call_count, 1)  # it does not wait twice
         self.server.shutdown()
         self.server.server_close()
-        with self.assertRaisesRegex(quenvelt.Failure, "no answer from .*refused"):
-            self.api.get("/version")
+        # Nor does it wait for one that never gave an answer.
+        first = quenvelt.Api("127.0.0.1", self.server.server_port)
+        with mock.patch.object(quenvelt.time, "sleep") as sleep:
+            with self.assertRaisesRegex(quenvelt.Failure, "no answer from .*refused"):
+                first.get("/version")
+        sleep.assert_not_called()
 
     def test_a_question_that_the_server_refuses(self):
         """The message says which one it was."""
