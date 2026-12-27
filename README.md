@@ -207,6 +207,8 @@ again.
 - What an account can do with rights on nodes, storages and mappings, such as `Sys.Modify` on
   `/nodes`, `Datastore.Allocate` on all of `/storage`, or `Mapping.Modify`, which can open folders
   of a node to a guest.
+- That an account with a `Sys.Modify` on `/` that is not propagated can use the monitor of a virtual
+  machine, if it has `Sys.Audit` on the guest, or `VM.Monitor` on Proxmox VE 8.
 - That a template can be turned back into a normal guest and started. It only looks for copies.
 - Copying the disk of a virtual machine into another one. This only takes `VM.Clone` on the first
   one, `VM.Config.Disk` on the second one, and `Datastore.AllocateSpace` on a storage.
