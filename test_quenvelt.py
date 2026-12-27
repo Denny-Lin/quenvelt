@@ -226,6 +226,17 @@ class FullControl(unittest.TestCase):
         own["path"] = "/vms"
         self.assertIn("add bob@pve", self.check(self.seeing(acl=[own]))[0][0])
 
+    def test_a_group_that_may_be_stronger_than_its_own_entry(self):
+        """Without Sys.Audit it cannot see why it has less than a group that it is in."""
+        groups = {"/access/groups": [{"groupid": "admins", "users": "bob@pve,eve@pve"}],
+                  "/access/users": [{"userid": "root@pam"}, {"userid": "bob@pve"}]}
+        fake = self.blind(**groups)
+        self.assertEqual(self.check(fake), ([], [], []))
+        fake.rights["/"] = {"User.Modify": 1}
+        self.assertEqual(self.check(fake), ([], ["admins"], []))
+        fake.inherited["/access/realm"] = []  # then it cannot create a user
+        self.assertEqual(self.check(fake), ([], [], []))
+
     def test_entries_of_others_do_not_matter(self):
         others = [
             {"type": "user", "ugid": "eve@pve", "path": "/", "roleid": "Administrator"},
@@ -633,6 +644,41 @@ class Guests(unittest.TestCase):
         self.assertIn("older than 9.2.11", new[0]["only"])
         new = self.ways(["VM.Config.Network", power], config, version="9.2.29")
         self.assertEqual(new, [])
+
+    def test_a_cloud_init_drive_that_is_missing(self):
+        mine = ["VM.Config.Cloudinit", "VM.Config.CDROM"]
+        want = "add a cloud-init drive, set a new password or SSH key with cloud-init"
+        for config in ({}, {"ide2": "none,media=cdrom", "ostype": "l26"}):
+            found = self.ways([*mine, "VM.PowerMgmt"], config)
+            self.assertEqual(how(found), [want + " and restart it"])
+            self.assertEqual(found[0]["needs"], [*mine, "VM.PowerMgmt"])
+            self.assertEqual(found[0]["only"], "if cloud-init is installed in it")
+        found = self.ways(mine, {})
+        self.assertEqual(how(found), [want])
+        self.assertTrue(found[0]["only"].endswith("in it and after its next restart"))
+        self.assertEqual(self.ways(mine, {"ostype": "win11"}), [])
+        self.assertEqual(self.ways(mine, {}, "lxc"), [])
+        for name in mine:
+            self.assertEqual(self.ways([name, "VM.PowerMgmt"], {}), [])
+        drive = {"ide2": "disks:vm-100-cloudinit,media=cdrom"}
+        self.assertNotIn("add", str(self.ways([*mine, "VM.PowerMgmt"], drive)))
+
+    def test_cloud_init_of_a_guest_that_is_not_listed(self):
+        def ways(*mine, version="9.3.1"):
+            fake = Fake({"/vms/100": mine}, answers={"/version": {"version": version}})
+            return quenvelt.examine(fake, "bob@pve")["guests"][0]["ways"]
+
+        kind, power = "if it is a virtual machine and ", "VM.PowerMgmt"
+        found = ways("VM.Config.Cloudinit", power)
+        want = "set a new password or SSH key with cloud-init and restart it"
+        self.assertEqual(how(found), [want])
+        self.assertEqual(found[0]["only"], kind + "if it has a cloud-init drive")
+        found = ways("VM.Config.Cloudinit", "VM.Config.CDROM", power)
+        self.assertEqual(how(found), ["add a cloud-init drive, " + want])
+        self.assertEqual(found[0]["only"], kind + "if cloud-init is installed in it")
+        self.assertEqual(ways("VM.Config.Network", power), [])
+        found = ways("VM.Config.Network", power, version="8.4.1")
+        self.assertEqual(found[0]["only"], kind + "if it has a cloud-init drive")
 
     def test_other_cd(self):
         privs = ["VM.Config.CDROM", "VM.PowerMgmt", "VM.Console"]
@@ -1335,6 +1381,14 @@ class Guests(unittest.TestCase):
         # Now it would see the pools, and there is none.
         mine.append("Pool.Audit")
         self.assertEqual(self.copy(["VM.Backup"], {}, inherited={"/pool": mine}), [])
+        mine.append("Pool.Allocate")  # but it can make one
+        for there in (mine, mine[:4] + mine[-1:]):  # also if it does not see the pools
+            found = self.copy(["VM.Backup"], {}, inherited={"/pool": there})
+            want = "back it up, restore it as a new guest in a new pool and open that"
+            self.assertEqual(how(found), [want])
+            self.assertNotIn("only", found[0])
+            self.assertIn("Pool.Allocate, VM.Allocate, VM.PowerMgmt", found[0]["needs"][-1])
+            self.assertTrue(found[0]["needs"][-1].endswith("on a new guest in a new pool"))
 
     def move(self, privs, pool, config=None, kind="qemu", **more):
         paths = {"/pool/lab": pool, **more.pop("paths", {})}
@@ -1366,6 +1420,21 @@ class Guests(unittest.TestCase):
         self.assertIn("VM.Config.Options on /pool/lab", found[0]["needs"])
         # There is no need to move a guest that it can take over where it is.
         self.assertNotIn("move", str(self.move(["VM.Allocate", AGENT_RIGHT], pool)))
+
+    def test_move_a_guest_into_a_new_pool(self):
+        there = {"inherited": {"/pool": ["Pool.Allocate", AGENT_RIGHT]}}
+        found = self.ways(["VM.Allocate"], {"agent": 1}, **there)
+        run = "run commands or set a password as root or SYSTEM with the guest agent"
+        self.assertEqual(how(found), [f"move it into a new pool and {run}"])
+        want = ["VM.Allocate", "Pool.Allocate on /pool", f"{AGENT_RIGHT} on /pool"]
+        self.assertEqual(found[0]["needs"], want)
+        home = {"guest": {"pool": "home"}}
+        found = self.ways(["VM.Allocate"], {"agent": 1}, **there, **home)
+        self.assertIn("Pool.Allocate on /pool/home", found[0]["needs"])
+        paths = {"/pool/home": [AGENT_RIGHT]}
+        self.assertEqual(self.ways(["VM.Allocate"], {"agent": 1}, **there, **home, paths=paths), [])
+        there["inherited"]["/pool"].pop(0)
+        self.assertEqual(self.ways(["VM.Allocate"], {"agent": 1}, **there), [])
 
     def test_move_a_guest_out_of_a_pool(self):
         pool = ["Pool.Allocate", "Pool.Audit", AGENT_RIGHT]
@@ -1558,7 +1627,7 @@ class Guests(unittest.TestCase):
 
     def test_settings_of_a_deleted_guest(self):
         """They are in its backup, and the newest one counts."""
-        old = backup(300, 1, volid="bk:backup/old")
+        old = backup(300, 1, volid="bk:backup/vzdump-qemu-300-old.vma")
         listed = {"/nodes/one/storage/bk/content?backup": [old, backup(300, 2)]}
         privs = ["VM.Audit", "VM.Allocate", "VM.Backup", "VM.Console", "VM.PowerMgmt"]
         paths = {"/storage/bk": SPACE, "/storage/disks": SPACE}
@@ -1596,6 +1665,44 @@ class Guests(unittest.TestCase):
         self.assertEqual([more for url, more in fake.asked if url == SAVED],
                          [{"volume": both[1]["volid"]}])
 
+    def test_ways_that_only_the_settings_of_a_deleted_guest_show(self):
+        """They are read although nothing is found without them."""
+        make = ["VM.Audit", "VM.Allocate", "VM.PowerMgmt"]
+        paths = {"/storage/bk": WHOLE_STORAGE, "/storage/disks": SPACE}
+        saved = "bk:backup/vzdump-lxc-300-2026_01_01-01_00_00.tar"
+        for version, item, text, more in (
+            ("9.3.1", backup(300, 1), "ide2: disks:x-cloudinit,media=cdrom", "VM.Config.Cloudinit"),
+            ("8.4.1", backup(300, 1, volid=saved), "cmode: shell", "VM.Console"),
+        ):
+            listed = {"/nodes/one/storage/bk/content?backup": [item], SAVED: text + "\n"}
+            found = self.examine(paths, {}, new=[*make, more], stores=[BACKUPS, DISKS],
+                                 version=version, **listed)["guests"][1]
+            self.assertEqual(found["status"], "deleted")
+            want = "restore its backup as a new guest and open that"
+            self.assertEqual(how(found["ways"]), [want])
+            self.assertNotIn("only", found["ways"][0])
+
+    def test_every_right_on_a_guest_that_is_gone(self):
+        """There is nothing left that it could give itself a right on."""
+        listed = {"/nodes/one/storage/bk/content?backup": [backup(300, 1)], SAVED: "ostype: l26\n"}
+        given = {"new": [ADMIN, "VM.Audit", "VM.Backup", *quenvelt.GUEST_RIGHTS], **listed}
+        for stores, want in (
+            ([BACKUPS], []), ([BACKUPS, DISKS], ["restore its backup as a new guest and open that"])
+        ):
+            paths = {"/storage/bk": SPACE, "/storage/disks": SPACE}
+            found = self.examine(paths, {}, stores=stores, **given)["guests"][1]
+            self.assertEqual((found["id"], how(found["ways"])), (300, want))
+
+    def test_a_backup_with_another_name(self):
+        """The server lists the number of a guest for it, but does not go by it."""
+        item = backup(300, 1, volid="bk:backup/nightly-300-old.vma.zst")
+        listed = {"/nodes/one/storage/bk/content?backup": [item, backup(300, 1)], SAVED: ""}
+        for right, count in ((SPACE, 1), (WHOLE_STORAGE, 1)):
+            report = self.examine({"/storage/bk": right}, {}, new=["VM.Backup"],
+                                  stores=[BACKUPS], **listed)
+            self.assertEqual(report["backups"][0]["deletable"], count)
+        self.assertEqual(how(report["backups"][0]["ways"]), ["delete those without a guest"])
+
     def test_a_guest_that_it_may_copy_but_not_see(self):
         for name in ("VM.Backup", "VM.Clone", "VM.Migrate", "VM.Allocate", "VM.Snapshot"):
             fake = Fake({"/vms/100": [name], "/vms/101": ["VM.Audit"]})
@@ -1615,7 +1722,8 @@ class Guests(unittest.TestCase):
 
         self.assertIn("as a new guest in the pool p", notes()[0])
         self.assertTrue(notes()[0].endswith("that were deleted"))
-        self.assertTrue(notes("8.4.1")[0].endswith("or are off, not protected and in no pool"))
+        old = "or are off, not protected, and in no pool or in one that comes later in the alphabet"
+        self.assertTrue(notes("8.4.1")[0].endswith(old))
         self.assertTrue(notes("8.4.1", new=privs)[0].endswith("were deleted"))
         self.assertEqual(notes(paths={"/storage/bk": WHOLE_STORAGE}), [])  # it sees them all
         self.assertEqual(len(notes(paths={"/storage/bk": SPACE})), 1)
@@ -1649,12 +1757,34 @@ class Guests(unittest.TestCase):
         seen = {"inherited": {"/pool": ["Pool.Audit"]}, "guest": {"status": "stopped"}}
         found = self.ways([], config, paths=pool, stores=[DISKS], version="8.4.1", **seen)
         self.assertNotIn("in no other pool", found[0]["only"])
+        pool["/pool/hidden"] = ["VM.Audit"]  # it may not see what is in this one
+        found = self.ways([], config, paths=pool, stores=[DISKS], version="8.4.1", **seen)
+        self.assertIn("in no other pool", found[0]["only"])
+        del pool["/pool/hidden"]
         self.assertEqual(ways(version="9.3.1"), [])
         self.assertEqual(ways(pool="other"), [])
         found = ways(pool="p2")  # the first pool in the alphabet counts
         self.assertEqual(found[0]["only"].count("pool"), 0)
+        # What it may do because of the old pool is lost, apart from the restore itself.
+        agent = {"config": {"ostype": "win11"}, "pool": "p2"}
+        pool["/pool/p"] += ["VM.Monitor"]
+        self.assertEqual(ways(["VM.Config.Options"], **agent), [])
+        pool["/pool/p"] += ["VM.Config.Options"]
+        self.assertEqual(len(ways([], **agent)), 1)
+        pool["/pool/p"].remove("VM.Allocate")
+        self.assertEqual(ways([], **agent), [])
+        self.assertEqual(len(ways(["VM.Allocate"], **agent)), 1)
+        pool["/pool/p"] = ["VM.Allocate", "VM.Console", "Pool.Audit"]
         self.assertEqual(ways(pool="p2", version="9.3.1"), [])
         self.assertEqual(ways(template=1), [])
+        seen["inherited"]["/pool"] += ["Pool.Allocate", "VM.Allocate", "VM.Console"]
+        for home, words in ((None, "a new pool"), ("Kunde", "a new pool with a name before Kunde"),
+                            ("7", None)):
+            seen["guest"]["pool"] = home
+            found = self.ways([], config, stores=[DISKS], version="8.4.1", **seen,
+                              paths={"/storage/disks": SPACE})
+            want = [f"restore its backup over itself in {words} and open that"] if words else []
+            self.assertEqual(how(found), want)
         self.assertEqual(ways(config={**config, "protection": 1}), [])
         self.assertEqual(ways(config={**config, "hostpci0": "0000:01:00.0"}), [])
         self.assertIn("once somebody stops it", ways(status="running")[0]["only"])

@@ -54,6 +54,8 @@ COPIES_SNAPSHOTS = "if its storage can copy a snapshot"
 KNOWS_BACKUP = "if it knows the name of a backup"
 OVER_SSH = "if you can reach it with SSH"
 UNREAD = "if its settings, which could not be read, need no other right"
+# A file among the backups without the name of a guest. Only a right on the storage counts.
+RENAMED = re.compile(r":backup/(?!vzdump-(openvz|lxc|qemu)-\d+-.)")
 
 
 class Failure(Exception):
@@ -377,7 +379,9 @@ def full_control(api, user, rights, version):
     may_join = token and hidden & set(editable) and not stuck
     for name, right in editable.items():
         member = me in groups[name] and not leaves
-        if joins and member and not limited:
+        # An entry of its own on / can beat a group that it is in. It then has some right there.
+        beaten = not sees and realms and rights.ask("/")
+        if joins and member and not limited and not beaten:
             continue  # it has the rights of this group already
         if joins and not member:
             how = f"move {me} from its groups to" if leaves else f"add {me} to"
@@ -512,7 +516,11 @@ def read_storages(nodes, rights, notes):
                 storage["read"].add(content)
                 unread.pop((name, None, content), None)
                 if content == "backup":
-                    storage["backups"] += [{**item, "node": node} for item in items]
+                    for item in items:
+                        # The server lists a number for a renamed file, but goes by the name.
+                        if RENAMED.search(str(item.get("volid"))) and storage["type"] != "pbs":
+                            item = {**item, "vmid": None}
+                        storage["backups"].append({**item, "node": node})
                 # The CD with Windows drivers does not start.
                 elif any("virtio-win" not in str(item.get("volid")) for item in items):
                     storage["cds"].add(None if shared else node)
@@ -616,16 +624,24 @@ def vm_ways(rights, config, cd, version):
             if AGENT + "FileRead" in rights:
                 how = first + "read any file with the guest agent"
                 ways.append(way(how, AGENT + "FileRead", *switch, only=only, reads=True))
+    system = str((config or {}).get("ostype", "other"))
     drives = [str(value) for value in (config or {}).values()]
-    if any("cloudinit" in drive and "media=cdrom" in drive for drive in drives):
-        how, more, later = "set a new password or SSH key with cloud-init", [], LATER
-        if "VM.PowerMgmt" in rights:
-            how, more, later = how + " and restart it", ["VM.PowerMgmt"], None
+    has_drive = any("cloudinit" in drive and "media=cdrom" in drive for drive in drives)
+    how, more, later = "set a new password or SSH key with cloud-init", [], LATER
+    if "VM.PowerMgmt" in rights:
+        how, more, later = how + " and restart it", ["VM.PowerMgmt"], None
+    adds_drive = None
+    if {"VM.Config.Cloudinit", "VM.Config.CDROM"} <= rights and re.match("l|other", system):
+        needs = ["VM.Config.Cloudinit", "VM.Config.CDROM", *more]
+        only = also("if cloud-init is installed in it", later)
+        adds_drive = way(f"add a cloud-init drive, {how}", *needs, only=only)
+    if has_drive or (config is None and not adds_drive):
+        drive = None if has_drive else "if it has a cloud-init drive"
         if "VM.Config.Cloudinit" in rights:
-            ways.append(way(how, "VM.Config.Cloudinit", *more, only=later))
+            ways.append(way(how, "VM.Config.Cloudinit", *more, only=also(drive, later)))
         elif "VM.Config.Network" in rights and version < CLOUD_INIT_HAS_ITS_OWN_RIGHT:
             only = "with qemu-server older than 9.2.11" if version >= (9,) else None
-            ways.append(way(how, "VM.Config.Network", *more, only=also(only, later)))
+            ways.append(way(how, "VM.Config.Network", *more, only=also(drive, only, later)))
     needs = ["VM.Config.CDROM", "VM.PowerMgmt"]
     if cd and rights.issuperset(needs):
         images, own = cd
@@ -639,7 +655,6 @@ def vm_ways(rights, config, cd, version):
         elif own and rights.issuperset(order):
             how = "upload a CD image that opens the disk by itself and start it from that"
             ways.append(way(how, *needs, *order, *images, only=only))
-    system = str((config or {}).get("ostype", "other"))
     if "VM.Console" in rights and re.match("l|other", system):
         only = "if neither its boot menu nor its disk has a password"
         if system == "other":
@@ -651,6 +666,8 @@ def vm_ways(rights, config, cd, version):
             only = also("if Ctrl+Alt+Del restarts it", only)
             found = way(f"press Ctrl+Alt+Del on its console and {shell}", "VM.Console", only=only)
         ways.append(found)
+    if adds_drive and not has_drive:
+        ways.append(adds_drive)
     return ways
 
 
@@ -753,7 +770,7 @@ class Guests:
             self.replicated = set()
         # A new guest gets the rights of /vms, and those of the pool that it is made in.
         others = rights.ask(f"/vms/{UNUSED_ID}")
-        self.places = [("a new guest", others, "VM.Allocate", None)]
+        self.places = [("a new guest", others, ["VM.Allocate"], None)]
         try:
             pools = {f"/pool/{pool['poolid']}" for pool in api.get("/pools")}
         except Refused:
@@ -762,13 +779,17 @@ class Guests:
         self.pools = {path[len("/pool/") :]: rights.ask(path) for path in sorted(pools)}
         for name, mine in self.pools.items():
             place = f"a new guest in the pool {name}"
-            self.places.append((place, mine | others, "VM.Allocate", None))
-        # What it may do in a pool that the server does not list for it
+            self.places.append((place, mine | others, ["VM.Allocate"], None))
+        # What it may do in a pool that it makes, or that the server does not list for it
         unseen = rights.on("/pool", "not-in-use")
-        self.sees_pools = "Pool.Audit" in unseen
-        if not self.sees_pools:
+        self.sees_pools = all("Pool.Audit" in mine for mine in [unseen, *self.pools.values()])
+        self.new_pool = unseen if "Pool.Allocate" in unseen else None
+        if self.new_pool:
+            needs = ["Pool.Allocate", "VM.Allocate"]
+            self.places.append(("a new guest in a new pool", unseen | others, needs, None))
+        elif "Pool.Audit" not in unseen:
             only = "if it knows the name of a pool"
-            self.places.append(("a new guest in a pool", unseen | others, "VM.Allocate", only))
+            self.places.append(("a new guest in a pool", unseen | others, ["VM.Allocate"], only))
 
     def find_zones(self):
         """The zone of every bridge and network that the account can use."""
@@ -994,7 +1015,7 @@ class Guests:
                 if not target:
                     continue
                 for words, place, rights, right, known, stop in places(node):
-                    first = [right, *extra, *(["VM.PowerMgmt"] if stop else [])]
+                    first = [*right, *extra, *(["VM.PowerMgmt"] if stop else [])]
                     found = self.open_copy(rights, first, config, node, kind, restored)
                     if found:
                         inside, more, condition = found
@@ -1111,12 +1132,20 @@ class Guests:
             None if home or self.sees_pools else "if it is in no other pool",
             "once somebody stops it" if runs and not stop else None,
         )
+        if home:  # it loses the rights of the pool where it is now, but not for the restore
+            restore = {"VM.Allocate", "VM.PowerMgmt"}
+            mine = mine & (self.rights.ask(f"/vms/{UNUSED_ID}") | restore)
         places = [
             (f"over itself in the pool {name}", f"it in the pool {name}", mine | there)
             for name, there in self.pools.items()
             if not home or name < home
         ]
-        places = [(*place, "VM.Allocate", None, stop) for place in places]
+        places = [(*place, ["VM.Allocate"], None, stop) for place in places]
+        # The name of a pool starts with a letter, so no new one comes before some old ones.
+        if self.new_pool and (not home or home > "A"):
+            how = "over itself in a new pool" + (f" with a name before {home}" if home else "")
+            needs = ["Pool.Allocate", "VM.Allocate"]
+            places.append((how, "it in the new pool", mine | self.new_pool, needs, None, stop))
         source = ("restore its backup", [], known, {guest.get("node")}, True)
         return self.copy_ways(guest, config, [source], lambda node: places, True)
 
@@ -1167,10 +1196,12 @@ class Guests:
             mine = mine & self.rights.ask(f"/vms/{UNUSED_ID}")
         elif not self.sees_pools:
             only = "if it is in no other pool"
-        for name, there in self.pools.items():
-            path = f"/pool/{name}"
+        pools = [(f"/pool/{name}", name, there) for name, there in self.pools.items()]
+        if self.new_pool:
+            pools.append(("/pool", None, self.new_pool))
+        for path, name, there in pools:
             needed = [*needs, held(there, "Pool.Allocate", path)]
-            if name == home or None in needed:
+            if (name and name == home) or None in needed:
                 continue
             found = self.ways(guest, config, mine | there, moved=True)
             found = [step for step in found if not step.get("reads")]
@@ -1178,13 +1209,14 @@ class Guests:
                 step = min(found, key=lambda step: "only" in step)
                 for need in step["needs"]:
                     needed.append(f"{need} on {path}" if need in there - mine else need)
-                how = f"move it into the pool {name} and {step['how']}"
+                pool = f"the pool {name}" if name else "a new pool"
+                how = f"move it into {pool} and {step['how']}"
                 return [way(how, *needed, only=also(only, step.get("only")))]
         return []
 
     def ways(self, guest, config, mine, moved=False):
         ways = []
-        if "Permissions.Modify" in mine:
+        if "Permissions.Modify" in mine and guest.get("status") != "deleted":
             ways.append(way("give itself every right on it", "Permissions.Modify"))
         kind, template = guest.get("type"), guest.get("template")
         if kind is None:
@@ -1292,10 +1324,13 @@ class Guests:
                 for kind, *disks in (("qemu", "images", "vm-vol"), ("lxc", "rootdir", "ct-vol")):
                     if known or not storage_for(self.storages, node, *disks):
                         continue
-                    if self.open_copy(rights, [right], None, node, kind, True):
+                    if self.open_copy(rights, right, None, node, kind, True):
                         which = "were deleted"
                         if self.version < (9,) and place != self.places[0][0]:
-                            which += ", or are off, not protected and in no pool"
+                            which += (
+                                ", or are off, not protected, and in no pool or in one that "
+                                "comes later in the alphabet"
+                            )
                         self.notes.append(
                             "the server asks for no right on a backup that goes back to its old "
                             "number. If the account knows the name of the backup, it can restore "
@@ -1332,7 +1367,7 @@ class Guests:
                 same = (guest["type"], guest["node"], frozenset(mine), known is None)
                 if not is_on(config.get("protection")) and seen.get(same, 0) < 2:
                     seen[same] = seen.get(same, 0) + 1
-                    target = (f"guest {number}", mine, right, known, stop)
+                    target = (f"guest {number}", mine, [right], known, stop)
                     self.targets.setdefault(same[:2], []).append(target)
         for targets in self.targets.values():
             targets.sort(key=lambda target: target[3] is not None)
@@ -1349,13 +1384,11 @@ class Guests:
         self.unseen_backups()
         found = []
         for guest, config, mine in guests:
-            ways = self.ways(guest, config, mine)
-            if not guest["visible"] and any(UNREAD in step.get("only", "") for step in ways):
+            if not guest["visible"] and "type" in guest and any(self.sources(guest, None, mine)):
                 saved = self.settings_in_backup(guest)
                 if saved is not None:
                     guest.update(saved=saved, template=is_on(saved.get("template")))
-                    ways = self.ways(guest, config, mine)
-            found.append((guest, ways))
+            found.append((guest, self.ways(guest, config, mine)))
         return [
             {
                 "id": int(guest["vmid"]),
