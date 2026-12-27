@@ -1150,15 +1150,18 @@ def switched_on_later():
     role("Waiter", f"VM.Audit VM.Backup VM.Config.Options VM.Console {AGENT}")
     me = user("waiter", ("/vms/101", "Waiter"), ("/vms/201", "Waiter"), ("/storage", "PVEDatastoreUser"))
     r, c = look(*me), Client(*me)
-    how = "switch on the guest agent and run commands or set a password as root or SYSTEM with the guest agent"
+    how = "switch on the guest agent, restart it with a backup and run commands or set a password as root or SYSTEM with the guest agent"
     same("on later: claimed", how in ways(r, 101), True)
-    same("on later: with a condition", "allows it and after its next restart" in conditions(r, 101), True)
-    same("on later: the container", (ways(r, 201), conditions(r, 201)), (["switch its console to a root shell"], "after its next restart"))
+    same("on later: nobody else is needed", "next restart" in conditions(r, 101), False)
+    same("on later: the container", (ways(r, 201), conditions(r, 201)), (["switch its console to a root shell and restart it with a backup"], ""))
+    role("Waiter2", f"VM.Audit VM.Config.Options VM.Console {AGENT}")
+    other = look(*user("waiter2", ("/vms/101", "Waiter2"), ("/vms/201", "Waiter2"), ("/storage", "PVEDatastoreUser")))
+    same("on later: somebody else is needed without a backup", ["after its next restart" in conditions(other, n) for n in (101, 201)], [True, True])
     base = "/nodes/pve/qemu/101"
     same("on later: switches it on", c("PUT", base + "/config", agent=1)[0], 200)
     same("on later: may not stop it", c("POST", base + "/status/stop")[0], 403)
     same("on later: does not run yet", c("POST", base + "/agent/exec", command="id")[0] != 200, True)
-    node("qm stop 101; qm start 101")
+    same("on later: a backup restarts the machine", c.task("POST", "/nodes/pve/vzdump", vmid=101, storage="nightly", mode="stop"), "OK")
     same("on later: agent answers", agent_up(101), True)
     same("on later: is root", "uid=0(root)" in run_in(c, 101), True)
     node("qm stop 101; qm set 101 --delete agent")
@@ -1430,7 +1433,7 @@ def roles_that_can_change():
         r, c = look(*me), Client(*me)
         if NINE:
             join = "add keeper4@pve to the group "
-            same(f"roles: on /access, {spread}: claimed", {f'{join}"small" and put every right into the role Small of this group',
+            same(f"roles: on /access, {spread}: claimed", {f'put every right into the role Small and {join}"small"',
                                                            f'{join}"admins", which can do everything'} <= set(full(r)), True)
         else:
             same(f"roles: on /access, {spread}: claimed", full(r), [ROOT_TOKEN])
@@ -1454,7 +1457,7 @@ def groups_that_change_their_role():
     node("pveum group add tools 2>/dev/null; pveum group add helpers 2>/dev/null; pveum acl modify / --groups helpers --roles PVEAuditor; "
          "pveum acl modify /access/groups/helpers --groups helpers --roles PVEUserAdmin; "
          "pveum acl modify /access/groups/tools --groups helpers --roles PVEUserAdmin", check=False)
-    put = " and put every right into the role TerraformProv of this group"
+    put = " and put every right into the role TerraformProv"
     own = " and put every right into the role of this user on /"
 
     def again():
@@ -1501,6 +1504,64 @@ def groups_that_change_their_role():
     node("pveum user modify helper3@pve --groups tools --append 1")
     same("tools: really kept out", Client(*me)("PUT", "/access/roles/TerraformProv", append=1, privs="Permissions.Modify")[0], 403)
     node("for name in helper2 helper3 made2 toolman; do pveum user delete $name@pve; done; pveum group delete tools; pveum group delete helpers", check=False)
+
+
+def groups_on_the_same_path():
+    """The roles of all groups on a path count together, but NoAccess beats them, and an entry on /access beats the one on /."""
+    def again():
+        role("MixSmall", "VM.Audit")
+        role("MixEdit", "Sys.Modify")
+        role("MixWatch", "Sys.Audit")
+        role("MixUsers", "User.Modify")
+        role("MixMaker", "Realm.AllocateUser")
+        role("MixTop", "Sys.Modify VM.Audit")
+        node("for g in mixtools mixtop mixwatch; do pveum group add $g; done; pveum acl modify / --groups mixtools --roles MixSmall; "
+             "pveum acl modify /access --groups mixtools --roles MixEdit; pveum acl modify / --groups mixtop --roles MixTop; "
+             "pveum acl modify /access --groups mixwatch --roles MixWatch", check=False)
+
+    again()
+    put = " and put every right into the role "
+    allowed = [(f"/access/groups/{name}", "MixUsers") for name in ("mixtools", "mixtop", "mixwatch")]
+    me = user("mixer", *allowed, groups="mixwatch")
+    r, c = look(*me), Client(*me)
+    same("mixed: claimed", full(r), [f'add mixer@pve to the group "mixtools"{put}MixSmall', f'move mixer@pve from its groups to the group "mixtop"{put}MixTop'])
+    change = {"append": 1, "privs": "Permissions.Modify"}
+    same("mixed: may not change the role yet", c("PUT", "/access/roles/MixSmall", **change)[0], 403)
+    same("mixed: joins", c("PUT", "/access/users/mixer@pve", groups="mixtools", append=1)[0], 200)
+    grows("mixed: joins", c, "MixSmall", me[0])
+
+    again()
+    me = user("mixer2", *allowed, groups="mixwatch")
+    c = Client(*me)
+    same("mixed: joins the other", c("PUT", "/access/users/mixer2@pve", groups="mixtop", append=1)[0], 200)
+    same("mixed: joining is not enough", c("PUT", "/access/roles/MixTop", **change)[0], 403)
+    same("mixed: leaves the first", c("PUT", "/access/users/mixer2@pve", groups="mixtop")[0], 200)
+    grows("mixed: moves", c, "MixTop", me[0])
+
+    again()
+    node("pveum acl modify /access --groups mixtools --roles NoAccess")
+    me = user("mixer3", ("/access/groups/mixtools", "MixUsers"), ("/access", "MixWatch"), ("/access/realm/pve", "MixMaker"))
+    c = Client(*me)
+    same("mixed: not claimed with NoAccess", full(look(*me)), [])
+    same("mixed: makes a user", c("POST", "/access/users", userid="mixed4@pve", password="mixed4-password", groups="mixtools")[0], 200)
+    made = Client("mixed4@pve", "mixed4-password")
+    same("mixed: NoAccess keeps it out", made("PUT", "/access/roles/MixSmall", **change)[0], 403)
+    node("pveum acl delete /access --groups mixtools --roles NoAccess")
+    same("mixed: claimed without NoAccess", f'create a new user in the group "mixtools"{put}MixSmall' in full(look(*me)), True)
+    grows("mixed: new user", made, "MixSmall", "mixed4@pve")
+
+    # A token with an entry of its own, which counts only if the token is a limited one
+    again()
+    me = user("mixer5", ("/", "MixSmall"), ("/access", "MixEdit,MixWatch"))
+    t = token(me[0], "old", 1, ("/access", "PVEAuditor"))
+    c = Client(*t)
+    same("old entry: not claimed for a limited token", full(look(*t)), [])
+    same("old entry: refused", c("PUT", "/access/roles/MixSmall", **change)[0], 403)
+    node("pveum user token modify mixer5@pve old --privsep 0")
+    same("old entry: claimed", full(look(*t)), [OWN_ROLE])
+    grows("old entry", c, "MixSmall", me[0])
+    node("for name in mixer mixer2 mixer3 mixed4 mixer5; do pveum user delete $name@pve; done; "
+         "for g in mixtools mixtop mixwatch; do pveum group delete $g; done", check=False)
 
 
 def terraform():
@@ -1834,6 +1895,12 @@ xorriso -indev /var/lib/vz/template/iso/alpine-virt.iso -outdev /var/lib/vz/temp
 """
 
 
+READ_DISK = ("modprobe nbd max_part=8; file=$(pvesm path $(qm config 101 | sed -n 's/^scsi0: \\([^,]*\\).*/\\1/p')); "
+             "qemu-nbd --read-only -f $(qemu-img info $file | sed -n 's/^file format: //p') --connect=/dev/nbd1 $file; sleep 3; "
+             "for d in /dev/nbd1 /dev/nbd1p*; do mount -o ro,noload $d /mnt 2>/dev/null || continue; cat /mnt/etc/made-by-lab; umount /mnt; done; "
+             "qemu-nbd --disconnect /dev/nbd1")
+
+
 def own_cd():
     """A CD of the account opens the disk without anybody at the console."""
     subprocess.run(["bash", "lab/vm.sh", "run", "bash -s"], input=OWN_CD, text=True, check=True, timeout=600)
@@ -1872,12 +1939,30 @@ def own_cd():
     while "stopped" not in node("qm status 101") and time.time() < end:
         time.sleep(10)
     same("own CD: did its work and stopped", "stopped" in node("qm status 101"), True)
-    shown = node("modprobe nbd max_part=8; file=$(pvesm path $(qm config 101 | sed -n 's/^scsi0: \\([^,]*\\).*/\\1/p')); "
-                 "qemu-nbd --read-only -f $(qemu-img info $file | sed -n 's/^file format: //p') --connect=/dev/nbd1 $file; sleep 3; "
-                 "for d in /dev/nbd1 /dev/nbd1p*; do mount -o ro,noload $d /mnt 2>/dev/null || continue; cat /mnt/etc/made-by-lab; umount /mnt; done; "
-                 "qemu-nbd --disconnect /dev/nbd1", check=False)
+    shown = node(READ_DISK, check=False)
     same("own CD: was root on the disk", "uid=0(root)" in shown, True)
     node("qm stop 101; qm set 101 --boot order=scsi0 --delete ide2; rm -f /var/lib/vz/template/iso/tiny.iso", check=False)
+
+    # The same without VM.PowerMgmt, while the machine runs. A backup restarts it from the CD.
+    node("qm set 101 --agent 1; qm start 101")
+    same("own CD: runs again", agent_up(101), True)
+    node("qm guest exec 101 -- rm -f /etc/made-by-lab; qm guest exec 101 -- sync")
+    role("CdByBackup", "VM.Audit VM.Backup VM.Config.CDROM VM.Config.Disk")
+    me = user("cdbackup", ("/vms/101", "CdByBackup"), ("/storage/local", "CdMaker"), ("/storage/nightly", "PVEDatastoreUser"))
+    r, c = look(*me), Client(*me)
+    same("own CD: claimed with a backup", (ways(r, 101), conditions(r, 101)),
+         ([want[0] + " with a backup, which restarts it"], "if its disk is not encrypted"))
+    same("own CD: may not stop it", c("POST", base + "/status/stop")[0], 403)
+    same("own CD: puts it in while it runs", c("PUT", base + "/config", ide2="local:iso/own.iso,media=cdrom")[0], 200)
+    same("own CD: changes the order while it runs", c("PUT", base + "/config", boot=order)[0], 200)
+    # The CD switches the machine off when it is done, maybe before the backup is.
+    print("  the backup:", c.task("POST", "/nodes/pve/vzdump", vmid=101, storage="nightly", mode="stop"))
+    end = time.time() + 900
+    while "stopped" not in node("qm status 101") and time.time() < end:
+        time.sleep(10)
+    shown = node(READ_DISK, check=False)
+    same("own CD: was root on the disk after a backup", "uid=0(root)" in shown, True)
+    node("qm unlock 101; qm stop 101; qm set 101 --boot order=scsi0 --delete ide2,agent", check=False)
 
 
 def upload(c, storage, name, data):
@@ -1994,7 +2079,7 @@ def later():
     me = user("cloudy", ("/vms/102", "CloudOnly"), ("/storage/nightly", "PVEDatastoreUser"))
     r, c = look(*me), Client(*me)
     step = r["guests"][0]["ways"]
-    same("later: claimed", [(w["how"], w.get("only")) for w in step], [("set a new password or SSH key with cloud-init", "after its next restart")])
+    same("later: claimed", [(w["how"], w.get("only")) for w in step], [("set a new password or SSH key with cloud-init and restart it with a backup", None)])
     before = node("qm guest exec 102 -- grep ^alpine: /etc/shadow")
     same("later: sets a password", c("PUT", "/nodes/pve/qemu/102/config", cipassword="later-password")[0], 200)
     same("later: may not restart it", c("POST", "/nodes/pve/qemu/102/status/stop")[0], 403)
@@ -2316,6 +2401,53 @@ def only_in_the_backup():
     node("for i in 353 354; do for f in $(pvesm list nightly --vmid $i | awk 'NR>1{print $1}'); do pvesm free $f; done; done")
 
 
+def older_backup():
+    """A backup keeps the settings that the guest had then. Here only the cloud-init drive differs."""
+    no_pools()
+    node("pvesh create /pools --poolid farm; qm clone 102 356 --full 1 --name older; qm set 356 --delete cipassword; "
+         "vzdump 356 --storage nightly --compress zstd --mode stop; qm set 356 --delete ide2")
+    settle()
+    role("Deployer2", "Pool.Audit VM.Audit VM.Allocate VM.PowerMgmt VM.Config.Cloudinit")
+    me = user("deployer2", ("/vms/356", "PVEAuditor"), ("/pool/farm", "Deployer2"), ("/storage", "PVEDatastoreAdmin"), ("/sdn/zones/localnetwork", "PVESDNUser"))
+    r, c = look(*me), Client(*me)
+    want = ["restore its backup as a new guest in the pool farm and open that"]
+    # Version 8 asks for VM.Backup to show the settings in a backup.
+    same("older backup: claimed for its settings, not for those of today", (ways(r, 356), conditions(r, 356)), (want if NINE else [], ""))
+    if not NINE:
+        role("Reader", "VM.Audit VM.Backup")
+        node("pveum acl modify /vms/356 --users deployer2@pve --roles Reader")
+        r = look(*me)
+        same("older backup: claimed after reading it", (ways(r, 356), conditions(r, 356)), (want, ""))
+        node("pveum acl delete /vms/356 --users deployer2@pve --roles Reader")
+    old = {"archive": newest_backup(c, 356), "storage": "disks", "pool": "farm", "unique": 1}
+    base = "/nodes/pve/qemu/956"
+    same("older backup: restores it", c.task("POST", "/nodes/pve/qemu", vmid=956, **old), "OK")
+    secret = node("openssl passwd -6 -salt labsalt older-backup").strip()
+    same("older backup: sets a password", c("PUT", base + "/config", cipassword=secret)[0], 200)
+    same("older backup: starts it", c.task("POST", base + "/status/start"), "OK")
+    same("older backup: the guest is up", agent_up(956), True)
+    for _ in range(20):
+        shadow = node("qm guest exec 956 -- grep ^alpine: /etc/shadow", check=False)
+        if secret in shadow:
+            break
+        time.sleep(6)
+    same("older backup: has the new password", secret in shadow, True)
+    node("qm stop 956; qm destroy 956 --purge 1", check=False)
+
+    # The other way round: the guest has the drive today, but the newest backup does not.
+    node("vzdump 356 --storage nightly --compress zstd --mode stop; qm set 356 --ide2 disks:cloudinit")
+    settle()
+    r = look(*me)
+    same("older backup: without the drive", (ways(r, 356), conditions(r, 356)),
+         ([], "") if NINE else (want, "if the backup, which could not be read, has the same settings"))
+    old["archive"] = newest_backup(c, 356)
+    same("older backup: restores it without the drive", c.task("POST", "/nodes/pve/qemu", vmid=956, **old), "OK")
+    same("older backup: has no drive", "cloudinit" in str(c("GET", base + "/config")[1]), False)
+    same("older backup: may not add one", c("PUT", base + "/config", ide2="disks:cloudinit")[0], 403)
+    node("qm destroy 956 --purge 1; qm destroy 356 --purge 1; for f in $(pvesm list nightly --vmid 356 | awk 'NR>1{print $1}'); do pvesm free $f; done", check=False)
+    no_pools()
+
+
 def renamed_backup():
     """The number in the list does not count for a file with another name."""
     node("cd /srv/backups/dump; f=$(ls vzdump-lxc-200-*.tar.zst | tail -1); cp $f nightly-200-old.tar.zst; ls -l")
@@ -2381,7 +2513,7 @@ def main():
     same("guest 100 is up", agent_up(100), True)
     same("guest 102 is up", agent_up(102), True)
     only, part = sys.argv[1:], os.environ.get("PART")
-    cases = (example, auditor, user_manager, user_manager_seeing, helpdesk, permission_editor, roles_that_can_change, groups_that_change_their_role,
+    cases = (example, auditor, user_manager, user_manager_seeing, helpdesk, permission_editor, roles_that_can_change, groups_that_change_their_role, groups_on_the_same_path,
                  terraform,
                  monitoring, tenant, customer_without_new_guests, commvault, pool_and_group, vm_user, vm_admin, cloud_init_by_network, hidden_guest,
                  container_shell, backup_user, store_admin, backup_token, copier, renewer, container_cloner,
@@ -2389,7 +2521,7 @@ def main():
                  privileged_container, tpm_and_devices, editor_of_users, hidden_group,
                  mover, pool_by_name, groups_without_access, what_a_restore_deletes, start_with_a_restore, clone_needs_more,
                  start_command, own_cd, balancer, replaced_devices, target_that_runs, later, snapshots,
-                 known_name, settings_of_deleted_guests, cloud_drive, own_pool, lost_with_the_pool, only_in_the_backup,
+                 known_name, settings_of_deleted_guests, cloud_drive, own_pool, lost_with_the_pool, only_in_the_backup, older_backup,
                  renamed_backup, member_with_less, not_propagated, unseen_pool, back_into_a_pool, names_of_pools,
                  drive_after_a_restore, switched_on_later,
                  odd_names, slow_storage, zones, templates, cpu_model,
