@@ -460,6 +460,53 @@ def agent_switched_off():
     node("qm stop 101; qm set 101 --delete agent")
 
 
+def asleep():
+    """A machine that is suspended to disk goes on as it was. What waits comes at the start after that."""
+    run = "run commands or set a password as root or SYSTEM with the guest agent"
+    allows, base = "if the agent runs in the guest and allows it", "/nodes/pve/qemu/101"
+    node("qm set 101 --agent 1; qm start 101")
+    same("asleep: the machine is up", agent_up(101), True)
+    node("qm set 101 --agent 0")
+    print(node("qm suspend 101 --todisk 1; qm config 101; qm pending 101", check=False)[-1500:])
+    settle()
+    role("Sleeper", f"VM.Audit {AGENT}")
+    me = user("sleeper", ("/vms/101", "Sleeper"))
+    waits = [(w["how"], w.get("only")) for g in look(*me)["guests"] for w in g["ways"]]
+    same("asleep: claimed for later", waits, [(run, f"once somebody resumes it, as it is suspended and {allows}")])
+    role("Sleeper", f"VM.Audit VM.PowerMgmt {AGENT}")
+    r, c = look(*me), Client(*me)
+    same("asleep: claimed", [(w["how"], w.get("only")) for g in r["guests"] for w in g["ways"]], [(run, allows)])
+    same("asleep: does not run yet", c("POST", base + "/agent/exec", command="id")[0] != 200, True)
+    same("asleep: resumes", c.task("POST", base + "/status/start"), "OK")
+    same("asleep: agent answers", agent_up(101, 300), True)
+    same("asleep: is root", "uid=0(root)" in run_in(c, 101), True)
+    c.task("POST", base + "/status/stop")
+    settle()
+    same("asleep: not after the next start", [g["ways"] for g in look(*me)["guests"]], [[]])
+    same("asleep: starts again", c.task("POST", base + "/status/start"), "OK")
+    same("asleep: refused then", c("POST", base + "/agent/exec", command="id")[0] != 200, True)
+    node("qm unlock 101; qm stop 101; qm set 101 --delete agent", check=False)
+
+
+def name_with_a_mark():
+    """An exclamation mark can be a part of the name of a user, too."""
+    role("MarkAll", f"VM.Audit VM.Allocate {AGENT}")
+    role("MarkLess", "VM.Audit VM.Allocate")
+    rights = ("/access", "PVEAuditor"), ("/vms", "MarkAll"), ("/vms/100", "MarkLess")
+    me = user("ops!review", *rights)
+    t = token(me[0], "scan", 1, *rights)
+    for who, names in ((me, me[0]), (t, f"{me[0]} and {t[0]}")):
+        found = ways(look(*who), 100)
+        same(f"{names}: claimed", found[:1], [f"remove the permissions of {names} on /vms/100 and run commands or set a "
+                                              "password as root or SYSTEM with the guest agent"])
+    c = Client(*t)
+    same("name with a mark: refused at first", c("POST", "/nodes/pve/qemu/100/agent/exec", command="id")[0], 403)
+    for kind, name in (("tokens", t[0]), ("users", me[0])):
+        same(f"name with a mark: removes that of {name}",
+             c("PUT", "/access/acl", path="/vms/100", roles="MarkLess", delete=1, **{kind: name})[0], 200)
+    same("name with a mark: is root", "uid=0(root)" in run_in(c, 100), True)
+
+
 def run_in(c, number):
     base = f"/nodes/pve/qemu/{number}/agent"
     status, data = c("POST", base + "/exec", command="id")
@@ -1109,7 +1156,7 @@ def not_propagated():
     r, c = look(*me), Client(*me)
     way_in = 'add stayer3@pve to the group "admins", which can do everything' if NINE else ROOT_TOKEN
     same("not propagated: full control", (way_in in full(r),
-                                          "Permissions.Modify on /access/groups" in str(r["full_control"])), (True, True))
+                                          ["Permissions.Modify on /access"] in [step["needs"] for step in r["full_control"]]), (True, True))
     same("not propagated: may not join", c("PUT", "/access/users/stayer3@pve", groups="admins", append=1)[0], 403)
     same("not propagated: no token yet", makes_token(c, "root@pam"), 403)
     same("not propagated: changes /access", c("PUT", "/access/acl", path="/access", users="stayer3@pve", roles="Administrator", propagate=1)[0], 200)
@@ -4379,7 +4426,7 @@ def main():
                  terraform,
                  monitoring, tenant, customer_without_new_guests, backup_server, commvault, pool_and_group, vm_user, vm_admin, cloud_init_by_network, hidden_guest,
                  container_shell, backup_user, store_admin, entries_of_one, backups_of_the_same_time, pool_in_a_pool, backup_token, copier, renewer, container_cloner,
-                 cloner, agent_switched_off, other_cd, boot_menu, without_a_screen, deleted_guest, over_its_own_guest,
+                 cloner, agent_switched_off, asleep, name_with_a_mark, other_cd, boot_menu, without_a_screen, deleted_guest, over_its_own_guest,
                  privileged_container, tpm_and_devices, editor_of_users, hidden_group,
                  mover, pool_by_name, groups_without_access, what_a_restore_deletes, start_with_a_restore, clone_needs_more,
                  start_command, own_cd, balancer, sent_elsewhere, token_of_root, network_of_the_old_pool, disk_of_another, disks_of_others, changes_in_a_row, monitor, folder_of_the_node, realm_of_others,
