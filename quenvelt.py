@@ -8,6 +8,9 @@ questions: can this account get full control of Proxmox, which guests can it tak
 over, and which backups can it delete. It only reads and changes nothing.
 """
 
+# This version has known gaps, marked with "Known gap" below. They are left out on purpose for now,
+# so if it finds nothing, that is no proof that there is nothing. See Status in the README.
+
 import argparse
 import collections
 import copy
@@ -1348,6 +1351,7 @@ class Climb:
     It works out the rights after every change and goes on from there, without making any.
     """
 
+    # Known gap: this does not check every change of roles and login realms.
     USEFUL = re.compile("/(vms|pool|storage|sdn|mapping|nodes)(/|$)")
 
     def __init__(self, api, user, world, release, older=None):
@@ -3186,6 +3190,7 @@ class Guests:
         and newer ones only if it does not run before. So a new snapshot can also restart a guest.
         With every, this returns not only the best way, see restored_machines.
         """
+        # Known gap: on real servers, some results for snapshots did not match this. Not solved yet.
         rights = [name for name in ("VM.Snapshot.Rollback", "VM.Snapshot") if name in mine]
         gone = guest.get("template") or guest.get("status") == "deleted"
         if not rights or gone or not guest["visible"]:
@@ -3713,6 +3718,7 @@ class Guests:
 
     def move_ways(self, guest, config, mine):
         """Move the guest into a pool where the account may do more."""
+        # Known gap: this tries every pool one by one, which is slow if there are many.
         right, home = held(mine, "VM.Allocate"), guest.get("pool")
         if not right or guest.get("status") == "deleted":
             return []
@@ -4275,6 +4281,7 @@ class Guests:
         A disk can belong to another guest than the one that uses it. owners has all that it sees.
         This only reads files if the account cannot stop and start the guest afterwards.
         """
+        # Known gap: this does not check everything that can be done with a disk.
         ways, rest = [], []
         status, gone = guest.get("status"), guest.get("status") == "deleted"
         stop, off = held(guest["mine"], "VM.PowerMgmt"), gone or status == "stopped"
