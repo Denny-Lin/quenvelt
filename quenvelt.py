@@ -799,7 +799,10 @@ def quote(text):
 
 
 class Passwords:
-    """How to log in as another user with a new password. A token cannot do that."""
+    """How to log in as another user, with a new password or without any."""
+
+    # Realms that leave it to a server to say if a password is right
+    SERVERS = {"ad": "LDAP server", "ldap": "LDAP server", "openid": "OpenID provider"}
 
     def __init__(self, api):
         self.api = api
@@ -807,20 +810,49 @@ class Passwords:
         self.kinds = {realm["realm"]: realm.get("type") for realm in realms}
         self.strict = {realm["realm"] for realm in realms if realm.get("tfa")}
 
-    def new(self, user, off=None):
-        """What to do, and the condition for it. off is the one for a user that is disabled."""
-        realm = user.rpartition("@")[2]
-        if realm in self.strict:
-            off = also(off, f"if it gets past the second factor that the realm {realm} asks for")
+    def has_second_factor(self, user):
+        """If the server lists one. It lists those of users that the account may change or see."""
         try:
-            # Whoever may change a user sees the second factors of this user as well.
             listed = self.api.get("/access/tfa")
         except Refused:
             listed = []
-        # The same privilege is enough to remove them.
-        if any(entry["userid"] == user and entry.get("entries") for entry in listed):
+        return any(entry["userid"] == user and entry.get("entries") for entry in listed)
+
+    def new(self, user, off=None):
+        """What to do, and the condition for it. off is the one for a user that is disabled.
+
+        A token cannot do that.
+        """
+        realm = user.rpartition("@")[2]
+        if realm in self.strict:
+            off = also(off, f"if it gets past the second factor that the realm {realm} asks for")
+        # The privilege for the password is enough to remove a second factor.
+        if self.has_second_factor(user):
             return f"remove the second factor of {user} and set a new password for this user", off
         return f"set a new password for {user}", off
+
+    def elsewhere(self, rights):
+        """The realms whose server the account may change to one of its own, and by which right.
+
+        That one then accepts every password, for every user of the realm.
+        """
+        right = held(rights.ask("/access/realm"), "Realm.Allocate", "/access/realm")
+        found = [realm for realm, kind in self.kinds.items() if kind in self.SERVERS]
+        return dict.fromkeys(found, right) if right else {}
+
+    def by_server(self, user, sees, removes):
+        """The same as new, for a user of such a realm. sees is if a second factor is listed, and
+        removes if the account may remove it.
+        """
+        realm = user.rpartition("@")[2]
+        only = None if sees else "if this user has no second factor"
+        first = f"send the logins of the realm {realm} to an {self.SERVERS[self.kinds[realm]]}"
+        if self.has_second_factor(user):
+            only = None if removes else "if it gets past the second factor of this user"
+            first = f"remove the second factor of {user}, {first}" if removes else first
+        if realm in self.strict:  # this is a setting of the realm as well
+            first = f"switch off the second factor of the realm {realm}, {first}"
+        return f"{first} of its own and log in as {user}", only
 
 
 def full_control(api, user, rights, version):
@@ -929,6 +961,12 @@ def full_control(api, user, rights, version):
     mine = {name for name in groups if me in groups[name]}
     if gain(me, mine):  # this one may have the same privileges as a role that is built in
         return [itself], maybe
+    passwords = Passwords(api)
+    outside = passwords.elsewhere(rights)
+    if outside and not sees:
+        maybe["users"] += [n for n in accounts if n.rpartition("@")[2] in outside and n != me]
+        if not {"User.Modify", "Sys.Audit"} & rights.ask(top):  # these list all users
+            maybe["users"].append("*")
     everyone = can(top, "User.Modify")
     editable = {}
     for name in sorted(groups):
@@ -956,7 +994,6 @@ def full_control(api, user, rights, version):
             maybe["tokens"].append("root@pam")
 
     realms = {}  # the realms with passwords of their own in which it may change users
-    passwords = Passwords(api)
     for realm, kind in passwords.kinds.items():
         right = can(f"/access/realm/{realm}", "Realm.AllocateUser")
         if kind == "pve" and right:
@@ -1026,7 +1063,7 @@ def full_control(api, user, rights, version):
         if step is None:
             maybe["tokens"].append(name)
         elif not sees:
-            maybe["users"].append(name)
+            maybe["users"] += [name] if name not in maybe["users"] else []
         elif grows:
             step["how"] += " and put every right into the role of this user on /"
             step["needs"] = list(dict.fromkeys([*step["needs"], *([editor] if editor else [])]))
@@ -1037,7 +1074,7 @@ def full_control(api, user, rights, version):
     # Users that it may change, but does not see: all, or those who are in a hidden group
     if not listing & rights.ask(top) if everyone else hidden & set(editable):
         if refused is False or (realms and not token):
-            maybe["users"].append("*")
+            maybe["users"] += ["*"] if "*" not in maybe["users"] else []
         elif refused is None:
             maybe["tokens"].append("*")
     return ways, maybe
@@ -1214,6 +1251,20 @@ class Climb:
                 if realm in passwords and not state.by_token and name != "root@pam":
                     (did, only), needs = self.passwords.new(name, off), [right, passwords[realm]]
                     yield self.next(before, did, *needs, only=only, who=name, by_token=False)
+
+        outside = self.passwords.elsewhere(rights)
+        sees = {"User.Modify", "Sys.Audit"} & rights.ask(top)  # the second factors of all users
+        for name in sorted(self.users.union(*(world.groups[name] for name in self.strong))):
+            right, off = over(name), switched_off(self.accounts.get(name, {}))
+            realm = name.rpartition("@")[2]
+            if realm in outside and "!" not in name and (name != me or token):
+                removes = right and not state.by_token
+                did, only = self.passwords.by_server(name, sees or right, removes)
+                if not off or right:
+                    needs = [outside[realm], *([right] if off or "remove the" in did else [])]
+                    yield self.next(
+                        state, did, *needs, only=also(off, only), who=name, by_token=False
+                    )
 
     def rights_of(self, state):
         """What counts in a state, to compare it with others: rights, and how it can go on."""
@@ -3382,6 +3433,7 @@ def climb(api, user, rights, version, older):
     editor = held(rights.ask("/access"), "Sys.Modify")
     changes = editor or held(rights.below(top), "User.Modify")
     changes = changes or any(held(rights.ask(path), "User.Modify") for path in paths)
+    changes = changes or Passwords(api).elsewhere(rights)
     if not changes and not (rights.world and any(rights.stays.values())):
         return [], [], []
     if rights.world is None:

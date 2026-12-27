@@ -5294,6 +5294,84 @@ class Changes(unittest.TestCase):
         self.assertEqual(how(report["full_control"]), [
             "run commands as root on node one with the monitor of guest 100"])
 
+    def test_a_login_server_of_its_own(self):
+        """Such a realm believes whatever its server says, and it may choose another server."""
+        roles, realm = {"Realms": ["Realm.Allocate"]}, entry("bob@pve", "Realms", "/access/realm")
+        sees = entry("bob@pve", "PVEAuditor", "/access")
+        ann = entry("ann@corp", "Administrator", "/")
+
+        def full(*acl, kind="ldap", user="bob@pve", factors=(), users=(), **more):
+            domains = [{"realm": "pve", "type": "pve"}, {"realm": "corp", "type": kind, **more}]
+            fake = self.cluster(*acl, who=(), roles=roles, user=user, **{
+                "/access/domains": domains, "/access/tfa": list(factors),
+                "/access/users": [{"userid": "bob@pve"}, *users]})
+            report = fake.examine()
+            self.text = quenvelt.show(report)
+            self.maybe = report["maybe"]["users"]
+            return report["full_control"]
+
+        want = ("send the logins of the realm corp to an {} of its own and log in as ann@corp, "
+                "which gives it every right")
+        for kind, server in (("ldap", "LDAP server"), ("ad", "LDAP server"),
+                             ("openid", "OpenID provider")):
+            found = full(ann, sees, realm, kind=kind)
+            self.assertEqual(found, [{"how": want.format(server),
+                                      "needs": ["Realm.Allocate on /access/realm"]}])
+        ldap = want.format("LDAP server")
+        self.assertEqual(full(ann, sees, realm, kind="pam"), [])
+        self.assertEqual(full(ann, sees), [])
+        # The right on one realm is not enough to change it.
+        self.assertEqual(full(ann, sees, entry("bob@pve", "Realms", "/access/realm/corp")), [])
+        # Nobody there who can do more
+        self.assertEqual(full(sees, realm), [])
+        self.assertEqual(full(entry("ann@corp", "PVEVMUser", "/vms"), sees, realm), [])
+        # Members of a group, and a token that does this
+        fake = self.cluster(entry("ops", "Administrator"), sees, realm, who=(), roles=roles,
+                            groups={"ops": {"ann@corp"}}, **{"/access/domains": [
+                                {"realm": "corp", "type": "ldap"}]})
+        self.assertEqual(how(fake.examine()["full_control"]), [ldap])
+        token = [entry("bob@pve!t", "Realms", "/access/realm"),
+                 entry("bob@pve!t", "PVEAuditor", "/access")]
+        self.assertEqual(how(full(ann, sees, realm, *token, user="bob@pve!t")), [ldap])
+        # The second factor of the realm is a setting of the realm, but not that of the user.
+        self.assertEqual(how(full(ann, sees, realm, tfa="oath")), [
+            f"switch off the second factor of the realm corp, {ldap}"])
+        factor = [{"userid": "ann@corp", "entries": [{"id": "x"}]}]
+        found = full(ann, sees, realm, factors=factor)
+        self.assertEqual(found[0]["only"], "if it gets past the second factor of this user")
+        change = entry("bob@pve", "PVEUserAdmin", "/access")
+        found = full(ann, sees, change, entry("bob@pve", "Realms", "/access/realm"),
+                     factors=factor)
+        self.assertEqual(how(found), [f"remove the second factor of ann@corp, {ldap}"])
+        self.assertNotIn("only", found[0])
+        self.assertIn("User.Modify on /access/groups", found[0]["needs"])
+        # It does not list the second factors of all users.
+        found = full(ann, {**sees, "propagate": 0}, realm)
+        self.assertEqual(found[0]["only"], "if this user has no second factor")
+        # One that is switched off stays so, unless it may change this user.
+        off = [{"userid": "ann@corp", "enable": 0}]
+        self.assertEqual(full(ann, sees, realm, users=off), [])
+        found = full(ann, sees, change, realm, users=off)
+        self.assertIn("switched off, but it can switch it on", found[0]["only"])
+        # Another user of the realm may only have rights on a guest.
+        report = self.cluster(entry("ann@corp", "Agent", "/vms/100"), sees, realm,
+                              entry("bob@pve", "See", "/vms"), who=(), roles=roles,
+                              **{"/access/domains": [{"realm": "corp", "type": "ldap"}]}).examine()
+        self.assertEqual(report["full_control"], [])
+        first = ldap.removesuffix(", which gives it every right")
+        self.assertEqual(how(report["guests"][0]["ways"]), [f"{first} and {self.RUNS}"])
+        # Without the permissions of the others, it cannot say more than that it can log in.
+        self.assertEqual(full(ann, realm), [])
+        self.assertEqual(self.maybe, ["*"])
+        self.assertIn("MAYBE", self.text)
+        self.assertIn("can log in as these users: some that it may not list", self.text)
+        full(ann, realm, entry("bob@pve", "PVEUserAdmin", "/access/groups"),
+             users=[{"userid": "ann@corp"}])
+        self.assertEqual(self.maybe[0], "ann@corp")
+        self.assertNotIn("*", self.maybe)
+        full(ann, realm, kind="pam")
+        self.assertNotIn("MAYBE", self.text)
+
     def test_a_better_way_after_a_change(self):
         """A way under a condition does not hide one without any."""
         acl = [entry("viewers", "PVEVMUser", "/vms/100"), entry("ops", "All", "/vms/100")]
