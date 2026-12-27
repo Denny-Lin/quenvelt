@@ -3730,19 +3730,19 @@ def small_rules():
     me = user("zeros", ("/vms/945", "NewVm"), ("/vms/944", "OnlyClone"), ("/storage/disks", "PVEDatastoreUser"))
     c = Client(*me)
     for above in (False, True):
-        if above:
-            node("pveum acl modify /vms --users zeros@pve --roles OnlyClone; pveum acl modify /vms/945 --users zeros@pve --roles NewVm,OnlyClone")
         for folder in ("944", "00944"):
+            # The end of a guest also takes the entries for it away.
+            node("pveum acl modify /vms/945 --users zeros@pve --roles NewVm" + ("; pveum acl modify /vms --users zeros@pve --roles OnlyClone" if above else ""))
             done = c.task("POST", "/nodes/pve/qemu", vmid=945, scsi0=f"disks:0,import-from=disks:{folder}/vm-944-disk-7.raw")
             print("   ", folder, above, done)
             same(f"zeros: copies from {folder}{', with the right on /vms' * above}", done == "OK", above or folder == "944")
-            same(f"zeros: {folder}: refused for the right", "403" in done, not (above or folder == "944"))
+            same(f"zeros: {folder}: refused for the right", f"/vms/{folder}, VM.Clone" in done, not (above or folder == "944"))
             node("qm destroy 945 --purge 1", check=False)
     node("d=$(dirname $(dirname $(pvesm path disks:100/x.raw))); rm -f $d/00944/vm-944-disk-7.raw $d/944/vm-944-disk-7.raw; rmdir $d/00944 $d/944", check=False)
 
     # What changes at once in a virtual machine that runs, and what waits
     at_once = {"ciuser": "lab", "cipassword": "lab-secret", "ipconfig0": "ip=dhcp", "searchdomain": "lab.test"}
-    waits = {"vga": "std", "boot": "order=scsi0;ide2", "agent": "enabled=1,fstrim_cloned_disks=1"}
+    waits = {"vga": "std", "boot": "order=scsi0;ide2", "agent": "enabled=0"}
     root_ = Client(*ROOT)
     before = root_("GET", "/nodes/pve/qemu/102/config")[1]
     same("at once: 102 runs", "running" in node("qm status 102"), True)
@@ -3766,7 +3766,8 @@ def small_rules():
     r, c, base = look(*me), Client(*me), "/nodes/pve/lxc/946"
     print("   ", [w for g in r["guests"] if g["id"] == 946 for w in g["ways"]])
     claims = [how for how in ways(r, 946) if "restore its backup" in how]
-    same("privileged before: claimed", len(claims) > 0, True)
+    # Newer versions have an easier way: a new backup, and then a new password.
+    same("privileged before: claimed", ["restore its backup" in how for how in ways(r, 946)], [not NINE])
     same("privileged before: with the option", all("unprivileged=1" in how for how in claims), True)
     given = {"vmid": 946, "ostemplate": newest_backup(Client(*ROOT), 946), "restore": 1, "force": 1, "storage": "disks"}
     done = c.task("POST", "/nodes/pve/lxc", **given)
