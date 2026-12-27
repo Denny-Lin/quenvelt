@@ -5158,12 +5158,15 @@ class Guests:
             number: sorted(disks, key=lambda disk: disk.small) for number, disks in found.items()
         }
 
-    def attach(self, guest, disk, owners=()):
+    def attach(self, guest, disk, owners=(), to=None):
         """What it takes to attach a disk of this guest to another one, on which nodes, and a
-        condition.
+        condition. to is the number of the other one, which may always have a disk of its own.
         """
         name = disk.volume.partition(":")[0]
         storage, path = self.storages.get(name), f"/storage/{name}"
+        if to is not None and to == owner_of(disk.volume):
+            nodes = storage["nodes"] if storage and storage["shared"] else {disk.node}
+            return [], nodes, None
         if storage is None:  # the server does not list it, but the guest has it on its node
             whole = held(self.rights.ask(path), "Datastore.Allocate", path)
             known = self.rights.unsure(path, f"storage {name}")
@@ -5453,7 +5456,10 @@ class Guests:
                 lost = re.search(r"(loses|deletes) everything newer", machine.how)
                 lost = ", which first loses everything newer," if lost else ""
                 fits = self.takes(machine.kind, disk) and (not saved or saves is not False)
-                if attached and machine.node in nodes and fits and able:
+                holds, hosts, sure = attached, nodes, denied
+                if machine.name == f"guest {owner}":  # the disk has its number
+                    holds, hosts, sure = self.attach(guest, disk, to=owner)
+                if holds is not None and machine.node in hosts and fits and able:
                     # A virtual machine can also open a disk that another guest is using, but
                     # not safely change it. A container can, as its node has it only once.
                     joint = machine.kind == "lxc" and machine.node == at
@@ -5474,9 +5480,9 @@ class Guests:
                     yield way(
                         f"{'' if live else first}{how} to {machine.name}{lost}{mapped}{plugged} "
                         "and open it there",
-                        *[*(() if live else power), *attached, *self.through(machine, *asks)],
+                        *[*(() if live else power), *holds, *self.through(machine, *asks)],
                         only=also(
-                            *(secret, waits, denied, None if live or off else locked),
+                            *(secret, waits, sure, None if live or off else locked),
                             *(whose, machine.only, until, saves or None, runs),
                         ),
                         **({} if live or power or waits and off else {"reads": True}),
@@ -5740,21 +5746,25 @@ class Guests:
         found = {}
         for guest, disks in guests:
             for disk in disks:
-                needs, nodes, _ = self.attach(guest, disk)
-                others = tuple(
-                    machine.name
-                    for machine in ready
-                    if machine.node in nodes and self.takes(machine.kind, disk)
-                    and self.owns(machine, guest, disk)[0]
-                )
-                if needs and set(others) - {guest["vmid"]}:
-                    found.setdefault((needs[-1], others), {})[guest["vmid"]] = True
+                able, owner = {}, owner_of(disk.volume)
+                plain = self.attach(guest, disk)
+                its_own = self.attach(guest, disk, to=owner)
+                for machine in ready:
+                    itself = machine.name == guest["vmid"]
+                    needs, nodes, _ = its_own if machine.name == owner and not itself else plain
+                    if needs is None or machine.node not in nodes:
+                        continue
+                    if self.takes(machine.kind, disk) and self.owns(machine, guest, disk)[0]:
+                        needs = " and ".join(["VM.Config.Disk", *needs[-1:]])
+                        able.setdefault(needs, []).append(machine.name)
+                for needs, others in able.items():
+                    if set(others) - {guest["vmid"]}:
+                        found.setdefault((needs, tuple(others)), {})[guest["vmid"]] = True
         for (needs, others), numbers in found.items():
             others, numbers = (", ".join(map(str, which)) for which in (others, numbers))
             self.notes.append(
                 f"if you control the system of one of these guests: {others}, you can open the "
-                f"disks of others in it: {numbers}. The account can attach them there with "
-                f"VM.Config.Disk and {needs}"
+                f"disks of others in it: {numbers}. The account can attach them there with {needs}"
             )
 
     def all_disks(self, guests, found):

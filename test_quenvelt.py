@@ -12165,6 +12165,41 @@ class Together(unittest.TestCase):
             self.assertEqual(moved[0]["needs"], [
                 "VM.Allocate on guest 200", *about[0]["needs"][1:]])
 
+    def test_a_disk_with_the_number_of_the_guest_that_gets_it(self):
+        """The server lets a guest have a disk with its number, whatever the other rights are."""
+        note = ("if you control the system of one of these guests: 200, you can open the disks of "
+                "others in it: 201. The account can attach them there with VM.Config.Disk")
+        disk, control = ["VM.Config.Disk"], ["VM.Console", "VM.PowerMgmt"]
+        for volume, helper, storage, listed, want, told in (
+            ("disks:200/vm-200-disk-1.qcow2", disk + control, [AUDIT], True, True, []),
+            ("disks:200/vm-200-disk-1.qcow2", disk + control, SPACE, True, True, []),
+            ("disks:200/vm-200-disk-1.qcow2", disk + control, [], False, True, []),
+            ("disks:00200/vm-200-disk-1.qcow2", disk + control, [AUDIT], True, True, []),
+            ("disks:200/vm-200-disk-1.qcow2", control, [AUDIT], True, False, []),
+            ("disks:300/vm-300-disk-1.qcow2", disk + control, [AUDIT], True, False, []),
+            ("disks:201/vm-201-disk-1.qcow2", disk + control, [AUDIT], True, False, []),
+            ("disks:200/vm-200-disk-1.qcow2", disk, [AUDIT], True, False, [note]),
+            ("disks:201/vm-201-disk-1.qcow2", disk, [AUDIT], True, False, []),
+        ):  # fmt: skip
+            roles = {"helper": ["VM.Audit", *helper], "see": ["VM.Audit"], "acl": ["Sys.Audit"],
+                     "storage": storage}
+            acl = [entry("bob@pve", "helper", "/vms/200"), entry("bob@pve", "see", "/vms/201"),
+                   entry("bob@pve", "acl", "/access")]
+            acl += [entry("bob@pve", "storage", "/storage/disks")] if storage else []
+            fake = Cluster("bob@pve", acl, roles, **{
+                "/nodes/one/storage": [{**DISKS, "type": "dir"}] if listed else [],
+                "/cluster/resources": [guest(200), {**guest(201), "status": "stopped"}],
+                "/nodes/one/qemu/200/config": {"ostype": "l26", "hotplug": "disk"},
+                "/nodes/one/qemu/201/config": {"ostype": "win11", "scsi0": volume}})
+            found = quenvelt.examine(fake, "bob@pve")
+            ways = found["guests"][1]["ways"]
+            self.assertEqual(how(ways), ["attach its disk to guest 200 and open it there"] * want)
+            for step in ways:
+                self.assertEqual(step["needs"], [
+                    "VM.Config.Disk, VM.Console, VM.PowerMgmt on guest 200"])
+            notes = [line for line in found["notes"] if line.startswith("if you control")]
+            self.assertEqual(notes, told)
+
     def test_the_newest_backup_after_a_move(self):
         """Datastore.Allocate only prunes. The pool adds the right to delete the last one."""
         note = ("it can also delete the newest backup of guest 100 in storage bk once it moves the "
