@@ -3086,10 +3086,12 @@ class Guests(unittest.TestCase):
         saved = {"/nodes/one/qemu/100/snapshot": [{"name": "old", "snaptime": 1}],
                  "/nodes/one/qemu/100/snapshot/old/config": card}
         new[2:] = [AGENT_RIGHT]
-        self.assertEqual(clone({"scsi0": "disks:x"}, **saved),
+        rbd = {**shared, "type": "rbd"}
+        self.assertEqual(clone({"scsi0": "disks:x"}, stores=[rbd], others=[rbd], **saved),
                          ["clone its snapshot old to node two as a new guest and open that"])
+        self.assertEqual(clone({"scsi0": "disks:x"}, **saved), [])  # not of this file
         saved["/nodes/one/qemu/100/snapshot/old/config"] = {**card, "scsi1": "files:x"}
-        self.assertEqual(clone({"scsi0": "disks:x"}, **saved), [])
+        self.assertEqual(clone({"scsi0": "disks:x"}, stores=[rbd], others=[rbd], **saved), [])
 
     def test_a_guest_whose_settings_cannot_be_read(self):
         """The rest of the report is still there, whatever the account may do with this one."""
@@ -3230,17 +3232,18 @@ class Guests(unittest.TestCase):
         self.assertEqual(how(found), ["stop it, clone it as a new guest and open that"])
         self.assertEqual(found[0]["needs"][:2], ["VM.Clone", "VM.PowerMgmt"])
         self.assertNotIn("only", found[0])
-        found = self.copy(["VM.Clone", "VM.Snapshot"], {}, new=new)
+        root = {"rootfs": "own:subvol-100-disk-0"}  # in a storage that it does not see
+        found = self.copy(["VM.Clone", "VM.Snapshot"], root, new=new)
         want = "if its storage can copy a snapshot"
         self.assertEqual(found[0]["only"], want)
         self.assertEqual(found[0]["needs"][:2], ["VM.Clone", "VM.Snapshot"])
-        found = self.copy(["VM.Clone"], {"parent": "before"}, new=new)
+        found = self.copy(["VM.Clone"], {**root, "parent": "before"}, new=new)
         self.assertEqual(how(found), ["clone its snapshot before as a new guest and open that"])
         self.assertEqual((found[0]["only"], found[0]["needs"][0]), (want, "VM.Clone"))
         net = {"net0": "name=eth0,bridge=vmbr0"}  # a clone keeps its network
         found = self.copy(["VM.Clone"], net, new=[*new, "VM.Config.Network"])
         self.assertEqual(found, [])
-        chip = {"agent": 1, "tpmstate0": "disks:x", "parent": "before"}  # in a virtual machine
+        chip = {"agent": 1, "tpmstate0": "own:x", "parent": "before"}  # in a virtual machine
         for mine in (["VM.Clone"], ["VM.Clone", "VM.Snapshot"]):
             found = self.copy(mine, chip, "qemu", new=[*new, AGENT_RIGHT])
             self.assertTrue(found[0]["only"].startswith(f"{want}, which ZFS cannot and if"))
@@ -3264,7 +3267,8 @@ class Guests(unittest.TestCase):
 
     def test_a_snapshot_has_settings_of_its_own(self):
         """A clone of it gets those, and not the ones that the guest has now."""
-        shell, tty = {"cmode": "shell"}, {"cmode": "tty"}
+        root = {"rootfs": "own:subvol-100-disk-0"}  # in a storage that it does not see
+        shell, tty = {"cmode": "shell", **root}, {"cmode": "tty", **root}
         clone = "clone its snapshot {} as a new guest and open that"
         found, unknown = self.snapshots(tty, {"old": shell})
         self.assertEqual((how(found), unknown), ([clone.format("old")], []))
@@ -3313,7 +3317,8 @@ class Guests(unittest.TestCase):
             self.assertEqual(len(found), count)
 
     def test_a_snapshot_that_it_cannot_read(self):
-        shell, tty = {"cmode": "shell"}, {"cmode": "tty"}
+        root = {"rootfs": "own:subvol-100-disk-0"}  # in a storage that it does not see
+        shell, tty = {"cmode": "shell", **root}, {"cmode": "tty", **root}
         errors = quenvelt.Refused(500, "x"), quenvelt.Refused(403, "x"), quenvelt.NoAnswer("late")
         for error in errors:
             found, unknown = self.snapshots(shell, {"old": error})
@@ -7142,7 +7147,8 @@ class Roots(unittest.TestCase):
                 ({**bad, **off}, config, bad, True), (config, bad, bad, True),
                 (bad, bad, bad, False), (bad, bad, {**config, **off}, False),
             ):
-                found = self.folder("VM.Clone", version=version, config=now, stores=[DISKS],
+                stores = [{**DISKS, "type": "lvmthin"}]
+                found = self.folder("VM.Clone", version=version, config=now, stores=stores,
                                     rights={"/storage/disks": SPACE}, new=[*new, agent], **{
                     f"{qemu}/snapshot": [{"name": name, "snaptime": when}
                                          for name, when in (("a", 5), ("b", 6))],
@@ -7151,7 +7157,7 @@ class Roots(unittest.TestCase):
                     "share a folder of node one, such as /etc, with a clone of guest 100 and "
                     "change it as root in there"] * fine, (now, newer, old))
                 if fine and now is not config:
-                    self.assertIn("if its storage can copy a snapshot", found[0]["only"])
+                    self.assertNotIn("snapshot", found[0]["only"])
 
     def test_share_it_with_a_copy_in_a_pool(self):
         """Any new guest lets it in, but only in the pool may it change what is in the way."""
@@ -11568,6 +11574,303 @@ class Details(unittest.TestCase):
             "if node two runs Proxmox VE 8": "back it up, restore it as a new guest and open that"})
 
 
+class Together(unittest.TestCase):
+    """What one setting, state or right changes about several ways at once."""
+
+    BOOT = {"ostype": "l26"}
+
+    def look(self, rights, configs, stores=(DISKS,), version="9.3.1", new=(), **more):
+        """The ways by the number of the guest. configs has the kind, the settings, and the rest."""
+        answers = {
+            "/version": {"version": version},
+            "/nodes/one/storage": list(stores),
+            "/cluster/resources": [
+                {**guest(number, kind), **rest} for number, (kind, _, rest) in configs.items()],
+        }
+        for number, (kind, config, rest) in configs.items():
+            answers[f"/nodes/{rest.get('node', 'one')}/{kind}/{number}/config"] = config
+        fake = Fake(rights, {"/vms": new}, answers={**answers, **more})
+        report = quenvelt.examine(fake, "bob@pve")
+        self.assertTrue(quenvelt.show(report))
+        return {entry["id"]: entry["ways"] for entry in report["guests"]}
+
+    def test_a_new_snapshot_does_not_bring_a_new_disk(self):
+        """What waits for the next start is not in it, and going back to it drops that."""
+        fast = {"storage": "fast", "type": "lvmthin", "content": "images,rootdir"}
+        once, takes = "once somebody restarts guest 100", quenvelt.TAKES_SNAPSHOTS
+        for version, status, hotplug, volume, right, want in (
+            ("9.3.1", "running", "0", "vm-101-disk-0", "VM.Console", [once]),
+            ("9.3.1", "running", "disk", "vm-101-disk-0", "VM.Console", []),
+            # Without a snapshot, Ctrl+Alt+Del opens the guest, but shows no new disk.
+            ("9.3.1", "running", "0", "101/vm-101-disk-0.raw", "VM.Console", [once]),
+            ("9.3.1", "running", "disk", "101/vm-101-disk-0.raw", "VM.Console", []),
+            ("8.4.21", "stopped", "0", "vm-101-disk-0", "VM.Monitor", []),
+            ("8.4.21", "stopped", "0", "101/vm-101-disk-0.raw", "VM.Monitor", None),
+            ("8.4.21", "stopped", "0", "hidden", "VM.Monitor", [takes]),
+            ("8.4.21", "stopped", "disk", "101/vm-101-disk-0.raw", "VM.Monitor", []),
+        ):
+            store = {**DISKS, "type": "dir" if "/" in volume else "lvmthin"}
+            sees = [] if volume == "hidden" else [AUDIT]
+            found = self.look(
+                {"/vms/100": ["VM.Audit", "VM.Config.Disk", "VM.Snapshot", right],
+                 "/vms/101": ["VM.Audit"], "/storage/fast": [AUDIT],
+                 "/storage/disks": ["Datastore.Allocate", *sees]},
+                {100: ("qemu", {**self.BOOT, "agent": 1, "scsi0": "fast:vm-100-disk-0",
+                                "hotplug": hotplug}, {"status": status}),
+                 101: ("lxc", {"rootfs": f"disks:{volume}", "unprivileged": 1}, {})},
+                [fast, store], version)
+            case = version, status, hotplug, volume
+            into = [step for step in found[101] if "to guest 100" in step["how"]]
+            self.assertEqual(len(into), int(want is not None), case)
+            for part in (once, takes) if into else ():
+                self.assertEqual(part in into[0]["only"], part in want, case)
+
+    def test_another_guest_for_a_disk_without_snapshots(self):
+        """The best way into 100 takes a new snapshot, which works with some of the disks only."""
+        opens = ["VM.Audit", "VM.Console", "VM.Config.Disk"]
+        off, own = {"status": "stopped"}, {"storage": "own", "type": "lvmthin", "content": "images"}
+        for volume, others, want in (
+            ("200/vm-200-disk-0.qcow2", True, "guest 100"),
+            ("200/vm-200-disk-0.raw", True, "guest 101"),
+            ("200/vm-200-disk-0.qcow2", False, "guest 100"),
+            ("200/vm-200-disk-0.raw", False, None),
+        ):
+            for hotplug in ("0", "disk"):
+                guests = {100: ("qemu", {**self.BOOT, "scsi0": "own:x", "hotplug": "0"}, off),
+                          200: ("qemu", {**self.BOOT, "scsi0": f"disks:{volume}"}, off)}
+                if others:
+                    guests[101] = "qemu", {**self.BOOT, "scsi0": "own:y", "hotplug": hotplug}, {}
+                found = self.look(
+                    {"/vms/100": [*opens, "VM.Snapshot"], "/vms/101": opens,
+                     "/vms/200": ["VM.Audit", "VM.Config.Disk"],
+                     "/storage/disks": [AUDIT], "/storage/own": [AUDIT]},
+                    guests, [DISKS, own], "8.4.21")
+                case = volume, others, hotplug
+                self.assertIn("restart it with a snapshot", how(found[100])[-1])
+                into = [step for step in found[200] if "to guest" in step["how"]]
+                self.assertEqual(len(into), int(want is not None), case)
+                if want:
+                    self.assertIn(f"to {want}", into[0]["how"], case)
+                    waits = want == "guest 101" and hotplug == "0"
+                    self.assertEqual("once somebody restarts" in into[0]["only"], waits, case)
+
+    def test_going_back_for_the_disks_of_others(self):
+        """It loses data, so the report does not have it if a copy is as good. But a copy cannot
+        open the disk of another guest."""
+        snapshot = "/nodes/one/qemu/102/snapshot"
+        off = {**self.BOOT, "scsi0": "disks:vm-102-disk-0", "agent": 0}
+        mine = ["VM.Audit", "VM.Config.Disk", "VM.Snapshot.Rollback", "VM.PowerMgmt", AGENT_RIGHT]
+        for more in ([], ["VM.Migrate"]):
+            found = self.look(
+                {"/vms/101": ["VM.Audit", "VM.Config.Disk"], "/vms/102": [*mine, *more],
+                 "/storage/disks": [AUDIT]},
+                {101: ("qemu", {**self.BOOT, "scsi0": "disks:vm-101-disk-0"}, {}),
+                 102: ("qemu", off, {})}, [{**DISKS, "type": "rbd"}],
+                **{snapshot: [{"name": "old", "snaptime": 1}],
+                   f"{snapshot}/old/config": {**off, "agent": 1}})
+            self.assertEqual(["go back" in step for step in how(found[102])], [not more])
+            self.assertEqual(
+                how(found[101]),
+                ["attach its disk read-only to guest 102, which first loses everything newer, "
+                 "and open it there"])
+
+    def test_which_disks_have_snapshots(self):
+        """The same as volume_has_feature says in the storages of Proxmox VE."""
+        yes, unsure = None, "if "
+        for its_type, volume, old, new, copy_old, copy_new, box in (
+            ("dir", "100/vm-100-disk-0.qcow2", yes, yes, yes, yes, False),
+            ("dir", "100/vm-100-disk-0.raw", False, False, False, False, False),
+            ("nfs", "100/vm-100-disk-0.vmdk", False, False, False, False, False),
+            ("dir", "100/base-100-disk-0.qcow2", False, False, yes, yes, False),
+            ("dir", "9/base-9-disk-0.qcow2/100/vm-100-disk-0.qcow2", yes, yes, yes, yes, False),
+            ("btrfs", "100/vm-100-disk-0.raw", yes, yes, yes, yes, yes),
+            ("btrfs", "100/vm-100-disk-0.subvol", yes, yes, yes, yes, False),
+            ("btrfs", "100/vm-100-disk-0.vmdk", False, False, False, False, yes),
+            ("lvm", "vm-100-disk-0", False, False, False, False, False),
+            ("lvm", "vm-100-disk-0.qcow2", False, yes, False, yes, False),
+            ("lvmthin", "vm-100-disk-0", yes, yes, yes, yes, yes),
+            ("lvmthin", "base-100-disk-0", False, False, yes, yes, yes),
+            ("rbd", "vm-100-disk-0", yes, yes, yes, yes, yes),
+            ("zfspool", "vm-100-disk-0", yes, yes, False, False, yes),
+            ("zfs", "vm-100-disk-0", yes, yes, False, False, False),
+            ("iscsi", "0.0.1.lun", False, False, False, False, False),
+            ("esxi", "x/y.vmdk", False, False, False, False, False),
+            ("new", "vm-100-disk-0", unsure, unsure, unsure, unsure, unsure),
+        ):
+            guests = object.__new__(quenvelt.Guests)
+            guests.storages = {"disks": {"type": its_type}}
+            for version, takes, copies in (((8, 4), old, copy_old), ((9, 3), new, copy_new)):
+                guests.release = lambda _, version=version: version
+                for kind, name, answer, want in (
+                    ("qemu", "scsi0", guests.takes_snapshots, takes),
+                    ("qemu", "scsi0", guests.copies_snapshots, copies),
+                    ("lxc", "rootfs", guests.copies_snapshots, box),
+                ):
+                    said = answer(kind, "one", {name: f"disks:{volume},size=8G", "memory": 512})
+                    said = unsure if said and said.startswith(unsure) else said
+                    self.assertIs(said, want, (its_type, volume, version, kind))
+            # The server also looks at the drive for cloud-init when it clones, but at no other CD.
+            guests.release = lambda _: (9, 3)
+            for cd, fits in (("vm-100-cloudinit", its_type in ("lvmthin", "rbd")), ("x.iso", True)):
+                config = {"ide2": f"disks:{cd},media=cdrom"}
+                self.assertIsNone(guests.takes_snapshots("qemu", "one", config))
+                if its_type not in ("new", "btrfs"):
+                    self.assertIs(guests.copies_snapshots("qemu", "one", config),
+                                  None if fits else False, (its_type, cd))
+
+    def test_a_snapshot_that_it_takes_for_the_copy(self):
+        """Without one, somebody has to stop the container first."""
+        new = ["VM.Allocate", "VM.PowerMgmt", "VM.Console"]
+        for its_type, volume, want in (
+            ("lvmthin", "vm-100-disk-0", ("clone a snapshot of it", None)),
+            ("lvmthin", "base-9-disk-0", ("clone it", "once somebody stops it")),
+            ("zfspool", "subvol-100-disk-0", ("clone a snapshot of it", None)),
+            ("dir", "100/vm-100-disk-0.raw", ("clone it", "once somebody stops it")),
+            ("btrfs", "100/vm-100-disk-0.subvol", ("clone it", "once somebody stops it")),
+        ):
+            found = self.look(
+                {"/vms/100": ["VM.Audit", "VM.Clone", "VM.Snapshot"], "/storage/disks": SPACE},
+                {100: ("lxc", {"cmode": "shell", "rootfs": f"disks:{volume}"}, {})},
+                [{**DISKS, "type": its_type}], new=new)[100]
+            self.assertEqual([(step["how"], step.get("only")) for step in found],
+                             [(f"{want[0]} as a new guest and open that", want[1])], its_type)
+
+    def test_no_restart_on_a_node_that_is_off(self):
+        """The other one comes first, also if its name does not."""
+        box = {100: ("lxc", {"cmode": "tty", "rootfs": "hidden:x"}, {})}
+        mine = {"/vms/100": ["VM.Audit", "VM.Console", "VM.Config.Options", "VM.Migrate"]}
+        off = {"node": "a", "status": "offline"}
+        for others, node, waits in (([off, {"node": "two"}], "two", False), ([off], "a", True)):
+            found = self.look(mine, box, version="8.4.21", **{
+                "/nodes": [{"node": "one"}, *others], "/nodes/two/storage": []})[100]
+            self.assertIn(f"by moving it to node {node}", found[0]["how"])
+            self.assertEqual("once somebody starts node a again" in found[0]["only"], waits)
+
+    def test_a_change_that_waits_while_nobody_knows_the_state(self):
+        """If it is off, the next start ends this way."""
+        shell, tty = {"cmode": "shell", "rootfs": "disks:x"}, [{"key": "cmode", "pending": "tty"}]
+        for status, more, want in (
+            ("unknown", ["VM.PowerMgmt"], "if it runs now"), ("unknown", [], "if it runs now"),
+            ("running", [], None),
+        ):
+            mine = {"/vms/100": ["VM.Audit", "VM.Console", *more]}
+            state = {"/nodes/one/lxc/100/status/current": quenvelt.Refused(500, "x")}
+            for waits, only in ((tty, want), ([], "once it runs" if want and not more else None)):
+                found = self.look(mine, {100: ("lxc", shell, {"status": status})}, **state, **{
+                    "/nodes/one/lxc/100/pending": waits})[100]
+                self.assertEqual([step.get("only") for step in found], [only], (status, more))
+
+    def test_a_copy_does_not_hide_the_way_into_the_guest_itself(self):
+        """Only the guest itself can open the disks of others."""
+        mine = ["VM.Audit", "VM.Allocate", "VM.Config.Disk"]
+        both = {number: ("qemu", {**self.BOOT, "scsi0": f"disks:vm-{number}-disk-0"}, {})
+                for number in (101, 102)}
+        for more in ([], ["VM.Migrate"]):
+            found = self.look(
+                {"/vms/101": ["VM.Audit", "VM.Config.Disk"], "/vms/102": [*mine, *more],
+                 "/pool/lab": ["Pool.Audit", "Pool.Allocate", "VM.Console"],
+                 "/storage/disks": [AUDIT]},
+                both, [{**DISKS, "type": "rbd"}], **{"/pools": [{"poolid": "lab"}]})
+            self.assertEqual(how(found[101]),
+                             ["attach its disk read-only to guest 102 and open it there"])
+            # The report only has the best one.
+            self.assertEqual(len(found[102]), 1)
+            self.assertEqual("migrate it" in found[102][0]["how"], bool(more))
+            self.assertNotIn("spare", str(found))
+
+    def test_a_lock_leaves_the_console(self):
+        keys = "press Ctrl+Alt+Del on its console and start a root shell from its boot menu"
+        again = "restart it and start a root shell from its boot menu"
+        for lock, status, more, want in (
+            ("backup", "running", ["VM.PowerMgmt"], [again, keys]),
+            ("backup", "running", [], [keys]), (None, "running", ["VM.PowerMgmt"], [again]),
+            ("backup", "stopped", ["VM.PowerMgmt"], None),
+        ):
+            state = {"status": status, **({"lock": lock} if lock else {})}
+            config = {**self.BOOT, "scsi0": "disks:x", **({"lock": lock} if lock else {})}
+            found = self.look({"/vms/100": ["VM.Audit", "VM.Console", *more]},
+                              {100: ("qemu", config, state)})[100]
+            if want:
+                self.assertEqual(how(found), want, (lock, status))
+            self.assertEqual(keys in how(found), status == "running" and bool(lock))
+            for step in found:
+                locked = "not locked any more" in step.get("only", "")
+                self.assertEqual(locked, bool(lock) and "VM.PowerMgmt" in step["needs"])
+
+    def test_a_right_that_hides_no_way_into_a_copy(self):
+        """The way into the copy has to fit the versions that can make it."""
+        cloud = {**self.BOOT, "ide2": "disks:vm-100-cloudinit,media=cdrom", "template": 1,
+                 "scsi0": "disks:base-100-disk-0"}
+        listed = {"/nodes/one/storage/bk/content?backup": [backup(100, 1)]}
+        rights = {"/storage/bk": ["Datastore.Allocate", AUDIT], "/storage/disks": SPACE}
+        new = ["VM.Allocate", "VM.PowerMgmt", "VM.Console"]
+        text = "\n".join(f"{name}: {value}" for name, value in cloud.items())
+        for version in ("9.2.1", "9.2.24", "9.3.1"):
+            for more in ([], ["VM.Config.Network"]):
+                found = self.look({"/vms/100": ["VM.Audit"], **rights},
+                                  {100: ("qemu", cloud, {"template": 1})}, [BACKUPS, DISKS],
+                                  version, [*new, *more], **listed, **{SAVED: text})[100]
+                self.assertEqual(
+                    how(found), ["restore its backup with template=0 as a new guest and open that"])
+        # Without the right to start it, a restore cannot add a drive. The other way is still there.
+        for more in ([], ["VM.Config.CDROM"]):
+            found = self.look(rights, {}, [BACKUPS, DISKS], "8.4.21",
+                              ["VM.Allocate", "VM.Config.Cloudinit", *more],
+                              **listed, **{SAVED: quenvelt.Refused(500, "x")})[100]
+            self.assertEqual([step for step in how(found) if "restore" in step],
+                             ["restore its backup as a new guest and open that"], more)
+
+    def test_a_way_for_one_version_does_not_hide_the_others(self):
+        """The node does not say its version, and only 9 has other start commands."""
+        shared = {**DISKS, "type": "rbd", "shared": 1}
+        nodes = {"/nodes": [{"node": "one"}, {"node": "two"}], "/nodes/two/storage": [shared]}
+        for says, count in (({"version": "8.4.21"}, 1), (quenvelt.Refused(500, "x"), 2)):
+            nodes["/nodes/two/version"] = says
+            found = self.look(
+                {"/vms/100": ["VM.Audit", "VM.Config.Disk", AGENT_RIGHT],
+                 "/vms/101": ["VM.Audit", "VM.Config.Options"], "/storage/disks": WHOLE_STORAGE},
+                {100: ("qemu", {**self.BOOT, "agent": 1, "scsi0": "disks:vm-100-disk-0"}, {}),
+                 101: ("lxc", {"rootfs": "disks:vm-101-disk-0", "cmode": "tty"}, {"node": "two"})},
+                [shared], **nodes)[101]
+            self.assertEqual(len(found), count, found)
+            self.assertIn("attach its disk", how(found)[-1])
+        step = quenvelt.way
+        for only, version in (
+            ("if node two runs Proxmox VE 9 and after its next restart", "9"),
+            ("if node a and node b run Proxmox VE 8", "8"),
+            ("if the server runs Proxmox VE 8", "8"),
+            ("if node two runs Proxmox VE 9.2.33 or later", None), (None, None),
+        ):
+            self.assertEqual(quenvelt.version_in(step("x", only=only)), version)
+
+    def test_a_new_snapshot_without_what_waits(self):
+        """The account can start it, but then the agent is off."""
+        waits = [{"key": "agent", "value": "1", "pending": "0"}]
+        for version, right in (("8.4.21", "VM.Monitor"), ("9.3.1", AGENT_RIGHT)):
+            for mine, count in ((["VM.PowerMgmt", "VM.Snapshot"], 1), (["VM.PowerMgmt"], 0)):
+                for changes in (waits, []):
+                    found = self.look(
+                        {"/vms/100": ["VM.Audit", right, *mine], "/storage/disks": [AUDIT]},
+                        {100: ("qemu", {**self.BOOT, "agent": 1, "scsi0": "disks:x"},
+                               {"status": "stopped"})},
+                        [{**DISKS, "type": "rbd"}], version,
+                        **{"/nodes/one/qemu/100/pending": changes})[100]
+                    self.assertEqual(len(found), count if changes else 1)
+                    snapshot = "start it with a snapshot" in str(found)
+                    self.assertEqual(snapshot, bool(changes and count))
+                    if snapshot and version == "9.3.1":
+                        self.assertIn("VM.PowerMgmt", found[0]["needs"])
+
+    def test_a_machine_in_a_pool_of_its_own(self):
+        """To make this pool takes a right too."""
+        rights = {"/": ["Sys.Modify"]}
+        fake = Fake(rights, {"/": [], "/pool": ["Pool.Allocate", "VM.Allocate", "VM.Monitor"]},
+                    answers={"/version": {"version": "8.4.21"}, "/cluster/resources": []})
+        found = quenvelt.examine(fake, "bob@pve")["full_control"]
+        self.assertEqual(found[0]["needs"][1],
+                         "Pool.Allocate, VM.Allocate, VM.Monitor on a new guest in a new pool")
+
+
 class Report(unittest.TestCase):
     def test_text(self):
         fake = Fake(
@@ -11972,8 +12275,10 @@ class Login(unittest.TestCase):
             with mock.patch.object(Server, "text", text):
                 printed = self.run_main("-u", "a@pve", "-p", "x")
                 self.assertIn("did not answer like Proxmox", printed)
-        with mock.patch.object(Server, "text", '{"data": []}'):
-            self.assertIn("does not understand", self.run_main("-u", "a@pve", "-p", "x"))
+        guests = '[{"vmid": 1e999, "type": "qemu", "node": "one"}]'
+        for answer in ("[]", f'{{"version": "9.3.1", "/": 1, "x": {guests}}}', guests):
+            with mock.patch.object(Server, "text", f'{{"data": {answer}}}'):
+                self.assertIn("does not understand", self.run_main("-u", "a@pve", "-p", "x"))
 
     def test_a_connection_that_the_server_has_closed(self):
         self.api.login("bob@pve", "x", None)
