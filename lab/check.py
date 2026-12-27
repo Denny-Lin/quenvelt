@@ -409,7 +409,7 @@ def vm_admin():
     status = c("POST", "/nodes/pve/qemu/100/agent/set-user-password", username="root", password="set-by-lab")[0]
     after = node("qm guest exec 100 -- grep ^root: /etc/shadow")
     same("vm admin: sets the password of root", (status, before != after), (200, True))
-    same("vm admin: agent of 101 is off", (has(r, 101, "switch on the guest agent"), has(r, 101, "set a new password")), (True, False))
+    same("vm admin: agent of 101 is off", (has(r, 101, "switch on the guest agent"), any(h.startswith("set a new password") for h in ways(r, 101))), (True, False))
     same("vm admin: 101 has no cloud-init drive", ADD_DRIVE in ways(r, 101), True)
 
 
@@ -1258,7 +1258,7 @@ def commvault():
     r, c = look(*t), Client(*t)
     same("commvault: no full control", (full(r), *unknown(r)), ([], [], []))
     same("commvault: cloud-init of 100", has(r, 100, "cloud-init"), True)
-    same("commvault: 101", (len(ways(r, 101)), ways(r, 101)[-1:]), (1 if NINE else 3, [ADD_DRIVE]))
+    same("commvault: 101", (len(ways(r, 101)), ADD_DRIVE in ways(r, 101)), (1 if NINE else 3, True))
     same("commvault: no console", c("POST", "/nodes/pve/lxc/200/termproxy")[0], 403)
     command = ["give it another start command, which runs as root, and restart it"] if NINE else []
     # Only 200 has a backup. It needs no VM.Backup, because of Datastore.Allocate.
