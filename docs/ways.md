@@ -53,17 +53,18 @@ Most ways need more than this table says, such as `VM.PowerMgmt` for a restart, 
 ### Starts
 
 - Before qemu-server 9.1.10 and pve-container 6.1.12, going back to a snapshot or restoring a guest
-  over itself also starts it without `VM.PowerMgmt`. A restore only works while the guest is stopped.
+  over itself also starts it without `VM.PowerMgmt`. A restore only works while the guest is
+  stopped.
 - Since qemu-server 9.2.16 and pve-container 6.1.21, this works again for going back to a snapshot,
   but only if the guest is running. It is restarted then. To start a stopped guest, the account
   needs `VM.PowerMgmt`.
 - A snapshot with the memory of a virtual machine goes on from there, without a start. Before
   qemu-server 9.2.16, going back to it never needs `VM.PowerMgmt`, even if the machine is stopped.
   Since then, it only needs none if the machine is running.
-- With `VM.Snapshot`, the account can also take a new snapshot and go back to it at once. Where going
-  back takes no `VM.PowerMgmt`, see the first two points, that is a restart. In the newer versions,
-  it drops the changes that wait for the next restart. All disks of the guest have to be able to
-  have snapshots. In a folder, for example, only qcow2 files can.
+- With `VM.Snapshot`, the account can also take a new snapshot and go back to it at once. Where
+  going back takes no `VM.PowerMgmt`, see the first two points, that is a restart. In the newer
+  versions, it drops the changes that wait for the next restart. All disks of the guest have to be
+  able to have snapshots. In a folder, for example, only qcow2 files can.
 
 ### Copies
 
