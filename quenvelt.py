@@ -64,6 +64,7 @@ NEW_ONES_UNPRIVILEGED = Rule("pve-container", "6.0.6", (9, 1, 12))
 CPU_HAS_A_RIGHT = Rule("qemu-server", "9.1.15", (9, 2, 29))  # also when somebody clones the guest
 # A trunk without a tag has VLAN 1 as well, and a network that is about to change counts twice.
 NETWORKS_NEED_MORE = Rule("libpve-guest-common-perl", "6.0.16", (10,))
+KEEPS_OWNERS = Rule("pve-container", "6.1.6", (9, 1, 12))  # a disk with owners of its own
 START_COMMAND = Rule("pve-container", "6.0.15", (9, 1, 12))
 CARD_WITHOUT_BRIDGE = {
     "qemu": Rule("qemu-server", "9.0.25", (9, 0, 12)),
@@ -150,10 +151,14 @@ Source = collections.namedtuple(
 # Where a copy can go: the words for it, its name, the rights on it once it is there, what it takes
 # to make it, a condition, if a guest has to be stopped first, and the rights while it is made.
 Place = collections.namedtuple("Place", "words name rights needs known stop during")
-# A guest that opens the disks of others: the privileges on it, and what else it takes to get in
-Machine = collections.namedtuple("Machine", "name kind node rights more only")
-# A disk: where it is in the settings, the volume, the node with it and the kind of its guest.
-Disk = collections.namedtuple("Disk", "name volume node kind idle", defaults=[False])
+# A guest that opens the disks of others: the privileges on it, what else it takes to get in, a
+# condition, and for a container see users_of.
+Machine = collections.namedtuple("Machine", "name kind node rights more only users")
+# A disk: where it is in the settings, the volume, the node with it, the kind of its guest, if it
+# is not in use, and for a container see root_of.
+Disk = collections.namedtuple("Disk", "name volume node kind idle root", defaults=[False, None])
+# The users and groups in an unprivileged container start with this one on the node.
+USERS = (("u", 0, 100000, 65536), ("g", 0, 100000, 65536))
 # A file among the backups without the name of a guest. Only a right on the storage counts.
 RENAMED = re.compile(r":backup/(?!vzdump-(openvz|lxc|qemu)-\d+-.)")
 
@@ -2389,13 +2394,48 @@ def disks_in(guest, config):
         volume, idle = volume_in(value), bool(re.fullmatch(r"unused\d+", name))
         is_disk = parts_of(value).get("media") != "cdrom"
         if volume and (idle or re.fullmatch(names, name)) and is_disk:
-            found.append(Disk(name, volume, node, kind, idle))
+            root = root_of(guest.get("users"), value) if kind == "lxc" else None
+            found.append(Disk(name, volume, node, kind, idle, root))
     return sorted(found, key=lambda disk: (disk.idle, disk.name != first, disk.name))
+
+
+def users_of(config):
+    """Which users of the node those in a container are: the first ones in there and on the node,
+    and how many. This is empty in a privileged one, as they are the same.
+    """
+    maps = [
+        re.fullmatch(r"([ug])\s+(\d+)\s+(\d+)\s+(\d+)\s*", str(value))
+        for name, value in config.get("lxc") or ()
+        if name in ("lxc.idmap", "lxc.id_map")
+    ]
+    if maps:  # these count, whatever else is there
+        return tuple((found[1], *map(int, found.groups()[1:])) for found in maps if found)
+    return USERS if is_on(config.get("unprivileged")) else ()
+
+
+def root_of(users, setting):
+    """The user and the group on the disk of a container to which the files of its root belong.
+
+    None if nobody knows.
+    """
+    if not users:
+        return None if users is None else (0, 0)
+    own, found = str(parts_of(setting).get("idmap", "")), []
+    for kind in "ug":
+        maps = [(first, there) for name, first, there, _ in users if name == kind]
+        if own == "passthrough":
+            maps = [(0, 0)]
+        for part in own.split(";"):
+            if part.startswith(f"{kind}:0:"):
+                maps.insert(0, (0, int(part.split(":")[2])))
+        found.append(next((there for first, there in maps if first == 0), None))
+    return None if None in found else tuple(found)
 
 
 def firsts(machines):
     """The first one of each kind on each node, as the others there are no better."""
-    return list({(m.kind, m.node): m for m in reversed(machines)}.values())[::-1]
+    kinds = {(m.kind, m.node, m.users): m for m in reversed(machines)}
+    return list(kinds.values())[::-1]
 
 
 def takes_password(config):
@@ -2440,6 +2480,8 @@ class Guests:
         self.waited = 0  # seconds that it spent on questions to guest agents
         self.read = {}  # the settings in the backups that it looked at
         self.older = 0  # how many of these are not the newest
+        self.made = {}  # see new_machines
+        self.templates = {}  # which storages have a template for a container
         self.maps = {}  # the mapped devices of every node
         self.here = {}  # the bridges and networks of every node that listed them
         self.entered = set()  # those that only a permission names, which may be gone
@@ -3078,15 +3120,22 @@ class Guests:
                 condition = also(
                     place.known, since, free, condition, UNREAD if config is None else None
                 )
-                inside = f"{', '.join(inside)} on {place.name}"
+                known, needed = also(only, condition), [*needs, target, *devices, *more]
                 copies.append(
                     way(
                         f"{how}{changed} {place.words} and {last}",
-                        *[*needs, target, *devices, *more, inside],
-                        only=also(only, condition),
+                        *[*needed, f"{', '.join(inside)} on {place.name}"],
+                        only=known,
                         copy=replace != "itself",
                     )
                 )
+                if held(place.rights, "VM.Config.Disk") and not replace:
+                    name = f"a {'restored copy' if restored else 'clone'} of guest {guest['vmid']}"
+                    users = None if restored else guest.get("users")
+                    copies[-1]["machine"] = Machine(
+                        *(name, kind, node, [*inside, held(place.rights, "VM.Config.Disk")]),
+                        *(needed, known, users),
+                    )
                 if "only" not in copies[-1]:
                     return copies[-1:]
         return copies
@@ -3765,8 +3814,11 @@ class Guests:
                     words = re.split("[:/]", volume)[-1]
                     if not storage["shared"] and len(self.nodes.names) > 1:
                         words += f" on node {node}"
+                    root = None
+                    if kind == "lxc" and number in configs:
+                        root = root_of(users_of(configs[number]), "")
                     found.setdefault(number, []).append(
-                        Disk(words, volume, node, kind, number in configs)
+                        Disk(words, volume, node, kind, number in configs, root)
                     )
         return found
 
@@ -3820,7 +3872,9 @@ class Guests:
                     rights = ["Permissions.Modify"]
                 more = [need for need in step["needs"] if " on " in need]
                 name, kind = f"guest {number}", guest["type"]
-                machines.append(Machine(name, kind, guest["node"], rights, more, only))
+                machines.append(
+                    Machine(name, kind, guest["node"], rights, more, only, guest.get("users"))
+                )
         return sorted(machines, key=lambda machine: rank({"only": machine.only or ""}))
 
     @staticmethod
@@ -3859,28 +3913,14 @@ class Guests:
             fixed = self.fixed(disk.volume)
             still = disk.idle or fixed or guest.get("template")
             free, found = off or still, rest if disk.idle else ways
-            first, power = "" if free or not stop else "stop it, ", [stop] if stop else []
+            first = "" if free or not stop else "stop it, "
+            power = [stop] if stop and not still else []
+            locked = lock_of(guest) if power and blocked(guest, stop) else None
             needs, nodes, denied = self.attach(guest, disk)
-            if first and blocked(guest, stop):
-                denied = also(denied, lock_of(guest))
-            power, reads = ([], True) if still else (power, not stop)
-            for machine in firsts(machines):
-                if needs and machine.node in nodes and self.takes(machine.kind, disk):
-                    # A virtual machine can also open a disk that another guest is using.
-                    used = not free and not stop
-                    waits = used and machine.kind == "lxc"
-                    only_reads = fixed or used and not waits
-                    how = f"{first}attach {words}{' read-only' if only_reads else ''}"
-                    found.append(
-                        way(
-                            f"{how} to {machine.name} and open it there",
-                            *[*power, *needs, *self.through(machine)],
-                            only=also(
-                                ENCRYPTED, wait if waits else None, denied, machine.only
-                            ),
-                            **({"reads": True} if reads else {}),
-                        )
-                    )
+            shared = self.storages.get(disk.volume.partition(":")[0], {}).get("shared")
+            at = disk.node if guest["visible"] or not shared else None  # where it is in use
+            secret = ENCRYPTED if disk.kind == "qemu" else None  # a node has to read the others
+            attached = needs
             if fixed:
                 needs = None  # no system starts from that
             # It takes no right on the storage to copy a disk, but its owner has to be there.
@@ -3896,29 +3936,49 @@ class Guests:
                 spaces = {node: storage_for(self.storages, node, *contents) for node in where}
                 if not source["visible"] and len(self.nodes.names) > 1:
                     there = "if the guest is on node {}"
-            for machine in firsts(machines):
-                if machine.kind == "qemu" and spaces.get(machine.node):
-                    found.append(
-                        way(
-                            f"copy {words} to {machine.name} and open it there",
-                            *[clone, spaces[machine.node], *self.through(machine)],
-                            only=also(
-                                ENCRYPTED,
-                                there and there.format(machine.node),
-                                hidden,
-                                machine.only,
-                            ),
-                            reads=True,
-                        )
+
+            def opened_in(machine):
+                """The ways to open the disk in this guest."""
+                able, mapped, whose = self.owns(machine, guest, disk)
+                if attached and machine.node in nodes and self.takes(machine.kind, disk) and able:
+                    # A virtual machine can also open a disk that another guest is using, but
+                    # not safely change it. A container can, as its node has it only once.
+                    joint = machine.kind == "lxc" and machine.node == at
+                    live = joint and status == "running" and not still
+                    used = not (free or stop or joint)
+                    waits, only_reads = None, fixed or used and machine.kind == "qemu"
+                    if used and machine.kind == "lxc":
+                        waits = wait
+                    elif status == "stopped" and not (still or stop):
+                        waits = "for more than its files once somebody starts it"
+                    how = f"attach {words}{' read-only' if only_reads else ''}"
+                    yield way(
+                        f"{'' if live else first}{how} to {machine.name}{mapped} and open "
+                        "it there",
+                        *[*(() if live else power), *attached, *self.through(machine)],
+                        only=also(
+                            *(secret, waits, denied, None if live else locked),
+                            *(whose, machine.only),
+                        ),
+                        **({} if live or power or waits and off else {"reads": True}),
                     )
-            if not boots:
-                continue
+                if machine.kind == "qemu" and spaces.get(machine.node):
+                    where = there and there.format(machine.node)
+                    yield way(
+                        f"copy {words} to {machine.name} and open it there",
+                        *[clone, spaces[machine.node], *self.through(machine)],
+                        only=also(secret, where, hidden, machine.only),
+                        reads=True,
+                    )
+
+            for machine in firsts(machines):
+                found += opened_in(machine)
             new = {"scsi0": disk.volume, "ostype": saved.get("ostype", "other")}
-            for node in sorted({*(nodes if needs else ()), *spaces}):
+            for node in sorted({*(nodes if needs else ()), *spaces}) if boots else ():
                 tries = []
                 if needs and node in nodes:
                     rights = [*(power if first else ()), *needs]
-                    known = also(None if free or stop else wait, denied)
+                    known = also(None if free or stop else wait, denied, locked if first else None)
                     tries.append((f"{first}start {words}", rights, known))
                 if spaces.get(node):
                     rights = [clone, spaces[node]]
@@ -3937,12 +3997,141 @@ class Guests:
                                 **({"reads": True} if disk.idle else {}),
                             )
                         )
+            # A system in a new guest can open one from which nothing starts, or that nobody knows.
+            for more in (self.new_machines, self.copied_machines) if attached or spaces else ():
+                if any(rank(step) <= (0, int(bool(secret))) for step in found):
+                    break  # nothing can be better
+                for kind in {"qemu", disk.kind}:
+                    for machine in firsts(more(kind)):
+                        if not machine.name.endswith(f" of guest {guest['vmid']}"):
+                            found += opened_in(machine)
         return best(ways) + best(rest)
+
+    def owns(self, machine, guest, disk):
+        """If root in this one may open all files on the disk, how, and a condition.
+
+        In a container, root is another user on the node, except in a privileged one. A newer
+        version can attach a disk so that its files belong to the same users as in the container.
+        """
+        if machine.kind == "qemu" or machine.users == ():
+            return True, "", None
+        version, users = self.release(machine.node), machine.users or USERS
+        old, since = version.has(KEEPS_OWNERS) is False, version.since(KEEPS_OWNERS)
+        if disk.root is None:
+            same = "is an unprivileged container" if users == USERS else "has the same lxc.idmap"
+            return True, "", f"if guest {guest['vmid']} {same}" if old else since
+        if all(
+            any(name == kind and there <= root < there + count for name, _, there, count in users)
+            for kind, root in zip("ug", disk.root)
+        ):
+            return True, "", None
+        user, group = disk.root
+        maps = f"u:0:{user}:65536;g:0:{group}:65536" if user or group else "passthrough"
+        return not old, f" with idmap={maps}", since
+
+    def new_machines(self, kind):
+        """New guests of this kind that it gets into and where it can open the disks of others."""
+        key = kind, self.versions()
+        if key not in self.made:
+            self.made[key] = found = []
+            for node in self.nodes.names:
+                for source, own, only, wants in self.systems(kind, node):
+                    for more, inside, place in self.new_machine("VM.Config.Disk", *wants):
+                        known, name = also(place.known, None if own else only), place.name
+                        first = Machine(name, kind, node, inside, [*more, *source], known, None)
+                        if kind == "qemu":
+                            found.append(first)
+                            continue
+                        # Newer versions let only some accounts make a privileged one.
+                        old = self.release(node).has(NEW_ONES_UNPRIVILEGED) is False
+                        if not old:
+                            name = place.name.replace("guest", "container")
+                            found.append(first._replace(name=name))
+                        whole = [] if old else [held(self.rights.ask("/"), "Sys.Modify", "/")]
+                        if all(whole):
+                            name = place.name.replace("guest", "privileged container")
+                            more = [*first.more, *whole]
+                            found.append(first._replace(name=name, more=more, users=()))
+            found.sort(key=lambda machine: rank({"only": machine.only or ""}))
+        return self.made[key]
+
+    def versions(self):
+        """What it takes for the versions of the nodes, which can be a guess, see Nodes.either."""
+        return tuple(tuple(self.release(node)) for node in self.nodes.names)
+
+    def copied_machines(self, kind):
+        """The same for copies of guests, for example of a template, that it gets into."""
+        key = "copies", self.versions()
+        if key not in self.made:
+            self.made[key] = found = []
+            places = [
+                place for place in self.new_guests() if held(place.rights, "VM.Config.Disk")
+            ]
+            for guest, config, mine in self.guests if places else ():
+                if guest["visible"] and config is not None:
+                    sources = self.sources(guest, config, mine)
+                    for step in self.copy_ways(guest, config, sources, lambda node: places):
+                        found.append(step["machine"])
+            found.sort(key=lambda machine: rank({"only": machine.only or ""}))
+        return [machine for machine in self.made[key] if machine.kind == kind]
+
+    def systems(self, kind, node):
+        """Where a new guest gets a system from, which the account can use to look at disks.
+
+        What that takes, if the account brings its own, a condition if not, and the privileges on
+        the guest. A system of its own does its work without a console.
+        """
+        console, only = ["VM.Console"], "if one of the CD images starts Linux"
+        if kind == "qemu":
+            source, own = cd_for(self.storages, node) or (None, True)
+            if source:
+                yield source, own, only, ["VM.Config.CDROM", *([] if own else console)]
+            source = image_for(self.storages, node)
+            if source:
+                yield source, True, None, []
+            return
+        # The server sets the password of root while it makes a container from a template.
+        space = storage_for(self.storages, node, "rootdir", "ct-vol")
+        for name, storage in sorted(self.storages.items()) if space else ():
+            if "vztmpl" in storage["content"] and node in storage["nodes"]:
+                use, own = reads_and_brings(name, storage)
+                if use and own:
+                    yield [own, use, space], True, None, []
+                elif use and self.has_template(name, storage, node):
+                    yield [use, space], False, None, console
+
+    def has_template(self, name, storage, node):
+        """Is there a template for a container with a password in this storage?"""
+        key = name, None if storage["shared"] else node
+        if key in self.templates:
+            return self.templates[key]
+        self.templates[key], errors, waited = False, [], 0
+        # Any node can list a shared storage.
+        for place in sorted(storage["nodes"]) if storage["shared"] else [node]:
+            try:
+                items = self.nodes.get(
+                    place, f"/storage/{quote(name)}/content", content="vztmpl"
+                )
+            except (Refused, NoAnswer) as error:
+                errors.append(f"on {place}: {error}")
+                waited += too_late(error)
+                if waited > 1:
+                    break  # two nodes had to wait, that is enough
+            else:
+                self.templates[key] = any(
+                    re.search(r"\.tar\.(gz|xz|zst|bz2)$", str(item.get("volid"))) for item in items
+                )
+                return self.templates[key]
+        self.notes.append(
+            f"the container templates in storage {name} are missing here. It was not read "
+            f"{errors[-1]}"
+        )
+        return False
 
     def open_disks(self, guests):
         """Say which disks it can attach to a guest that somebody else may control."""
         ready = [
-            (guest["vmid"], guest["type"], guest["node"])
+            Machine(guest["vmid"], guest["type"], guest["node"], [], [], None, guest.get("users"))
             for guest, _ in guests
             if held(guest["mine"], "VM.Config.Disk") and "node" in guest
             if not guest.get("template")
@@ -3952,9 +4141,10 @@ class Guests:
             for disk in disks:
                 needs, nodes, _ = self.attach(guest, disk)
                 others = tuple(
-                    number
-                    for number, kind, node in ready
-                    if node in nodes and self.takes(kind, disk)
+                    machine.name
+                    for machine in ready
+                    if machine.node in nodes and self.takes(machine.kind, disk)
+                    and self.owns(machine, guest, disk)[0]
                 )
                 if needs and set(others) - {guest["vmid"]}:
                     found.setdefault((needs[-1], others), {})[guest["vmid"]] = True
@@ -4045,7 +4235,7 @@ class Guests:
             if held(place.during, "VM.Allocate") and rights.issuperset(wants[1:]):
                 inside = ["Permissions.Modify"] if every else [w for w in wants if w in rights]
                 more = [need for need in place.needs if need not in rights]
-                yield [*more, f"{', '.join(inside)} on {place.name}"], place
+                yield more, inside, place
 
     def by_monitor(self, guests):
         """Version 8 lets the monitor of QEMU start any program, and QEMU runs as root."""
@@ -4073,9 +4263,9 @@ class Guests:
                     )
         for node in self.nodes.names:
             if self.release(node) < (9,):
-                for needs, place in self.new_machine("VM.Monitor"):
-                    how = text.format(node, "a new guest")
-                    yield way(how, whole, *needs, only=place.known)
+                for more, inside, place in self.new_machine("VM.Monitor"):
+                    how, inside = text.format(node, "a new guest"), ", ".join(inside)
+                    yield way(how, whole, *more, f"{inside} on {place.name}", only=place.known)
 
     def folder(self):
         """What it takes to offer any folder of a node to a guest, and a condition, or None."""
@@ -4131,28 +4321,13 @@ class Guests:
                 *self.through(machine, *([power] if power else [])),
                 only=also(None if power else later, unsure, machine.only),
             )
-        for node in self.nodes.names:
-            if self.release(node) < SHARED_FOLDERS:
-                continue
-            cd, image = cd_for(self.storages, node), image_for(self.storages, node)
-            for source, own, *wants in (
-                (*(cd or (None, True)), "VM.Config.CDROM"),
-                (image, True),
-            ):
-                console = [] if own else ["VM.Console"]
-                for needs, place in self.new_machine("VM.Config.Disk", *wants, *console):
-                    if source:
-                        yield way(
-                            text.format(node, "a new guest"),
-                            *pair,
-                            *needs,
-                            *source,
-                            only=also(
-                                unsure,
-                                place.known,
-                                None if own else "if one of the CD images starts Linux",
-                            ),
-                        )
+        for machine in self.new_machines("qemu"):
+            if not self.release(machine.node) < SHARED_FOLDERS:
+                yield way(
+                    text.format(machine.node, "a new guest"),
+                    *[*pair, *self.through(machine)],
+                    only=also(unsure, machine.only),
+                )
 
     def unlisted_backups(self):
         """Say which backups it may not list now, but once it has given itself another right."""
@@ -4236,6 +4411,8 @@ class Guests:
         for guest, config in self.looked:
             guest, number = dict(guest), guest["vmid"]
             guest["mine"] = mine = self.rights.of_guest(number, guest["visible"])
+            if guest.get("type") == "lxc" and config is not None:
+                guest["users"] = users_of(config)
             guests.append((guest, config, mine))
             right = next((r for r in ("VM.Allocate", "VM.Backup") if held(mine, r)), None)
             unread = config is None and guest["visible"]
@@ -4270,6 +4447,7 @@ class Guests:
                     guest.update(saved=saved, template=is_on(saved.get("template")))
             ways = self.nodes.either(lambda: self.ways(guest, config, mine))
             found.append((guest, ways))
+        self.guests = guests
         self.all_disks(guests, found)
         for guest, ways in found:
             if not guest["visible"] and int(guest["vmid"]) in self.unclear:
@@ -4284,7 +4462,10 @@ class Guests:
                 "type": guest.get("type"),
                 "status": guest.get("status"),
                 "template": bool(guest.get("template")),
-                "ways": [{k: v for k, v in step.items() if k != "copy"} for step in ways],
+                "ways": [
+                    {k: v for k, v in step.items() if k not in ("copy", "machine")}
+                    for step in ways
+                ],
                 "unknown": guest.get("unknown", []),
             }
             for guest, ways in found

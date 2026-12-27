@@ -2376,10 +2376,11 @@ class Guests(unittest.TestCase):
         ):
             found = self.copy(privs, config, kind, **locked)
             self.assertEqual([gone in step["only"] for step in found], [True], kind)
-        # Its disk in another guest, or in a new one, after it stopped this one
+        # Its disk in another guest, or in a new one, after it stopped this one. A container needs
+        # no stop if both are on one node.
         store = {"/storage/disks": WHOLE_STORAGE}
-        for status, lock, waits in (("running", "backup", True), ("running", "mounted", False),
-                                    ("stopped", "backup", False)):
+        for status, lock, waits in (("running", "backup", False), ("unknown", "backup", True),
+                                    ("unknown", "mounted", False), ("stopped", "backup", True)):
             found = self.ways(
                 ["VM.PowerMgmt"], {"rootfs": "disks:vm-100-disk-0"}, "lxc", stores=[DISKS],
                 paths={**store, "/vms/101": ["VM.Audit", "VM.Console", "VM.Config.Disk"]},
@@ -2387,7 +2388,7 @@ class Guests(unittest.TestCase):
                     guest(100, "lxc", status=status, lock=lock), guest(101, "lxc")],
                    "/nodes/one/lxc/101/config": {"cmode": "shell"}})
             self.assertIn("attach its disk to guest 101", found[0]["how"])
-            self.assertEqual("locked" in found[0]["only"], waits)
+            self.assertEqual("locked" in found[0].get("only", ""), waits)
         # It is enough to start one that is suspended.
         off = {"status": "stopped", "lock": "suspended"}
         root = {"ostype": "l26"}
@@ -5248,8 +5249,8 @@ class Roots(unittest.TestCase):
         found = self.folder(new=new, **given)
         self.assertEqual(found, [{"how": want, "needs": [
             "Mapping.Modify on /mapping/dir", "Mapping.Use on /mapping/dir",
-            "VM.Allocate, VM.Config.Disk, VM.Config.CDROM, VM.PowerMgmt on a new guest",
             "Datastore.AllocateTemplate on /storage/cds", "Datastore.AllocateSpace on /storage/cds",
+            "VM.Allocate, VM.Config.Disk, VM.Config.CDROM, VM.PowerMgmt on a new guest",
         ]}])
         for missing in new:
             left = [right for right in new if right != missing]
@@ -5262,7 +5263,7 @@ class Roots(unittest.TestCase):
         self.assertEqual(self.folder(new=new, **given), [])
         found = self.folder(new=[*new, "VM.Console"], **given)
         self.assertEqual(found[0]["only"], "if one of the CD images starts Linux")
-        self.assertIn("VM.Console", found[0]["needs"][2])
+        self.assertIn("VM.Console", found[0]["needs"][-1])
         # A disk image needs no right for a CD, but space.
         images = {**DISKS, "content": "images,import"}
         given = {"stores": [images], "rights": {"/storage/disks": [
@@ -5271,7 +5272,7 @@ class Roots(unittest.TestCase):
         self.assertEqual(how(found), [want])
         self.assertNotIn("only", found[0])
         found = self.folder(new=[ADMIN], **given)
-        self.assertEqual(found[0]["needs"][2], f"{ADMIN} on a new guest")
+        self.assertEqual(found[0]["needs"][-1], f"{ADMIN} on a new guest")
 
 
 class OlderBackups(unittest.TestCase):
@@ -5535,8 +5536,10 @@ class Disks(unittest.TestCase):
         self.assertEqual(how(found), [want])
         whole = "Datastore.Allocate on /storage/disks"
         self.assertEqual(found[0]["needs"], [whole, f"{ADMIN} on guest 101"])
-        self.assertEqual(found[0]["only"], quenvelt.ENCRYPTED)
-        self.assertTrue(found[0]["reads"])  # it is not the one who starts it again
+        # It is not the one who starts it again.
+        self.assertEqual(found[0]["only"], f"{quenvelt.ENCRYPTED} and for more than its files "
+                                           "once somebody starts it")
+        self.assertNotIn("reads", found[0])
         found = self.ways("VM.PowerMgmt", status="stopped")
         self.assertEqual(how(found), [want])
         self.assertEqual(found[0]["needs"], ["VM.PowerMgmt", whole, f"{ADMIN} on guest 101"])
@@ -5573,10 +5576,299 @@ class Disks(unittest.TestCase):
                     "attach its disk read-only to guest 101 and open it there"])
                 self.assertTrue(found[0]["reads"])
                 self.assertEqual(found[0]["only"], quenvelt.ENCRYPTED)
-            found = self.ways(store={"type": store}, kinds=("lxc", "lxc"))
+            # A container shares the mount with another one on its node, so it can also write.
+            whole = ["Datastore.Allocate on /storage/disks", f"{ADMIN} on guest 101"]
+            for mine in ((), ("VM.PowerMgmt",)):
+                found = self.ways(*mine, store={"type": store}, kinds=("lxc", "lxc"))
+                self.assertEqual(found, [{
+                    "how": "attach its disk to guest 101 and open it there", "needs": whole}])
+            found = self.ways(store={"type": store}, kinds=("lxc", "lxc"), status="unknown")
             self.assertEqual(how(found), ["attach its disk to guest 101 and open it there"])
             self.assertTrue(found[0]["reads"])
-            self.assertIn("once somebody stops it", found[0]["only"])
+            self.assertNotIn("only", found[0])
+
+    def test_two_containers_on_different_nodes(self):
+        nodes, store = [{"node": "one"}, {"node": "two"}], {**DISKS, "type": "rbd", "shared": 1}
+        more = {
+            "/nodes": nodes, "/nodes/one/storage": [store], "/nodes/two/storage": [store],
+            "/nodes/two/network": [], "/nodes/two/lxc/101/config": {},
+            "/cluster/resources": [guest(100, "lxc"), guest(101, "lxc", node="two")],
+        }
+        found = self.ways(kinds=("lxc", "lxc"), **more)
+        self.assertEqual(how(found), ["attach its disk to guest 101 and open it there"])
+        self.assertTrue(found[0]["reads"])
+        self.assertEqual(found[0]["only"], "once somebody stops it")
+        found = self.ways("VM.PowerMgmt", kinds=("lxc", "lxc"), **more)
+        self.assertEqual(how(found), ["stop it, attach its disk to guest 101 and open it there"])
+
+    def test_root_in_a_container_is_another_user_on_the_node(self):
+        """In a privileged one, it is the same user, so it does not matter whose files these are."""
+        want = "attach its disk to guest 101{} and open it there"
+        keep, since = " with idmap=passthrough", "with pve-container 6.1.6 or later"
+        for its, other, version, words, only in (
+            (1, 1, "8.4.1", "", None), (0, 0, "8.4.1", "", None), (1, 0, "8.4.1", "", None),
+            (0, 1, "8.4.1", None, None), (0, 1, "9.1.12", keep, None), (0, 1, "9.1.2", keep, since),
+            (None, 1, "9.1.12", "", None), (None, 0, "8.4.1", "", None),
+            (None, 1, "8.4.1", "", "if guest 100 is an unprivileged container"),
+        ):
+            given = {"/nodes/one/lxc/101/config": {"unprivileged": other}, "version": version}
+            config = {"unprivileged": its}
+            if its is None:  # only the storage shows that there is such a guest
+                disk = {"volid": "disks:vm-100-disk-0", "vmid": 100, "content": "rootdir"}
+                given.update({"/cluster/resources": [guest(101, "lxc")], self.LISTED: [disk]})
+            rights = {"/vms/101": ["VM.Audit", ADMIN], "/storage/disks": WHOLE_STORAGE}
+            report = self.examine(rights, kinds=("lxc", "lxc"), config=config, **given)
+            found = [e["ways"] for e in report["guests"] if e["id"] == 100 and e["ways"]]
+            case = its, other, version
+            self.assertEqual([how(ways) for ways in found],
+                             [] if words is None else [[want.format(words)]], case)
+            self.assertEqual([ways[0].get("only") for ways in found], [only] * len(found), case)
+        # The same in the note for guests that somebody else controls
+        rights["/vms/101"] = ["VM.Audit", "VM.Config.Disk"]
+        for version, count in (("8.4.1", 0), ("9.1.12", 1)):
+            report = self.examine({**rights, "/vms/100": ["VM.Audit"]}, kinds=("lxc", "lxc"),
+                                  version=version, config={"unprivileged": 0},
+                                  **{"/nodes/one/lxc/101/config": {"unprivileged": 1}})
+            note = self.NOTE.format("101", "100", "Datastore.Allocate")
+            self.assertEqual(report["notes"].count(note), count)
+
+    def test_a_container_with_users_of_its_own(self):
+        """What counts are the users on the node, and not only if it is a privileged one."""
+        def maps(user, group=None):
+            return {"lxc": [["lxc.cap.drop", "x"], ["lxc.idmap", f"u 0 {user} 65536"],
+                            ["lxc.idmap", f"g 0 {user if group is None else group} 65536"]]}
+
+        def ask(its, other, version, disk="disks:vm-100-disk-0"):
+            found = self.ways(kinds=("lxc", "lxc"), config={"rootfs": disk, **its},
+                              version=version, **{"/nodes/one/lxc/101/config": other})
+            self.assertLessEqual(len(found), 1)
+            self.assertNotIn("only", str(found))
+            return found[0]["how"] if found else None
+
+        want, one = "attach its disk to guest 101{} and open it there", {"unprivileged": 1}
+        low, high = maps(200000), maps(300000)
+        for its, other in ((one, one), (low, low), ({**low, "unprivileged": 0}, low), (low, {}),
+                           (maps(100000), one), (one, maps(100000)), (maps(100005), one)):
+            for version in ("8.4.1", "9.3.1"):
+                self.assertEqual(ask(its, other, version), want.format(""), (its, other))
+        for its, other, how_so in (
+            (low, one, "u:0:200000:65536;g:0:200000:65536"), ({}, high, "passthrough"),
+            (one, high, "u:0:100000:65536;g:0:100000:65536"), ({}, one, "passthrough"),
+            (maps(100000, 7), one, "u:0:100000:65536;g:0:7:65536"),
+        ):
+            self.assertIsNone(ask(its, other, "8.4.1"), (its, other))
+            self.assertEqual(ask(its, other, "9.3.1"), want.format(f" with idmap={how_so}"))
+        # The disk can have others than its container.
+        disk = "disks:vm-100-disk-0,idmap="
+        self.assertEqual(ask(one, one, "9.3.1", disk + "passthrough"),
+                         want.format(" with idmap=passthrough"))
+        for own in ("u:0:100000:1;g:0:100000:1", "u:5:7:1"):
+            self.assertEqual(ask(one, one, "9.3.1", disk + own), want.format(""))
+        self.assertEqual(ask(low, one, "9.3.1", disk + "u:0:100000:9;g:0:100000:9"),
+                         want.format(""))
+        # Nobody knows which users the other one has.
+        rights = {"/vms/101": ["VM.Audit", ADMIN], "/storage/disks": WHOLE_STORAGE}
+        left = {"volid": "disks:vm-100-disk-0", "vmid": 100, "content": "rootdir"}
+        report = self.examine(rights, kinds=("lxc", "lxc"), version="8.4.1", **{
+            "/cluster/resources": [guest(101, "lxc")], self.LISTED: [left],
+            "/nodes/one/lxc/101/config": low})
+        self.assertEqual(report["guests"][0]["ways"][0]["only"],
+                         "if guest 100 has the same lxc.idmap")
+
+    ISO = {"storage": "cds", "type": "dir", "content": "iso", "shared": 0}
+    NEW = ["VM.Allocate", "VM.Config.Disk", "VM.Config.CDROM", "VM.PowerMgmt"]
+
+    def in_new(self, *mine, new=NEW, own=True, storage=WHOLE_STORAGE, **more):
+        """The account has rights on new guests, and may bring a CD image or use the one there."""
+        rights = {"/storage/cds": [AUDIT, *(["Datastore.AllocateTemplate"] if own else [])]}
+        rights.update(more.pop("rights", {}))
+        more.setdefault("more", [self.ISO])
+        return self.ways(*mine, on=(), new=new, storage=storage, rights=rights, **{
+            "/nodes/one/storage/cds/content?iso": [{"volid": "cds:iso/live.iso"}], **more})
+
+    def test_open_it_in_a_new_guest(self):
+        """The account makes that one and brings the system for it."""
+        want = "attach its disk{} to a new guest and open it there"
+        cd = [f"Datastore.{name} on /storage/cds" for name in ("AllocateTemplate", "Audit")]
+        whole = "Datastore.Allocate on /storage/disks"
+        found = self.in_new("VM.PowerMgmt", kinds=("lxc", "qemu"), status="stopped")
+        self.assertEqual(found, [{"how": want.format(""), "needs": [
+            "VM.PowerMgmt", whole, *cd, f"{', '.join(self.NEW)} on a new guest"]}])
+        # If a system starts from it, this is the same with fewer steps.
+        found = self.in_new("VM.PowerMgmt", status="stopped")
+        self.assertEqual(how(found), ["start its disk as a new guest and open that"])
+        self.assertEqual(found[0]["only"], quenvelt.ENCRYPTED)
+        # It can only read it while the other guest runs.
+        found = self.in_new(kinds=("lxc", "qemu"))
+        self.assertEqual(how(found), [want.format(" read-only")])
+        self.assertTrue(found[0]["reads"])
+        # Without each of the rights, and with the CD of somebody else
+        for missing in self.NEW:
+            left = [right for right in self.NEW if right != missing]
+            self.assertEqual(self.in_new(kinds=("lxc", "qemu"), new=left), [], missing)
+        for storage in ([], SPACE, [AUDIT]):
+            self.assertEqual(self.in_new(kinds=("lxc", "qemu"), storage=storage), [])
+        self.assertEqual(self.in_new(kinds=("lxc", "qemu"), own=False), [])
+        given = {"kinds": ("lxc", "qemu"), "new": [*self.NEW, "VM.Console"], "own": False}
+        found = self.in_new("VM.PowerMgmt", **given)
+        self.assertEqual(how(found), [f"stop it, {want.format('')}"])
+        self.assertEqual(found[0]["only"], "if one of the CD images starts Linux")
+        self.assertEqual(self.in_new(**given, **{"/nodes/one/storage/cds/content?iso": []}), [])
+        # The right to change the disks of this guest is enough, but not that on others.
+        found = self.in_new("VM.Config.Disk", storage=[AUDIT], kinds=("lxc", "qemu"))
+        self.assertEqual(found[0]["needs"][:2],
+                         ["VM.Config.Disk", "Datastore.Audit on /storage/disks"])
+        # A copy of the disk
+        config = {"scsi0": "other:vm-100-disk-0", "scsi1": "disks:vm-101-disk-1"}
+        found = self.in_new(storage=SPACE, config=config,
+                            rights={"/vms/101": ["VM.Audit", "VM.Clone"]})
+        self.assertEqual(how(found), ["copy its disk scsi1 to a new guest and open it there"])
+        self.assertTrue(found[0]["reads"])
+
+    def test_a_disk_from_which_nothing_starts(self):
+        """A system of its own can open one that is not the first, or that no guest uses."""
+        want = "attach its disk{} to a new guest and open it there"
+        config = {"scsi0": "other:vm-100-disk-0", "scsi1": "disks:vm-100-disk-1"}
+        found = self.in_new("VM.PowerMgmt", config=config, status="stopped")
+        self.assertEqual(how(found), [want.format(" scsi1")])
+        left = [{"volid": "disks:vm-300-disk-0", "vmid": 300, "content": "rootdir"}]
+        rights = {"/storage/disks": WHOLE_STORAGE, "/storage/cds": [
+            AUDIT, "Datastore.AllocateTemplate"]}
+        report = self.examine(rights, new=self.NEW, more=[self.ISO],
+                              **{"/cluster/resources": [], self.LISTED: left})
+        self.assertEqual([entry["id"] for entry in report["guests"]], [300])
+        found = report["guests"][0]["ways"]
+        self.assertEqual(how(found), [f"stop it, {want.format('')}"])  # it may do that on 300 too
+        self.assertNotIn("only", found[0])
+
+    def test_open_it_in_a_copy_of_another_guest(self):
+        """A template with an agent is as good as a CD."""
+        template = {**guest(101, status="stopped"), "template": 1}
+        new = ["VM.Allocate", "VM.Config.Disk", "VM.PowerMgmt", AGENT_RIGHT]
+        config = {"scsi0": "images:base-101-disk-0", "agent": 1, "ostype": "l26"}
+        images = {**DISKS, "storage": "images"}
+        given = {
+            "kinds": ("lxc", "qemu"), "new": new, "more": [images],
+            "/cluster/resources": [guest(100, "lxc", status="stopped"), template],
+            "/nodes/one/qemu/101/config": config,
+        }
+        rights = {"/vms/101": ["VM.Audit", "VM.Clone"], "/storage/images": SPACE}
+        found = self.in_new("VM.PowerMgmt", rights=rights, **given)
+        self.assertEqual(found, [{
+            "how": "attach its disk to a clone of guest 101 and open it there", "needs": [
+                "VM.PowerMgmt", "Datastore.Allocate on /storage/disks", "VM.Clone",
+                "Datastore.AllocateSpace on /storage/images",
+                f"VM.Allocate, VM.PowerMgmt, {AGENT_RIGHT}, VM.Config.Disk on a clone of guest 101",
+            ], "only": "if the agent runs in the guest and allows it"}])
+        for missing in new:
+            given["new"] = [right for right in new if right != missing]
+            self.assertEqual(self.in_new("VM.PowerMgmt", rights=rights, **given), [], missing)
+        given["new"] = new
+        for path, mine in (("/vms/101", ["VM.Audit"]), ("/storage/images", [AUDIT])):
+            less = {**rights, path: mine}
+            self.assertEqual(self.in_new("VM.PowerMgmt", rights=less, **given), [], path)
+
+    def test_the_version_of_the_node_is_unknown(self):
+        """It says which version it takes for every guest, not only for the first one."""
+        files = {"storage": "files", "type": "dir", "content": "vztmpl", "shared": 0}
+        disk = {"rootfs": "disks:subvol-100-disk-0", "unprivileged": 0}
+        report = self.examine(
+            {"/vms/100": ["VM.Audit"], "/vms/101": ["VM.Audit"], "/storage/disks": [
+                *WHOLE_STORAGE, *SPACE], "/storage/files": [AUDIT, "Datastore.AllocateTemplate"]},
+            new=["VM.Allocate", "VM.Config.Disk", "VM.PowerMgmt"], more=[files], config=disk,
+            kinds=("lxc", "lxc"), store={"type": "zfspool", "content": "rootdir"}, **{
+                "/nodes/one/lxc/101/config": {**disk, "rootfs": "disks:subvol-101-disk-0"},
+                "/nodes": [{"node": "one"}, {"node": "two"}], "/nodes/one/version":
+                quenvelt.Refused(500, "broken")})
+        for entry in report["guests"]:
+            self.assertEqual([(step["how"], step["only"]) for step in entry["ways"]], [
+                ("attach its disk to a new container with idmap=passthrough and open it there",
+                 "if node one runs Proxmox VE 9 and with pve-container 6.1.6 or later"),
+                ("attach its disk to a new privileged container and open it there",
+                 "if node one runs Proxmox VE 8")])
+
+    def test_where_the_new_guest_is(self):
+        """In a pool, with a number of its own, or with a condition for one of these."""
+        kinds, name = ("lxc", "qemu"), "attach its disk read-only to {} and open it there"
+        found = self.in_new(kinds=kinds, new=(), rights={"/pool/lab": self.NEW}, **{
+            "/pools": [{"poolid": "lab"}]})
+        self.assertEqual(how(found), [name.format("a new guest in the pool lab")])
+        self.assertTrue(found[0]["needs"][-1].endswith(" on a new guest in the pool lab"))
+        found = self.in_new(kinds=kinds, new=(), rights={"/vms/900": self.NEW},
+                            **{"/cluster/nextid": "900"})
+        self.assertEqual(how(found), [name.format("the new guest 900")])
+        # On another node, only a shared storage has the disk.
+        for shared in (0, 1):
+            store = {**DISKS, "shared": shared}
+            found = self.in_new(kinds=kinds, **{
+                "/nodes": [{"node": "one"}, {"node": "two"}], "/nodes/one/storage": [store],
+                "/nodes/two/storage": [store, self.ISO], "/nodes/two/network": [],
+                "/nodes/two/storage/cds/content?iso": []})
+            self.assertEqual(how(found), [name.format("a new guest")] * shared)
+
+    def test_open_it_in_a_new_container(self):
+        """No virtual machine can open a folder in a storage such as ZFS."""
+        folder = {"rootfs": "disks:subvol-100-disk-0,size=8G", "unprivileged": 1}
+        files = {"storage": "files", "type": "dir", "content": "vztmpl", "shared": 0}
+        listed = "/nodes/one/storage/files/content?vztmpl"
+        new = ["VM.Allocate", "VM.Config.Disk", "VM.PowerMgmt"]
+        there = {listed: [{"volid": "files:vztmpl/debian-13-standard_13.1-2_amd64.tar.zst"}]}
+
+        def ask(*mine, new=new, brings=True, space=(*WHOLE_STORAGE, *SPACE), config=(), **more):
+            rights = {"/storage/files": [AUDIT, *(["Datastore.AllocateTemplate"] * brings)],
+                      **more.pop("rights", {})}
+            return self.in_new(*mine, kinds=("lxc", "qemu"), new=new, more=[files], rights=rights,
+                               storage=space, store={"type": "zfspool", "content": "rootdir"},
+                               config={**folder, **dict(config)}, **more)
+
+        want = "attach its disk to a new container{} and open it there"
+        found = ask()
+        self.assertEqual(found, [{"how": want.format(""), "needs": [
+            "Datastore.Allocate on /storage/disks", "Datastore.AllocateTemplate on /storage/files",
+            "Datastore.Audit on /storage/files", "Datastore.AllocateSpace on /storage/disks",
+            f"{', '.join(new)} on a new container"]}])
+        for missing in new:
+            self.assertEqual(ask(new=[right for right in new if right != missing]), [], missing)
+        self.assertEqual(ask(space=WHOLE_STORAGE), [])
+        # With the template of somebody else, it logs in on the console.
+        console = [*new, "VM.Console"]
+        self.assertEqual(ask(new=new, brings=False, **there), [])
+        found = ask(new=console, brings=False, **there)
+        self.assertEqual(how(found), [want.format("")])
+        self.assertNotIn("only", found[0])
+        for items in ([], [{"volid": "files:vztmpl/app.tar"}]):  # an image without a password
+            self.assertEqual(ask(new=console, brings=False, **{listed: items}), [])
+        report = self.examine(
+            {"/vms/100": ["VM.Audit"], "/storage/files": [AUDIT],
+             "/storage/disks": [*WHOLE_STORAGE, *SPACE]}, new=console, more=[files],
+            kinds=("lxc", "qemu"), config=folder, **{listed: quenvelt.NoAnswer("timed out")})
+        self.assertIn("the container templates in storage files are missing here. It was not read "
+                      "on one: timed out", report["notes"])
+        # One node is enough to list a shared storage, but the first one may not answer.
+        two = {"/nodes": [{"node": "one"}, {"node": "two"}], "/nodes/two/network": [],
+               "/nodes/two/storage": [{**files, "shared": 1}],
+               "/nodes/one/storage": [{**DISKS, "content": "rootdir"}, {**files, "shared": 1}]}
+        other = listed.replace("one", "two")
+        for error in (quenvelt.NoAnswer("timed out"), quenvelt.Refused(500, "broken")):
+            found = ask(new=console, brings=False, **two, **{listed: error, other: there[listed]})
+            self.assertEqual(how(found), [want.format("")])
+            self.assertEqual(ask(new=console, brings=False, **two, **{listed: error, other: []}),
+                             [])
+        # Root in a new container is no root for the files of a privileged one.
+        config = {"unprivileged": 0}
+        self.assertEqual(how(ask(config=config)), [want.format(" with idmap=passthrough")])
+        found = ask(config=config, version="9.1.3")
+        self.assertEqual(found[0]["only"], "with pve-container 6.1.6 or later")
+        found = ask(config=config, version="9.1.3", rights={"/": ["Sys.Modify"]})
+        self.assertEqual(how(found),
+                         ["attach its disk to a new privileged container and open it there"])
+        self.assertIn("Sys.Modify on /", found[0]["needs"])
+        self.assertNotIn("only", found[0])
+        # Version 8 lets everybody make a privileged one.
+        found = ask(config=config, version="8.4.1")
+        self.assertEqual(how(found),
+                         ["attach its disk to a new privileged container and open it there"])
+        self.assertNotIn("only", found[0])
 
     def test_where_the_disk_is(self):
         nodes = [{"node": "one"}, {"node": "two"}]
@@ -5603,8 +5895,10 @@ class Disks(unittest.TestCase):
             config = {"rootfs": volume} if volume else {}
             found = self.ways(status="stopped", kinds=kinds, config=config)
             self.assertEqual(len(found), count, (kinds, volume))
-        found = self.ways(kinds=("lxc", "lxc"), store={"type": "zfspool"})
-        self.assertIn("once somebody stops it", found[0]["only"])
+        found = self.ways(kinds=("lxc", "lxc"), store={"type": "zfspool"},
+                          config={"rootfs": "disks:subvol-100-disk-0"})
+        self.assertEqual(how(found), ["attach its disk to guest 101 and open it there"])
+        self.assertNotIn("only", found[0])
 
     def test_start_it_as_a_new_guest(self):
         new = ["VM.Allocate", "VM.Config.Disk", "VM.PowerMgmt", "VM.Console"]
@@ -5839,8 +6133,8 @@ class Disks(unittest.TestCase):
         self.assertEqual(how(report["guests"][1]["ways"]),
                          ["attach its disk read-only to guest 101 and open it there"])
         self.assertTrue(report["guests"][1]["ways"][0]["reads"])
-        # A container cannot do that while another guest uses it, and nobody says if one does.
-        found = self.examine(rights, kinds=("qemu", "lxc"), store={"type": "nfs"},
+        # A container cannot do that while another node uses it, and nobody says if one does.
+        found = self.examine(rights, kinds=("qemu", "lxc"), store={"type": "nfs", "shared": 1},
                              **{"/cluster/resources": [guest(101, "lxc")], self.LISTED: [
                                  {**listed[0], "content": "rootdir"}]})["guests"][1]["ways"]
         self.assertIn("once it is off", found[0]["only"])
@@ -5955,8 +6249,8 @@ class Disks(unittest.TestCase):
         # A container
         found = self.ways(kinds=("lxc", "lxc"), config=given["config"])
         self.assertEqual(how(found), [want.format(""), want.format(" unused0")])
-        self.assertIn("once somebody stops it", found[0]["only"])
-        self.assertNotIn("once somebody stops it", found[1]["only"])
+        self.assertNotIn("reads", found[0])
+        self.assertTrue(found[1]["reads"])
         # Without rights on it
         for storage in ((), [AUDIT], SPACE):
             self.assertEqual(self.ways(storage=storage, **given), [])
@@ -6232,8 +6526,12 @@ class Disks(unittest.TestCase):
     def test_the_best_of_the_other_guests(self):
         """A disk that a container cannot wait for can still go into a virtual machine."""
         config = {"agent": 1, "scsi0": "disks:vm-102-disk-0"}
-        more = {"/cluster/resources": [guest(100, "lxc"), guest(101, "lxc"), guest(102)],
-                "/nodes/one/qemu/102/config": config}
+        store = {**DISKS, "type": "nfs", "shared": 1}
+        more = {"/cluster/resources": [guest(100, "lxc"), guest(101, "lxc", node="two"),
+                                       guest(102)],
+                "/nodes/one/qemu/102/config": config, "/nodes/two/lxc/101/config": {},
+                "/nodes": [{"node": "one"}, {"node": "two"}], "/nodes/two/network": [],
+                "/nodes/one/storage": [store], "/nodes/two/storage": [store]}
         disk = "VM.Config.Disk"
         rights = {"/vms/102": ["VM.Audit", disk, AGENT_RIGHT]}
         found = self.ways(kinds=("lxc", "lxc"), rights=rights, **more)
