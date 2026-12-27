@@ -734,6 +734,7 @@ def deleted_guest():
     same("deleted guest: agent answers", agent_up(904), True)
     same("deleted guest: is root in it", "uid=0(root)" in run_in(c, 904), True)
     node("qm stop 904; qm destroy 904")
+    role("BackupOnly", "VM.Audit VM.Backup")
     me = user("automat2", ("/vms/300", "BackupOnly"), ("/vms/301", "BackupOnly"), ("/storage", "PVEDatastoreUser"))
     r = look(*me)
     same("deleted guest 2: only the one with a backup", [(g["id"], g["status"]) for g in r["guests"]], [(300, "deleted")])
@@ -966,9 +967,14 @@ def hidden_things():
     r, c = look(*me), Client(*me)
     same("storage not listed: said", "Datastore.Allocate on /storage/nightly" in str(r["notes"]), True)
     same("storage not listed: refused", c("GET", "/nodes/pve/storage/nightly/content")[0], 403)
-    before = node("pvesm list nightly --vmid 101").count("vzdump")
+    def kept():
+        """Without the protected ones, which stay."""
+        files = Client(*ROOT)("GET", "/nodes/pve/storage/nightly/content", content="backup", vmid=101)[1]
+        return sum(not f.get("protected") for f in files)
+
+    before = kept()
     same("storage not listed: prunes", c.task("DELETE", "/nodes/pve/storage/nightly/prunebackups", prune_backups="keep-last=1"), "OK")
-    same("storage not listed: the older ones are gone", (before > 1, node("pvesm list nightly --vmid 101").count("vzdump")), (True, 1))
+    same("storage not listed: the older ones are gone", (before > 1, kept()), (True, 1))
 
     if NINE:
         role("ScreenOnly", "VM.Console")
@@ -1318,7 +1324,9 @@ def what_a_restore_deletes():
     same("restore deletes: is root", open_copy("restore deletes", c, 904, "new-password-904"), True)
     same("restore deletes: the data is gone", "precious" in node("pct exec 904 -- cat /data/file", check=False), False)
 
-    node("pct set 904 --ostype unmanaged --delete net0")
+    # In a container that runs, the change would wait for the next start.
+    node("pct stop 904; pct set 904 --ostype unmanaged; pct set 904 --delete net0 2>/dev/null; pct start 904")
+    settle()
     same("unmanaged: not claimed", ways(look(*me), 904), [])
     same("unmanaged: backup", c.task("POST", "/nodes/pve/vzdump", vmid=904, storage="nightly", mode="stop"), "OK")
     c.task("POST", "/nodes/pve/lxc/904/status/stop")
@@ -1371,7 +1379,16 @@ def clone_needs_more():
     ):
         node(f"qm set 101 {setting}")
         free = what == "card" and NINE
-        same(f"clone, {what}: claimed", ways(look(*me), 101), want if free else [])
+        # 101 is off, so on version 8 its backup can go into the pool of the account.
+        into = [] if NINE or what == "card" else ["restore its backup over itself in the pool farm and open that"]
+        same(f"clone, {what}: claimed", ways(look(*me), 101), want if free else into)
+        if into:
+            node("vzdump 101 --storage nightly --compress zstd --mode stop")
+            old = {"archive": newest_backup(Client(*ROOT), 101), "force": 1, "storage": "disks", "pool": "farm"}
+            same(f"clone, {what}: restores it into the pool", c.task("POST", "/nodes/pve/qemu", vmid=101, **old), "OK")
+            same(f"clone, {what}: has a console now", c("POST", "/nodes/pve/qemu/101/status/start")[0], 200)
+            node("sleep 5; qm stop 101; pvesh set /pools --poolid farm --vms 101 --delete 1", check=False)
+            settle()
         if not free:
             same(f"clone, {what}: refused", c.task("POST", "/nodes/pve/qemu/101/clone", **given) == "OK", False)
             node(f"pveum acl modify {path} --propagate 0 --users clerk4@pve --roles {right}")
@@ -1624,7 +1641,7 @@ def odd_names():
     for code in ("utf-8", "latin-1"):
         c.head = {"Cookie": "PVEAuthCookie=" + urllib.parse.quote(ticket, safe="", encoding=code)}
         works["password", code] = c("GET", "/version")[0]
-    t = token(me[0], "x", 0)
+    t = token(me[0], "part", 0)
     for code in ("utf-8", "latin-1"):
         name = urllib.parse.quote(t[0], safe="@!", encoding=code)
         c.head = {"Authorization": f"PVEAPIToken={name}={t[1]}"}
