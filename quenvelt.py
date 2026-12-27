@@ -43,6 +43,7 @@ AGENT_DOES = (
     ("read any file", {"file-open", "file-read"}),
 )
 PATIENCE = 60  # seconds that it waits in total for guest agents
+PAUSE = 3  # seconds until it asks again if the server goes away after an answer
 # The package that brought a rule, and the first release of Proxmox VE that needs this version.
 Rule = collections.namedtuple("Rule", "package version release")
 OPENID_GROUPS = Rule("libpve-access-control", "8.2.1", (8, 4))
@@ -359,6 +360,7 @@ class Api:
             self.context.verify_mode = ssl.CERT_NONE
         self.headers = {}
         self.connection = None
+        self.answered = False  # did the last question get an answer?
 
     def _no_answer(self, error):
         reason = str(error) or type(error).__name__
@@ -387,7 +389,7 @@ class Api:
         else:
             body = query
             headers["Content-Type"] = "application/x-www-form-urlencoded"
-        for attempt in (1, 2):
+        for attempt in (1, 2, 3):
             fresh = self.connection is None
             try:
                 if fresh:
@@ -398,6 +400,7 @@ class Api:
                 self.connection.request(method, url, body, headers)
                 answer = self.connection.getresponse()
                 text = answer.read()
+                self.answered = True
                 break
             except ssl.SSLCertVerificationError as error:
                 found = self._fingerprint()
@@ -412,15 +415,24 @@ class Api:
                 self.connection.close()
                 self.connection = None
                 # The server closes idle connections, so an old one gets a second try.
+                # After an update, the web server of the node starts again while this runs.
                 # Before Python 3.10, a timeout of the socket is not a TimeoutError.
-                if fresh or attempt == 2 or isinstance(error, (TimeoutError, socket.timeout)):
+                late = isinstance(error, (TimeoutError, socket.timeout))
+                again = self.answered and method == "GET" if fresh else attempt == 1
+                if late or attempt == 3 or not again:
+                    self.answered = False
                     raise self._no_answer(error) from None
+                if fresh:
+                    time.sleep(PAUSE)
         if answer.status != 200:
             raise Refused(answer.status, answer.reason, text.decode("utf-8", "replace"), path)
         try:
             data = json.loads(text)["data"]
         except (ValueError, KeyError, TypeError, RecursionError):
             data = None
+        else:
+            if data is None and method == "GET":
+                raise NoAnswer(f"{self.host} port {self.port} sent an empty answer for {path}")
         if data is None:
             asked = f" when asked for {path}" if method == "GET" else ""
             raise Failure(f"{self.host} port {self.port} did not answer like Proxmox VE{asked}")
@@ -997,6 +1009,12 @@ def doubt(guest, what):
     """Note for the report what could not be looked at, so that ways may be missing."""
     if what not in guest.setdefault("unknown", []):
         guest["unknown"].append(what)
+
+
+def not_read(more, storage):
+    """What the report says about so many older backups of a guest in this storage."""
+    what = f"{more} older backups of it" if more > 1 else "an older backup of it"
+    return f"{what} in storage {storage} {'were' if more > 1 else 'was'} not read"
 
 
 def quote(text):
@@ -3518,10 +3536,7 @@ class Guests:
             only = only if config is None else also(only, SAME)
             yield source._replace(nodes=unread, only=only), config, guest.get("template")
         if len(items) > read:
-            more = len(items) - read
-            what = f"{more} older backups of it" if more > 1 else "an older backup of it"
-            verb = "were" if more > 1 else "was"
-            doubt(guest, f"{what} in storage {source.storage} {verb} not read")
+            doubt(guest, not_read(len(items) - read, source.storage))
 
     def copies_once(self, guest, candidate, targets, places, replace, every):
         """What copies returns. Every pool that the guest could move into asks for the same."""
@@ -4350,8 +4365,13 @@ class Guests:
         """The settings in the newest backup of a guest that can be read, or None."""
         found = []
         for name, storage in sorted(self.storages.items()):
-            for item in self.backups_of(guest, storage)[: OLDER + 1]:
-                saved = self.settings_in(name, item, False)
+            items = self.backups_of(guest, storage)
+            for older, item in enumerate(items[: OLDER + 1]):
+                known = (item["node"], item["volid"]) in self.read
+                if older and not known and self.older >= OLDER_IN_ALL:
+                    doubt(guest, not_read(len(items) - older, name))
+                    break
+                saved = self.settings_in(name, item, older > 0)
                 if saved is not None:
                     found.append((int(item.get("ctime") or 0), saved))
                     break

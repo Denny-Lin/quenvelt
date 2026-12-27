@@ -5233,6 +5233,15 @@ class Versions(unittest.TestCase):
         self.assertEqual(fake("9.3.1", "9.3.1").examine()["full_control"], [])
         self.assertNotIn("only", fake("8.4.10", "8.4.10").examine()["full_control"][0])
 
+    def test_a_pool_that_denies_a_token(self):
+        """NoAccess can be for the token itself. One without limits only has that of its user."""
+        acl = [entry("bob@pve", "PVEAuditor"), entry("bob@pve!own", "NoAccess", "/pool/p"),
+               entry("bob@pve!all", "NoAccess", "/pool/p"), entry("bob@pve", "NoAccess", "/pool/q")]
+        limits = {"bob@pve!own": True, "bob@pve!all": False}
+        world = quenvelt.World(acl, Cluster.BUILT_IN, {}, limits)
+        for name, want in (("bob@pve", "q"), ("bob@pve!own", "pq"), ("bob@pve!all", "q")):
+            self.assertEqual([pool for pool in "pq" if world.is_denied(name, pool)], list(want))
+
     def test_a_server_that_does_not_say_its_version(self):
         report = quenvelt.examine(Fake({}, answers={"/version": {}}), "bob@pve")
         self.assertEqual(report["version"], "unknown")
@@ -6546,6 +6555,22 @@ class OlderBackups(unittest.TestCase):
                 missing = sum(int(text.split()[0].replace("an", "1"))
                               for entry in found for text in entry["unknown"])
                 self.assertEqual(missing, max(0, 2 * (8 - easy) - 3), want)
+
+    def test_backups_that_cannot_be_read_count_too(self):
+        """These guests are gone, so it looks for the newest backup that it can read."""
+        listed = [backup(n, day) for n in (201, 202, 203) for day in (1, 2, 3)]
+        newest = {backup(n, 3)["volid"] for n in (201, 202, 203)}
+        broken = quenvelt.Refused(500, "it is broken")
+        for limit, older in ((0, 0), (1, 1), (4, 4), (99, 6)):
+            with mock.patch.object(quenvelt, "OLDER_IN_ALL", limit):
+                found = self.examine({self.LISTED: listed}, dict.fromkeys(
+                    (item["volid"] for item in listed), broken))
+            names = [name for _, name in self.read]
+            self.assertLessEqual(newest, set(names))
+            self.assertEqual(len(set(names) - newest), older)
+            self.assertEqual(len(names), len(set(names)))
+            told = str([entry["unknown"] for entry in found])
+            self.assertEqual("not read" in told, limit < 6, told)
 
     def test_a_number_that_had_another_kind_of_guest(self):
         former = {**backup(100, 1), "subtype": "lxc", "volid": "bk:backup/vzdump-lxc-100-x.tar"}
@@ -10379,6 +10404,38 @@ class Login(unittest.TestCase):
             with mock.patch.object(old, "getresponse", side_effect=error):
                 self.api.get("/version")
             self.assertIsNot(self.api.connection, old)
+
+    def test_a_server_that_starts_again(self):
+        """It waits for it a moment, but not at the start and not a second time."""
+        self.api.login("bob@pve", "x", None)
+        gone = ConnectionRefusedError("refused")
+        real = http.client.HTTPConnection.connect
+        for fails, waits in ((0, 0), (1, 1), (2, 2)):
+            self.api.connection = None
+            left = [gone] * fails
+
+            def connect(connection, left=left):
+                if left:
+                    raise left.pop()
+                real(connection)
+
+            with mock.patch.object(http.client.HTTPConnection, "connect", connect):
+                with mock.patch.object(quenvelt.time, "sleep") as sleep:
+                    self.assertEqual(self.api.get("/version"), {})
+            self.assertEqual(sleep.call_args_list, [mock.call(quenvelt.PAUSE)] * waits)
+        self.api.connection = None
+        with mock.patch.object(http.client.HTTPConnection, "connect", side_effect=gone):
+            with mock.patch.object(quenvelt.time, "sleep") as sleep:
+                for _ in range(2):
+                    with self.assertRaisesRegex(quenvelt.NoAnswer, "refused"):
+                        self.api.get("/version")
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_an_empty_answer(self):
+        """This only spoils one question, and not the whole report."""
+        with mock.patch.object(Server, "text", '{"data": null}'):
+            with self.assertRaisesRegex(quenvelt.NoAnswer, "an empty answer for /version"):
+                self.api.get("/version")
 
     def test_a_server_that_does_not_answer(self):
         for error in (TimeoutError, quenvelt.socket.timeout):  # the same since Python 3.10
