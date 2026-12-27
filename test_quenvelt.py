@@ -482,6 +482,8 @@ class FullControl(unittest.TestCase):
         removes = ("remove the second factor of ann@pve and set a new password for this user, "
                    "who can do everything")
         strict = [{"realm": "pve", "type": "pve", "tfa": "oath"}]
+        adds = ("add a second factor to ann@pve and set a new password for this user, "
+                "who can do everything")
 
         def found(factors=None, realms=None, broken=None):
             answers = {"/access/users": [{"userid": "ann@pve"}, {"userid": "bob@pve"}],
@@ -504,9 +506,31 @@ class FullControl(unittest.TestCase):
         self.assertIn((fine, "if this user has no second factor"),
                       found(broken=quenvelt.Refused(500, "broken")))
         self.assertIn((removes, None), found([{"id": "x", "type": "totp"}]))
-        self.assertIn(
-            (fine, "if it gets past the second factor that the realm pve asks for"),
-            found(realms=strict))
+        # One that is switched off does not count.
+        on, off = {"id": "x", "enable": True}, {"id": "y", "enable": False}
+        for factors in ([off], [{"id": "y", "enable": 0}, off]):
+            self.assertIn((fine, None), found(factors))
+        for factors in ([on], [off, on], [off, {"id": "recovery", "type": "recovery"}]):
+            self.assertIn((removes, None), found(factors))
+        # If the realm asks for one, this account can give the user one that it knows.
+        self.assertIn((adds, None), found([], strict))
+        self.assertIn((adds, None), found([off], strict))
+        self.assertIn((removes.replace("remove", "replace"), None), found([on], strict))
+        self.assertIn((adds, "if this user has no second factor"),
+                      found(None, strict, quenvelt.Refused(500, "broken")))
+
+    def test_a_new_user_with_a_second_factor(self):
+        """The realm may ask for one, and whoever creates a user can give it one."""
+        acl = [entry("bob@pve", "PVEAuditor", "/access"), entry("admins", "Administrator"),
+               entry("bob@pve", "PVEUserAdmin", "/access/groups/admins"),
+               entry("bob@pve", "PVEUserAdmin", "/access/realm/pve")]
+        for tfa, words in ({}, ""), ({"tfa": "yubico"}, "with a second factor "):
+            for more in ([], [entry("bob@pve", "PVEAuditor")]):
+                fake = Cluster("bob@pve", [*acl, *more], groups={"admins": set()}, **{
+                    "/access/users": [{"userid": "bob@pve"}],
+                    "/access/domains": [{"realm": "pve", "type": "pve", **tfa}]})
+                self.assertIn(f'create a new user {words}in the group "admins", which can do '
+                              "everything", how(fake.examine()["full_control"]))
 
     def test_join_a_group_or_set_a_password(self):
         want = [
@@ -1542,14 +1566,72 @@ class Guests(unittest.TestCase):
         paths = {bridge: use}
         self.assertIsNone(self.network("bridge=vmbr0,trunks=2-4094", paths))  # not propagated
         given = {"inherited": {bridge: use}}
-        found = self.network("bridge=vmbr0,trunks=2-4094", paths, **given)
-        self.assertEqual(found, [f"SDN.Use on {bridge}/1;2-4094"])
-        # The server does not list a VLAN on which it has no right, so it asks for each of a few.
-        given["paths"] = {f"{bridge}/7": []}
-        for trunks, want in (("6-8", None), ("8-10", [f"SDN.Use on {bridge}/1;8-10"])):
-            found = self.network(f"bridge=vmbr0,trunks={trunks}", {bridge: use, **given["paths"]},
-                                 inherited={bridge: use})
-            self.assertEqual(found, want)
+        unsure = "if no permission takes the right to one of these VLANs of vmbr0 away"
+        # The server does not list a VLAN on which it has no right, so it asks for each of them.
+        paths[f"{bridge}/7"] = []
+        for trunks, want in (("6-8", None), ("8-10", "1;8-10"), ("2-60", None), ("2-500", None),
+                             ("8-60", "1;8-60"), ("8-500", "1;8-500")):
+            found = self.network(f"bridge=vmbr0,trunks={trunks}", paths, **given)
+            self.assertEqual(found, want and [f"SDN.Use on {bridge}/{want}"], trunks)
+        found = self.network("bridge=vmbr0,trunks=2-4094", paths, **given)  # but not for all
+        self.assertEqual(found, [f"SDN.Use on {bridge}/1;2-4094", unsure])
+        paths[f"{bridge}/7"] = ["SDN.Audit"]  # the server lists this one
+        self.assertIsNone(self.network("bridge=vmbr0,trunks=2-4094", paths, **given))
+
+    def test_many_vlans(self):
+        """Whoever sees all permissions does not have to ask for every VLAN."""
+        net = "/sdn/zones/localnetwork/vmbr0"
+        roles = {"Clone": ["VM.Audit", "VM.Clone"], "New": self.NEW, "Disks": SPACE,
+                 "Use": ["SDN.Use"], "Sees": ["Sys.Audit"], "Members": ["User.Modify"]}
+        acl = [("New", "/vms"), ("Clone", "/vms/100"), ("Disks", "/storage/disks"),
+               ("Sees", "/access")]
+        config = {"cmode": "shell", "net0": "name=eth0,bridge=vmbr0,tag=1,trunks=2-4094"}
+
+        def only(*more, groups=None, pools=None, own=(("Use", net),)):
+            """The conditions of the ways to clone it, and how many VLANs it has asked for."""
+            fake = Cluster(
+                "bob@pve", [*(entry("bob@pve", role, path) for role, path in (*acl, *own)), *more],
+                roles, groups, pools, **{
+                    "/version": {"version": "9.3.1"}, "/nodes/one/network": self.NETS,
+                    "/nodes/one/storage": [DISKS],
+                    "/cluster/resources": [guest(100, "lxc", status="stopped")],
+                    "/nodes/one/lxc/100/config": config})
+            asked, get = [], fake.get
+
+            def count(url, **params):
+                asked.append(params.get("path", ""))
+                return get(url, **params)
+
+            fake.get = count
+            ways = fake.examine()["guests"][0]["ways"]
+            self.asked = sum(path.startswith(net + "/") for path in asked)
+            return {step["how"].partition("clone")[0]: step.get("only") for step in ways}
+
+        self.assertEqual(only(), {"": None})
+        self.assertLess(self.asked, 5)
+        ops = {"ops": {"bob@pve"}}
+        self.assertEqual(only(entry("bob@pve", "NoAccess", net + "/25")), {})
+        self.assertEqual(only(entry("ops", "NoAccess", net + "/4094"), groups=ops), {})
+        self.assertEqual(only(entry("bob@pve", "Sees", net + "/25")), {})
+        self.assertEqual(only(entry("eve@pve", "NoAccess", net + "/25")), {"": None})
+        self.assertEqual(only(entry("bob@pve", "NoAccess", net + "/4095")), {"": None})
+        # A pool that it does not see could have one of them and take this right away.
+        dark = entry("bob@pve", "NoAccess", "/pool/dark")
+        self.assertEqual(only(dark, pools={"dark": []}), {
+            "": "if no permission takes the right to one of these VLANs of vmbr0 away"})
+        config["net0"] = config["net0"].replace("4094", "60")
+        self.assertEqual(only(dark, pools={"dark": []}), {"": None})  # it asks for all of these
+        self.assertEqual(only(dark, pools={"dark": [net + "/25"]}), {})
+        config["net0"] = config["net0"].replace("60", "4094")
+        # The same after a change. It does not see this bridge now.
+        still = "if the network vmbr0 is still there"
+        joins = entry("bob@pve", "Members", "/access/groups")
+        ops, first = {"ops": set()}, 'add bob@pve to the group "ops" and '
+        gives = entry("ops", "Use", net)
+        self.assertEqual(only(joins, gives, groups=ops, own=()), {first: still})
+        self.assertLess(self.asked, 9)
+        self.assertEqual(only(joins, gives, entry("ops", "NoAccess", net + "/9"), groups=ops,
+                              own=()), {})
 
     def test_kind_of_a_backup(self):
         for want, item in (
@@ -6690,6 +6772,36 @@ class Changes(unittest.TestCase):
                 "if it is not in the pool b and if the agent runs in the guest and allows it"])
             self.assertTrue(how(found)[0].startswith('create a new user in the group "new"'), pool)
 
+    def test_a_pool_that_it_only_sees_after_a_change(self):
+        """The list of pools has those that it may see now, whatever it may do later."""
+        roles = {"Clone": ["VM.Audit", "VM.Clone"], "Joins": ["User.Modify"],
+                 "Fill": ["Pool.Audit", "Pool.Allocate", "VM.Allocate", "VM.Console",
+                          "VM.PowerMgmt", "VM.Config.Options"], "Disks": SPACE,
+                 "Moves": ["VM.Audit", "VM.Allocate"], "Pools": ["Pool.Audit"]}
+        given = {"/nodes/one/storage": [DISKS],
+                 "/cluster/resources": [guest(100, "lxc", status="stopped")],
+                 "/nodes/one/lxc/100/config": {"cmode": "shell"}}
+        acl = [entry("bob@pve", "PVEAuditor", "/access"),
+               entry("bob@pve", "Disks", "/storage/disks"),
+               entry("bob@pve", "Joins", "/access/groups"), entry("ops", "Fill", "/pool/lab")]
+        first = 'add bob@pve to the group "ops" and '
+
+        def ways(*more):
+            found = self.ways(*acl, *more, who=(), groups={"ops": set()}, roles=roles,
+                              pools={"lab": [], "x": []}, **given)
+            return {step["how"]: step.get("only") for step in found}
+
+        found = ways(entry("bob@pve", "Clone", "/vms/100"))
+        self.assertEqual(found, {
+            f"{first}clone it as a new guest in the pool lab and open that": None})
+        # It may be in a pool that it does not see now, also if it sees all pools later.
+        moves = f"{first}move it into the pool lab and open its console, which is a root shell"
+        for more in ([], [entry("ops", "Pools", "/pool")]):
+            self.assertEqual(ways(entry("bob@pve", "Moves", "/vms/100"), *more), {
+                moves: "if it is in no other pool"})
+        self.assertEqual(ways(entry("bob@pve", "Moves", "/vms/100"),
+                              entry("bob@pve", "Pools", "/pool")), {moves: None})
+
     def test_a_number_with_backups_of_both_kinds(self):
         """Each of them is a guest of its own that somebody deleted."""
         saved = [backup(150, 2, subtype="lxc"), backup(150, 1)]
@@ -6799,7 +6911,7 @@ class Changes(unittest.TestCase):
 
     def test_backups_that_need_another_account_first(self):
         """The conditions for this account also count for what it can delete."""
-        factor = "if it gets past the second factor that the realm pve asks for"
+        factor, broken = "if this user has no second factor", quenvelt.Refused(500, "broken")
         sees = [entry("bob@pve", "PVEAuditor", "/access"),
                 entry("bob@pve", "Change", "/access/groups")]
         resets = entry("bob@pve", "Realm", "/access/realm/pve")
@@ -6810,11 +6922,11 @@ class Changes(unittest.TestCase):
         roles = {"Change": ["User.Modify"], "Realm": ["Realm.AllocateUser"],
                  "Backup": ["VM.Backup"], "Store": [*WHOLE_STORAGE, *SPACE]}
 
-        def counts(*acl, tfa="type=oath", number=1, turn=False):
-            realm = {"realm": "pve", "type": "pve", **({"tfa": tfa} if tfa else {})}
+        def counts(*acl, factors=broken, number=1, turn=False):
             fake = Cluster("bob@pve", [*sees, *stores, *acl], roles, {"ops": set()}, **{
                 "/access/users": [{"userid": "bob@pve"}, {"userid": "ann@pve"}],
-                "/access/domains": [realm], "/access/tfa": [], "/nodes/one/storage": [BACKUPS],
+                "/access/domains": [{"realm": "pve", "type": "pve"}],
+                "/access/tfa": factors, "/nodes/one/storage": [BACKUPS],
                 "/nodes/one/storage/bk/content?backup": [
                     backup(100, when) for when in range(1, number + 1)]})
             climb = quenvelt.climb
@@ -6833,7 +6945,7 @@ class Changes(unittest.TestCase):
             "needs": ["User.Modify on /access/groups", "Realm.AllocateUser on /access/realm/pve",
                       "VM.Backup", "Datastore.AllocateSpace on /storage/bk"]}])
         self.assertEqual(counts(ann, resets, number=2), (1, 1))  # it can prune the older one
-        self.assertEqual(counts(ann, resets, tfa=None), (1, 0))
+        self.assertEqual(counts(ann, resets, factors=[]), (1, 0))
         self.assertEqual(counts(ann, resets, own), (1, 0))
         self.assertEqual(counts(ann), (0, 0))
         for turn in (False, True):  # a way without a condition counts first
@@ -6846,15 +6958,15 @@ class Changes(unittest.TestCase):
         acl = [entry("bob@pve", "PVEAuditor", "/access"),
                entry("bob@pve", "PVEUserAdmin", "/access"),
                entry("ann@pve", "PVEVMUser", "/vms")]
-        for tfa, end in (({}, "ann@pve"), ({"tfa": "type=oath"}, "ann@pve (if it gets past the "
-                         "second factor that the realm pve asks for)")):
+        for factors, end in (([], ""), (quenvelt.Refused(500, "broken"),
+                                        " (if this user has no second factor)")):
             fake = Cluster("bob@pve", acl, **{
                 "/access/users": [{"userid": "bob@pve"}, {"userid": "ann@pve"}],
-                "/access/domains": [{"realm": "pve", "type": "pve", **tfa}], "/access/tfa": []})
+                "/access/domains": [{"realm": "pve", "type": "pve"}], "/access/tfa": factors})
             note = [note for note in fake.examine()["notes"] if "may not list now" in note]
             self.assertEqual(note, [
                 "it gets rights on all guests, which it may not list now, if it does this first: "
-                f"set a new password for {end}"])
+                f"set a new password for ann@pve{end}"])
 
     def test_a_hidden_pool_that_takes_rights_away(self):
         """Its own entry on a storage does not count then, and this is no contradiction."""
@@ -6882,7 +6994,8 @@ class Changes(unittest.TestCase):
         sees = entry("bob@pve", "PVEAuditor", "/access")
         ann = entry("ann@corp", "Administrator", "/")
 
-        def full(*acl, kind="ldap", user="bob@pve", factors=(), users=(), **more):
+        def full(*acl, kind="ldap", user="bob@pve", factors=(), users=({"userid": "ann@corp"},),
+                 **more):
             domains = [{"realm": "pve", "type": "pve"}, {"realm": "corp", "type": kind, **more}]
             fake = self.cluster(*acl, who=(), roles=roles, user=user, **{
                 "/access/domains": domains, "/access/tfa": list(factors),
@@ -6910,8 +7023,9 @@ class Changes(unittest.TestCase):
         self.assertEqual(full(entry("ann@corp", "PVEVMUser", "/vms"), sees, realm), [])
         # Members of a group, and a token that does this
         fake = self.cluster(entry("ops", "Administrator"), sees, realm, who=(), roles=roles,
-                            groups={"ops": {"ann@corp"}}, **{"/access/domains": [
-                                {"realm": "corp", "type": "ldap"}]})
+                            groups={"ops": {"ann@corp"}}, **{
+                                "/access/users": [{"userid": "ann@corp"}],
+                                "/access/domains": [{"realm": "corp", "type": "ldap"}]})
         self.assertEqual(how(fake.examine()["full_control"]), [ldap])
         token = [entry("bob@pve!t", "Realms", "/access/realm"),
                  entry("bob@pve!t", "PVEAuditor", "/access")]
@@ -6935,13 +7049,27 @@ class Changes(unittest.TestCase):
         found = full(ann, sees, change, realm, *both, factors=factor, user="bob@pve!t")
         self.assertEqual(how(found), [ldap])  # a token may not remove it
         self.assertEqual(found[0]["only"], "if it gets past the second factor of this user")
+        # One that is switched off does not count.
+        off = [{"userid": "ann@corp", "entries": [{"id": "x", "enable": 0}]}]
+        self.assertEqual(full(ann, sees, realm, factors=off),
+                         [{"how": ldap, "needs": ["Realm.Allocate on /access/realm"]}])
+        self.assertEqual(how(full(ann, sees, realm, factors=off, tfa="oath")), [
+            f"switch off the second factor of the realm corp, {ldap}"])
+        # Proxmox does not ask for one after a login at an OpenID provider.
+        for more in ({}, {"tfa": "oath"}):
+            found = full(ann, sees, realm, factors=factor, kind="openid", **more)
+            self.assertEqual(found, [{"how": want.format("OpenID provider"),
+                                      "needs": ["Realm.Allocate on /access/realm"]}])
         # It does not list the second factors of all users.
-        some = {**sees, "propagate": 0}
-        found = full(ann, some, realm)
-        self.assertEqual(found[0]["only"], "if this user has no second factor")
+        some, unsure = {**sees, "propagate": 0}, "if the account of this user is not switched off"
+        found = full(ann, some, realm, users=())
+        self.assertEqual(found[0]["only"], unsure + " and if this user has no second factor")
+        found = full(ann, some, realm, users=(), kind="openid")
+        self.assertEqual(found[0]["only"], unsure)
         fake = self.cluster(ann, some, realm, entry("bob@pve", "PVEUserAdmin", "/access/groups/x"),
-                            who=(), roles=roles, groups={"x": {"ann@corp"}},
-                            **{"/access/domains": [{"realm": "corp", "type": "ldap"}]})
+                            who=(), roles=roles, groups={"x": {"ann@corp"}}, **{
+                                "/access/users": [{"userid": "bob@pve"}, {"userid": "ann@corp"}],
+                                "/access/domains": [{"realm": "corp", "type": "ldap"}]})
         self.assertEqual([step for step in fake.examine()["full_control"] if "only" in step], [])
         # One that is switched off stays so, unless it may change this user.
         off = [{"userid": "ann@corp", "enable": 0}]
@@ -6949,6 +7077,26 @@ class Changes(unittest.TestCase):
         found = full(ann, sees, change, realm, users=off)
         self.assertIn("switched off, but it can switch it on", found[0]["only"])
         self.assertIn("User.Modify on /access/groups", found[0]["needs"])
+        # What it may see after a change says nothing about the list that it has now.
+        join = [entry("bob@pve", "Joins", "/access/groups/look"),
+                entry("bob@pve", "Joins", "/access/groups/ops")]
+        joined = 'add bob@pve to the group "look" and '
+        for right, words, only in (
+            ("PVEAuditor", ldap, unsure + " and if this user has no second factor"),
+            ("Joins", f"remove any second factor of ann@corp, {ldap}", None),
+        ):
+            fake = self.cluster(
+                ann, some, realm, *join, entry("look", right, "/access/groups"), who=(),
+                roles={**roles, "Joins": ["User.Modify"]},
+                groups={"look": set(), "ops": {"bob@pve"}}, **{
+                    "/access/users": [{"userid": "bob@pve"}], "/access/tfa": [],
+                    "/access/domains": [{"realm": "corp", "type": "ldap"}]})
+            found = {step["how"]: step.get("only") for step in fake.examine()["full_control"]}
+            self.assertEqual(found[ldap], unsure + " and if this user has no second factor")
+            self.assertEqual(found.get(joined + words, only), only)
+            self.assertEqual(joined + words in found, right == "Joins")
+            self.assertEqual("" in map(str, found.values()), False)
+            self.assertEqual(None in found.values(), right == "Joins")
         # Another user of the realm may only have rights on a guest.
         report = self.cluster(entry("ann@corp", "Agent", "/vms/100"), sees, realm,
                               entry("bob@pve", "See", "/vms"), who=(), roles=roles,
@@ -6957,7 +7105,7 @@ class Changes(unittest.TestCase):
         first = ldap.removesuffix(", which gives it every right")
         self.assertEqual(how(report["guests"][0]["ways"]), [f"{first} and {self.RUNS}"])
         # Without the permissions of the others, it cannot say more than that it can log in.
-        self.assertEqual(full(ann, realm), [])
+        self.assertEqual(full(ann, realm, users=()), [])
         self.assertEqual(self.maybe, ["*"])
         self.assertIn("MAYBE", self.text)
         self.assertIn("can log in as these users: some that it may not list", self.text)

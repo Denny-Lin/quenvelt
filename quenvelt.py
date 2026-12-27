@@ -127,11 +127,13 @@ DENYING_POOL = "if {} is in no pool that takes these rights away"
 UNUSED = f"unused-{random.randrange(10**12)}"  # a name that no pool has
 OVER_SSH = "if you can reach it with SSH"
 NO_SECOND_FACTOR = "if this user has no second factor"
+NOT_SWITCHED_OFF = "if the account of this user is not switched off"
 UNSEEN = "its settings could not be read"
 BLIND = "the account may copy or move it, but not read its settings"
 LATER_UNREAD = "changes that wait for the next restart could not be read"
 BACKUP_UNREAD = "a backup of it could not be read"
-MANY_VLANS = 50  # it asks for the rights on each of them if a trunk has no more than this
+SOME_VLANS = 50  # it asks for the rights on each of them if a trunk has no more than this
+MANY_VLANS = 500  # or than this, if it does not see all permissions
 OLDER = 5  # how many older backups of a guest it reads in every storage, to find a better way
 OLDER_IN_ALL = 500  # and how many of all guests
 ENCRYPTED = "if its disk is not encrypted"
@@ -877,32 +879,47 @@ class Passwords:
         realms = api.get("/access/domains")
         self.kinds = {realm["realm"]: realm.get("type") for realm in realms}
         self.strict = {realm["realm"] for realm in realms if realm.get("tfa")}
+        # The second factors are only listed for these, whatever the account may do later.
+        self.listed = {account["userid"] for account in api.get("/access/users", full=1)}
 
     def has_second_factor(self, user):
-        """If the server lists one, None if it does not answer. It lists those of users that the
-        account may change or see.
-        """
+        """If one is switched on. None if the account that asks does not get to know that."""
+        if user not in self.listed:
+            return None
         try:
-            listed = self.api.get("/access/tfa")
+            entries = self.api.get("/access/tfa")
         except Refused:
             return None
-        return any(entry["userid"] == user and entry.get("entries") for entry in listed)
+        return any(
+            is_on(factor.get("enable", 1))
+            for entry in entries
+            if entry["userid"] == user
+            for factor in entry.get("entries") or ()
+        )
 
     def new(self, user, off=None):
         """What to do, and the condition for it. off is the one for a user that is disabled.
 
-        A token cannot do that.
+        A token cannot do that. The privilege for the password is enough to add or remove a
+        second factor.
         """
-        realm = user.rpartition("@")[2]
-        if realm in self.strict:
-            off = also(off, f"if it gets past the second factor that the realm {realm} asks for")
-        # The privilege for the password is enough to remove a second factor.
-        has = self.has_second_factor(user)
+        has, realm = self.has_second_factor(user), user.rpartition("@")[2]
+        change = "replace" if realm in self.strict else "remove"
+        if has is None and user in self.listed:  # so the server has a problem with that list
+            has, off = False, also(off, NO_SECOND_FACTOR)
         if has is None:
-            off = also(off, NO_SECOND_FACTOR)
-        if has:
-            return f"remove the second factor of {user} and set a new password for this user", off
-        return f"set a new password for {user}", off
+            did = f"{change} any second factor of {user}"
+        elif has:
+            did = f"{change} the second factor of {user}"
+        elif realm in self.strict:
+            did = f"add a second factor to {user}"
+        else:
+            return f"set a new password for {user}", off
+        return f"{did} and set a new password for this user", off
+
+    def create(self, realm):
+        """The words for a new user, who may need a second factor. It can come with the user."""
+        return f"create a new user{' with a second factor' if realm in self.strict else ''} in"
 
     def elsewhere(self, rights):
         """The realms whose server the account may change to one of its own, and by which right.
@@ -929,20 +946,26 @@ class Passwords:
                     found.setdefault(realm, set()).add(name)
         return right, found
 
-    def by_server(self, user, sees, removes):
-        """The same as new, for a user of such a realm. sees is if a second factor is listed, and
-        removes if the account may remove it.
+    def by_server(self, user, off, right, removes):
+        """The same as new, for a user of such a realm. right is if the account may change the
+        user, and removes if it may also remove a second factor.
         """
-        realm = user.rpartition("@")[2]
-        has = self.has_second_factor(user)
-        only = None if sees and has is not None else NO_SECOND_FACTOR
+        realm, only = user.rpartition("@")[2], off
+        if not right and user not in self.listed:
+            only = NOT_SWITCHED_OFF
         first = f"send the logins of the realm {realm} to an {self.SERVERS[self.kinds[realm]]}"
-        if has:
-            only = None if removes else "if it gets past the second factor of this user"
-            first = f"remove the second factor of {user}, {first}" if removes else first
+        last = f"{first} of its own and log in as {user}"
+        if self.kinds[realm] == "openid":  # Proxmox never asks for a second factor then
+            return last, only
+        has = self.has_second_factor(user)
+        if has is not False and removes and (has or user not in self.listed):
+            last = f"remove {'the' if has else 'any'} second factor of {user}, {last}"
+        elif has is not False:
+            why = "if it gets past the second factor of this user" if has else NO_SECOND_FACTOR
+            only = also(only, why)
         if realm in self.strict:  # this is a setting of the realm as well
-            first = f"switch off the second factor of the realm {realm}, {first}"
-        return f"{first} of its own and log in as {user}", only
+            last = f"switch off the second factor of the realm {realm}, {last}"
+        return last, only
 
 
 def delegates(path, mine):
@@ -1118,7 +1141,8 @@ def full_control(api, user, rights, version):
             tries.append((f"add {me} to", me, mine | {name}, over(me)))
             tries.append((f"move {me} from its groups to", me, {name}, over(me)))
         if realms:
-            tries.append(("create a new user in", "", {name}, next(iter(realms.values()))))
+            realm, right_there = next(iter(realms.items()))
+            tries.append((passwords.create(realm), "", {name}, right_there))
         for how, account, names, other in tries:
             fill = gain(account, names)
             if fill is None:
@@ -1389,7 +1413,7 @@ class Climb:
             new = f"new-{random.randrange(10**9)}@{realm}"
             for chosen in self.mixes(world, useful):
                 needs = [*(editable[name] for name in chosen), right]
-                did = f"create a new user in {named('group', chosen)}"
+                did = f"{self.passwords.create(realm)} {named('group', chosen)}"
                 after = with_groups(new, chosen)
                 yield self.next(state, did, *needs, world=after, who=new, no_password=False)
 
@@ -1425,19 +1449,16 @@ class Climb:
                     yield self.next(before, did, *needs, only=only, who=name, no_password=False)
 
         outside = self.passwords.elsewhere(rights)
-        sees = "Sys.Audit" in rights.ask(top)  # the second factors of all users
         for name in sorted(self.users.union(*(world.groups[name] for name in self.strong))):
             right, off = over(name), switched_off(self.accounts.get(name, {}))
             realm = name.rpartition("@")[2]
             if realm in outside:
                 removes = right and not state.no_password
-                did, only = self.passwords.by_server(name, sees or right, removes)
+                did, only = self.passwords.by_server(name, off, right, removes)
                 if not off or right:
-                    needs = [outside[realm], *([right] if off or "remove the" in did else [])]
+                    needs = [outside[realm], *([right] if off or "remove " in did else [])]
                     none = self.passwords.kinds[realm] == "openid"  # the provider has it, if any
-                    yield self.next(
-                        state, did, *needs, only=also(off, only), who=name, no_password=none
-                    )
+                    yield self.next(state, did, *needs, only=only, who=name, no_password=none)
 
         right, joins = self.passwords.joins(rights, self.strong)
         for realm, names in sorted(joins.items()) if self.release >= (8, 4) else ():
@@ -2212,10 +2233,11 @@ class Guests:
                              others)]
         pools = {path for path in rights.entries if path.startswith("/pool/")}
         self.old_pools = ()  # those that only a permission names, if nobody could read the list
+        asker = rights.now or rights  # these lists have what it may see now, not after a change
         try:
             listed = {f"/pool/{pool['poolid']}" for pool in api.get("/pools")}
             # The list has every pool that it may see, so an entry for another one is a mistake.
-            pools = listed | {path for path in pools if "Pool.Audit" not in rights.entries[path]}
+            pools = listed | {path for path in pools if "Pool.Audit" not in asker.ask(path)}
         except Refused as error:
             if error.status != 403:
                 self.old_pools = {path[len("/pool/") :] for path in pools}
@@ -2237,10 +2259,12 @@ class Guests:
         for name, mine in self.pools.items():
             add(mine, name, f"the pool {name}", known=self.old_pool(name))
         # What it may do in a pool that it makes, or that the server does not list for it
-        unseen = rights.below("/pool")
-        self.sees_pools = all("Pool.Audit" in mine for mine in [unseen, *self.pools.values()])
+        unseen, sees = rights.below("/pool"), "Pool.Audit" in asker.below("/pool")
+        self.sees_pools = sees and all(
+            "Pool.Audit" in asker.ask(f"/pool/{name}") for name in self.pools
+        )
         self.new_pool = unseen if held(unseen, "Pool.Allocate") else None
-        self.other_pool = None if "Pool.Audit" in unseen else unseen
+        self.other_pool = None if sees else unseen
         if self.new_pool:
             add(unseen, None, "a new pool", "Pool.Allocate")
         elif self.other_pool is not None:
@@ -2412,23 +2436,35 @@ class Guests:
             asks = version.has(NETWORKS_NEED_MORE)
         right, parts, known = None, [], []
         if trunks and asks is not False:
-            right, parts = self.on_trunk(path, f"1;{trunks}")
+            right, parts, *known = self.on_trunk(path, f"1;{trunks}")
         if trunks and not right and not asks:
-            right, parts = self.on_trunk(path, ";".join(filter(None, (tag, trunks))))
-            known = [version.before(NETWORKS_NEED_MORE)] if asks is None else []
+            right, parts, *known = self.on_trunk(path, ";".join(filter(None, (tag, trunks))))
+            known += [version.before(NETWORKS_NEED_MORE)] if asks is None else []
         elif not trunks:
             parts = [f"{path}/{tag}" if tag else path]
             right = held(self.rights.ask(parts[0]), "SDN.Use", parts[0])
         return right, known + [self.rights.unsure(part, f"network {name}") for part in parts]
 
     def on_trunk(self, path, trunks):
-        """The right to use all these VLANs of a network, or None, and the path of each."""
+        """The right to use all these VLANs of a network, or None, the paths that count for that,
+        and a condition.
+
+        The server asks for the right on every VLAN. All those that no permission and no pool
+        names have the same rights.
+        """
+        rights, name, known = self.rights, path.rpartition("/")[2], None
         parts = [f"{path}/{vlan}" for vlan in vlans(trunks)]
-        if len(parts) > MANY_VLANS:  # all but those with an entry of their own are the same
-            each = [self.rights.on(path, part.rpartition("/")[2]) for part in parts]
-        else:
-            each = [self.rights.ask(part) for part in parts]
-        return held(set.intersection(*each), "SDN.Use", f"{path}/{trunks}"), parts
+        few, world, asker = parts, rights.world, rights.now or rights
+        if len(parts) > SOME_VLANS and world and not any(
+            world.is_denied(rights.who, pool) for pool in asker.world.hidden(asker.who)
+        ):
+            few = [part for part in parts if part in world.acl or part in world.pools]
+        elif len(parts) > MANY_VLANS:
+            few = [part for part in parts if part in rights.entries]
+            known = f"if no permission takes the right to one of these VLANs of {name} away"
+        each = [rights.ask(part) for part in few]
+        each += [rights.below(path)] if len(few) < len(parts) else []
+        return held(set.intersection(*each), "SDN.Use", f"{path}/{trunks}"), few, known
 
     def unlisted(self, config, node=None):
         """The condition if a network is in no list of the server.
