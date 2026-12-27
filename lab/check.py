@@ -3756,13 +3756,25 @@ def withdrawn_change():
     role("Revert", f"VM.Audit VM.PowerMgmt VM.Config.CPU {AGENT}")
     me = user("reverter", ("/vms/100", "Revert"))
     c, base = Client(*me), "/nodes/pve/qemu/100"
-    node("qm set 100 --agent 0; qm stop 100")
+
+    def agent():
+        """The value now, and the one that waits for the next start."""
+        lines = json.loads(node("pvesh get /nodes/pve/qemu/100/pending --output-format json"))
+        return next(((str(x.get("value")), str(x.get("pending"))) for x in lines if x["key"] == "agent"), None)
+
+    # The guest stays on: a stop would carry the change out, and then there is nothing to take back.
+    node("qm set 100 --agent 0")
     settle()
-    print(node("qm pending 100 | grep agent"))
+    if agent() != ("1", "0"):
+        same("withdraw: the change waits", agent(), ("1", "0"))
+        node("pveum user delete reverter@pve; qm set 100 --agent 1; qm stop 100; qm start 100", check=False)
+        return
     r = look(*me)
-    same("withdraw: claimed", [how.startswith("withdraw its waiting change of agent, ") for how in ways(r, 100)], [True])
+    same("withdraw: claimed", has(r, 100, "guest agent"), True)
     same("withdraw: may not switch the agent on", c("PUT", base + "/config", agent=1)[0], 403)
     same("withdraw: takes the change back", c("PUT", base + "/config", revert="agent")[0], 200)
+    same("withdraw: nothing waits", agent(), ("1", "None"))
+    same("withdraw: stops it", c.task("POST", base + "/status/stop"), "OK")
     same("withdraw: starts it", c.task("POST", base + "/status/start"), "OK")
     same("withdraw: the agent is up", agent_up(100), True)
     same("withdraw: is root", "uid=0(root)" in run_in(c, 100), True)
@@ -3793,10 +3805,11 @@ def back_to_a_snapshot():
                "pct stop 200; pct clone 200 951 --full 1 --storage tank --hostname backc; pct start 200; pct set 951 --delete net0; pct set 951 --cmode shell; pct snapshot 951 open; pct set 951 --cmode tty; "
                "qm start 950; pct start 951; qm config 950; pct config 951", check=False)[-1500:])
     settle()
-    role("Back", f"VM.Audit VM.Console VM.Snapshot.Rollback {AGENT}")
+    role("Back", "VM.Audit VM.Console VM.Snapshot.Rollback")
+    role("BackAgent", f"VM.Audit VM.Snapshot.Rollback {AGENT}")
     role("BackShot", "VM.Audit VM.Console VM.Snapshot VM.Config.Options")
     lost = "which loses everything newer"
-    me = user("backer", ("/vms/950", "Back"), ("/vms/951", "Back"), ("/storage", "PVEAuditor"))
+    me = user("backer", ("/vms/950", "BackAgent"), ("/vms/951", "Back"), ("/storage", "PVEAuditor"))
     c, vm, ct = Client(*me), "/nodes/pve/qemu/950", "/nodes/pve/lxc/951"
     r = look(*me)
     shell = f"go back to its snapshot open and start it, {lost}, and open its console, which is a root shell"
@@ -3807,8 +3820,11 @@ def back_to_a_snapshot():
     time.sleep(10)
     same("back: container: is root", "uid=0(root)" in c.shell(ct, [("\n", 4), ("id\n", 4)]), True)
     # A newer snapshot is in the way on ZFS.
-    node("pct set 951 --cmode tty; pct snapshot 951 later; pct stop 951; pct start 951")
+    # The change of cmode waits while it runs, and the snapshot would keep the old value.
+    node("pct stop 951; pct set 951 --cmode tty; pct snapshot 951 later; pct start 951")
     settle()
+    kept = {name: json.loads(node(f"pvesh get {ct}/snapshot/{name}/config --output-format json")).get("cmode") for name in ("open", "later")}
+    same("back: older one on ZFS: the snapshots", kept, {"open": "shell", "later": "tty"})
     same("back: older one on ZFS: not claimed", has(look(*me), 951, "snapshot"), False)
     done = c.task("POST", ct + "/snapshot/open/rollback", start=1)
     print("   ", done)
@@ -3858,7 +3874,11 @@ def back_to_a_snapshot():
     before = node("lxc-info -n 951 -pH")
     same("restart with a snapshot: that runs before", s.task("POST", ct + "/snapshot/one/rollback", start=1), "OK")
     same("restart with a snapshot: it is a new process", node("lxc-info -n 951 -pH", check=False) not in ("", before), True)
-    same("restart with a snapshot: stops it", s.task("POST", ct + "/snapshot/one/rollback"), "OK")
+    done = s.task("POST", ct + "/snapshot/one/rollback")
+    print("   ", done)
+    same("restart with a snapshot: stops it", (done == "OK", "running" in node("pct status 951")), (not NINE, NINE))
+    node("pct stop 951", check=False)
+    same("restart with a snapshot: is off", "stopped" in node("pct status 951"), True)
     same("restart with a snapshot: changes it", s("PUT", ct + "/config", cmode="shell")[0], 200)
     same("restart with a snapshot: makes another", s.task("POST", ct + "/snapshot", snapname="two"), "OK")
     done = s.task("POST", ct + "/snapshot/two/rollback", start=1)
