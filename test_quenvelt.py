@@ -6379,6 +6379,34 @@ class Versions(unittest.TestCase):
             self.assertEqual(found(lambda a, b, c: a or b or c),
                              ["if node a and node b and node c run Proxmox VE 8"])
 
+    def test_a_node_that_only_shows_its_packages(self):
+        """They say how old it is, also if the node does not."""
+        mine = ["VM.Audit", "VM.Config.Network", "VM.PowerMgmt"]
+        rights = {"/vms/2": mine, "/nodes/two": ["Sys.Audit"]}
+        more = {"/cluster/resources": [guest(2, node="two")],
+                "/nodes/two/qemu/2/config": {"ide2": "disks:vm-2-cloudinit,media=cdrom"}}
+        older = f"{CLOUD} and with qemu-server older than 9.2.11"
+
+        def conditions(packages):
+            more["/nodes/two/apt/versions"] = packages if isinstance(packages, Exception) else [
+                {"Package": name, "OldVersion": version} for name, version in packages.items()]
+            found = self.examine(rights, "9.3.1", more=more)["guests"][0]["ways"]
+            return [step["only"] for step in found]
+
+        for error in (quenvelt.Refused(500, "x"), quenvelt.Refused(403, "x"), {}):
+            more["/nodes/two/version"] = error
+            for packages, want in (
+                ({"pve-manager": "8.4.21", "qemu-server": "8.4.10"}, [CLOUD]),
+                ({"pve-manager": "9.2.5"}, [older]),
+                ({"pve-manager": "9.2.5", "qemu-server": "9.2.10"}, [CLOUD]),
+                ({"pve-manager": "9.3.1", "qemu-server": "9.2.26"}, []),
+                # The answer always has the first one. But if not, the others count.
+                ({"qemu-server": "9.2.26"}, []), ({"qemu-server": "9.2.10"}, [CLOUD]),
+                (quenvelt.Refused(403, "x"), [f"if node two runs Proxmox VE 9 and {older}",
+                                              f"if node two runs Proxmox VE 8 and {CLOUD}"]),
+            ):
+                self.assertEqual(conditions(packages), want, (error, packages))
+
     def test_many_nodes_that_do_not_say_their_version(self):
         """It tries many of them at once, or this would take too long."""
         names = [f"n{number:03}" for number in range(100)]
@@ -6973,6 +7001,24 @@ class Roots(unittest.TestCase):
         down = {"/mapping/dir": top if down is None else down}
         return self.control({**rights, **more.pop("rights", {})}, down=down, **more)
 
+    def test_a_guest_that_it_only_gets_into_with_its_disk(self):
+        """A better way that takes it to another server does not hide this one."""
+        disk = ["VM.Audit", "VM.Config.Disk", "VM.PowerMgmt"]
+        answers = {"/pools": [], "/cluster/resources": [guest(100), guest(200)],
+                   "/nodes/one/qemu/100/config": {"scsi0": "disks:vm-100-disk-0",
+                                                  "memory": 2048, "hotplug": "disk,memory"},
+                   "/nodes/one/qemu/200/config": {"scsi0": "disks:vm-200-disk-0"}}
+        want = "share a folder of node one, such as /etc, with guest 200, "
+        for more, first in (([], "stop it, attach its disk to guest 100"), (["VM.Migrate"], "mig")):
+            rights = {"/vms/100": [*disk, "VM.Console"], "/vms/200": [*disk, *more],
+                      "/storage/disks": ["Datastore.Allocate"], "/mapping/dir": self.FOLDER}
+            fake = Fake(rights, {"/mapping/dir": self.FOLDER}, answers=answers)
+            report = quenvelt.examine(fake, "bob@pve")
+            ways = report["guests"][1]["ways"]
+            self.assertEqual([step["how"].startswith(first) for step in ways], [True], more)
+            self.assertEqual([step["how"].startswith(want) for step in report["full_control"]],
+                             [True], more)
+
     def test_share_a_folder_of_the_node(self):
         """QEMU opens it as root. So root in the guest can change every file in it."""
         want = ("share a folder of node one, such as /etc, with guest 100, {}start it and change "
@@ -7539,6 +7585,30 @@ class OlderBackups(unittest.TestCase):
         nodes["/nodes/two/storage"] = [shared, DISKS]
         self.examine({self.LISTED: [item]}, {item["volid"]: ""}, stores=[shared], **nodes)
         self.assertEqual(len(self.read), 1)
+
+    def test_another_node_can_read_it(self):
+        """If the first node cannot read a backup in a shared storage, it asks one more."""
+        item, names = backup(100, 1), ("one", "two", "zero")
+        for shared in (1, 0):
+            stores = [{**BACKUPS, "shared": shared}]
+            nodes = {"/nodes": [{"node": name} for name in names]}
+            for name in names:
+                nodes[f"/nodes/{name}/network"] = []
+                nodes[f"/nodes/{name}/storage"] = [*stores, DISKS]
+                nodes[f"/nodes/{name}/storage/bk/content?backup"] = [item] if name == "one" else []
+            for error, asked in ((quenvelt.Refused(500, "broken"), 2), (quenvelt.NoAnswer("x"), 2),
+                                 (quenvelt.Refused(595, "no route"), 2),
+                                 (quenvelt.Refused(403, "no"), 1)):
+                texts = {(name, item["volid"]): "agent: 1\n" for name in names}
+                texts["one", item["volid"]] = error
+                found = self.examine({}, texts, {}, stores=stores, **nodes)[0]
+                good = bool(shared) and asked == 2
+                self.assertEqual(len(self.read), asked if shared else 1, (shared, error))
+                self.assertEqual(len(found["ways"]), int(good), (shared, error))
+                self.assertEqual(found["unknown"] == [], good, (shared, error))
+                texts["two", item["volid"]] = error
+                found = self.examine({}, texts, {}, stores=stores, **nodes)[0]
+                self.assertEqual((len(self.read), found["ways"]), (asked if shared else 1, []))
 
     def test_a_better_one(self):
         """The newest one opens only under two conditions, and an older one under one."""
@@ -9284,6 +9354,12 @@ class Disks(unittest.TestCase):
         # Any right to change settings counts, and one that it needs anyway is best.
         found = ways("VM.Config.CDROM", "VM.Config.Disk", *mine)
         self.assertEqual(found[0]["needs"][:2], ["VM.Allocate", "VM.Config.Disk"])
+        # One of these is enough, and here the way itself takes one.
+        config = {"scsi0": "disks:base-100-disk-0", "ide2": "disks:vm-100-cloudinit,media=cdrom"}
+        found = ways("VM.Allocate", "VM.PowerMgmt", "VM.Config.Cloudinit", "VM.Config.Disk",
+                     config=config)
+        self.assertEqual([step["needs"] for step in found if "cloud-init" in step["how"]],
+                         [["VM.Allocate", "VM.PowerMgmt", "VM.Config.Cloudinit"]])
         # Version 8 asks for another right.
         old = ["VM.Config.Options", "VM.PowerMgmt", "VM.Monitor"]
         found = ways(*old, version="8.4.1")
@@ -9905,6 +9981,115 @@ class Cluster(Fake):
 
     def examine(self):
         return quenvelt.examine(self, self.user)
+
+
+class WholeAnswers(unittest.TestCase):
+    """Whole answers for an account that sees all permissions."""
+
+    ME = "bob@pve"
+
+    def look(self, entries, roles, pools=None, **answers):
+        acl = [entry(self.ME, role, path) for path, role in entries.items()]
+        return Cluster(self.ME, acl, roles, pools=pools, **answers).examine()
+
+    def test_packages_that_fit_together(self):
+        """Newer versions let it restart the guest, but not change its network, and so on."""
+        older, newer = "with a older than {}".format, "with a {} or later".format
+        for some, want in (((older("9.2.1"), older("9.1.10")), older("9.1.10")),
+                           ((newer("6.0.14"), newer("6.1.2")), newer("6.1.2")),
+                           ((newer("1"), older("3"), "if x", newer("2")),
+                            f"{older('3')} and if x and {newer('2')}"),
+                           ((older("9.2.1"), "with b older than 9.1.10"),
+                            f"{older('9.2.1')} and with b older than 9.1.10")):
+            self.assertEqual(quenvelt.also(*some), want)
+        roles = {"Own": ["VM.Audit", "VM.Config.Network", "VM.Snapshot"], "See": [AUDIT]}
+        for version, count in (("9.0.3", 2), ("9.1.4", 2), ("9.2.4", 1)):
+            found = self.look({"/vms/100": "Own", "/storage/disks": "See"}, roles, **{
+                "/version": {"version": version}, "/cluster/resources": [guest(100)],
+                "/nodes/one/storage": [{**DISKS, "type": "lvmthin"}],
+                "/nodes/one/qemu/100/config": {"scsi0": "disks:vm-100-disk-0,size=8G",
+                                               "ide2": "disks:vm-100-cloudinit,media=cdrom"},
+            })["guests"][0]["ways"]
+            self.assertEqual(len(found), count, version)
+            for step in found:
+                self.assertFalse(quenvelt.never(step["only"]), step)
+            if count > 1:
+                self.assertIn("with qemu-server older than 9.1.10", found[1]["only"])
+                self.assertIn("restart it with a snapshot", found[1]["how"])
+
+    def test_many_permissions_that_hold_it_back(self):
+        """It removes only the one that matters, also if there are many."""
+        roles = {"All": ["VM.Audit", AGENT_RIGHT], "Own": ["VM.Audit", "VM.Allocate"]}
+        for count in (1, 2, 5, 6, 12, quenvelt.ALONE + 2):
+            numbers = range(100, 100 + count)
+            report = self.look(
+                {"/access": "PVEAuditor", "/vms": "All",
+                 **{f"/vms/{number}": "Own" for number in numbers}}, roles, **{
+                    "/cluster/resources": [guest(number) for number in numbers],
+                    **{f"/nodes/one/qemu/{n}/config": {"agent": 1} for n in numbers}})
+            for one in report["guests"][: quenvelt.ALONE]:
+                self.assertEqual(one["ways"][0]["needs"],
+                                 [f"VM.Allocate on /vms/{one['id']}", AGENT_RIGHT], count)
+            self.assertEqual(quenvelt.TOO_MANY in str(report), count > quenvelt.ALONE)
+
+    def test_a_system_of_its_own(self):
+        """The disk of the guest that it starts from its own CD does not matter then."""
+        roles = {"Vm": ["VM.Audit", "VM.Config.CDROM", "VM.Config.Disk", "VM.Console",
+                        "VM.PowerMgmt"],
+                 "Off": ["VM.Audit", "VM.Config.Disk", "VM.PowerMgmt"], "See": [AUDIT],
+                 "Iso": [AUDIT, "Datastore.AllocateTemplate"],
+                 "Map": ["Mapping.Modify", "Mapping.Use", "Mapping.Audit"]}
+        where = {"/vms/101": "Vm", "/vms/100": "Off", "/storage/disks": "See"}
+        answers = {"/cluster/resources": [guest(100, status="stopped"), guest(101)],
+                   "/nodes/one/storage": [DISKS, ISOS], "/cluster/mapping/dir": []}
+        for number in (100, 101):
+            answers[f"/nodes/one/qemu/{number}/config"] = {
+                "scsi0": f"disks:{number}/vm-{number}-disk-0.qcow2", "memory": 2048}
+        secret, inside = quenvelt.ENCRYPTED, "if it gets into guest 101"
+        for cds, only in (({"/storage/cds": "Iso"}, secret), ({}, f"{secret} and {inside}")):
+            report = self.look({**where, **cds, "/mapping/dir": "Map"}, roles, **answers)
+            step = report["guests"][0]["ways"][0]
+            self.assertTrue(step["how"].startswith("attach its disk to guest 101"), step)
+            self.assertEqual(step["only"], only)
+            sure = [step for step in report["full_control"] if "only" not in step]
+            self.assertEqual(["with guest 101," in step["how"] for step in sure],
+                             [True] if cds else [])
+
+    def test_a_permission_on_a_pool_that_is_not_there(self):
+        """The account would see it. So the guest cannot be in this pool."""
+        roles = {"Own": ["VM.Audit", "VM.Allocate", "VM.Console"], "See": ["Pool.Audit"],
+                 "Lab": ["Pool.Audit", "Pool.Allocate", "VM.PowerMgmt", "VM.Config.Options"],
+                 "Other": ["VM.Audit"]}
+        where = {"/vms/100": "Own", "/pool/lab": "Lab", "/access": "PVEAuditor", "/pool": "See"}
+        for role, only in ((None, None), ("See", None), ("Lab", None),
+                           ("Other", "if it is in no other pool")):
+            found = self.look(
+                {**where, **({"/pool/old": role} if role else {})}, roles, {"lab": []},
+                **{"/cluster/resources": [guest(100, "lxc")],
+                   "/nodes/one/lxc/100/config": {"rootfs": "d:x", "unprivileged": 1}},
+            )["guests"][0]["ways"]
+            self.assertTrue(found[0]["how"].startswith("move it into the pool lab and"), found)
+            self.assertEqual(found[0].get("only"), only, role)
+
+    def test_a_change_that_only_one_version_needs(self):
+        """What works now with version 9 is no answer for version 8."""
+        roles = {"All": ["VM.Audit", "VM.Migrate"],
+                 "Own": ["VM.Audit", "VM.Allocate", "VM.Config.Options", "VM.PowerMgmt"]}
+        sends, starts = "remove the permissions of bob@pve on /vms/100 and migrate", "give it"
+        for version, want in (("9.3.1", [starts]), ("8.4.22", [sends]), (None, [starts, sends])):
+            found = self.look(
+                {"/access": "PVEAuditor", "/vms": "All", "/vms/100": "Own"}, roles, **{
+                    "/nodes": [{"node": "one"}, {"node": "two"}], "/nodes/two/storage": [],
+                    "/nodes/two/network": [],
+                    "/cluster/resources": [guest(100, "lxc", node="two")],
+                    "/nodes/two/version": {"version": version} if version else {},
+                    "/nodes/two/lxc/100/config": {"rootfs": "disks:x", "unprivileged": 1},
+                })["guests"][0]["ways"]
+            self.assertEqual(len(found), len(want), (version, found))
+            for number, step, start in zip("98", found, want):
+                self.assertTrue(step["how"].startswith(start), (version, step))
+                if not version:
+                    self.assertIn(f"if node two runs Proxmox VE {number}", step["only"])
 
 
 class Changes(unittest.TestCase):
