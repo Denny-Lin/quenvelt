@@ -836,6 +836,7 @@ class World:
         self.names = names  # of all pools that it can see
         self.absent = absent  # those that only have an entry, as it could see them otherwise
         self.maybe_in = {}  # the other pools that a path may be in, None for one without a name
+        self.guessed = {}  # the pools that check knew before it added one that fits, by path
         self.wrong = set()  # paths with less than this says, for a reason that it does not see
         self.open_token = False  # it does not know if the token that asks has limits
         self.unseen = set()  # groups with members that it may not see
@@ -994,6 +995,7 @@ class World:
             if not fits:
                 self.wrong.add(path)
                 return
+            self.guessed[path] = now
             self.pools[path] = now | {fits.pop(0)}
         self.maybe_in[path] = fits
 
@@ -1020,12 +1022,14 @@ class World:
         if not mine:
             return []
         # A guest is only in one pool, so another one would be there instead of the one it knows.
-        instead = path.startswith("/vms/") and self.pools_of(path)
+        # And check only takes one of those that fit, which can be another one for everything.
+        instead = path in self.guessed or path.startswith("/vms/") and self.pools_of(path)
+        sure = self.guessed.get(path, set())
         return [
             name
             for name in others
             if self.is_denied(who, name)
-            or instead and mine - self.privs(who, path, {name}).keys()
+            or instead and mine - self.privs(who, path, sure | {name}).keys()
         ]
 
     def fits(self, who, rights):
@@ -1192,6 +1196,11 @@ def never(only):
         name in newest and order(start) >= newest[name]
         for name, start in re.findall(r"with (\S+) (\S+) or later", only)
     )
+
+
+def conditions_of(step):
+    """The conditions of a way, whatever their order."""
+    return frozenset(SEVERAL.split(step.get("only") or ""))
 
 
 def without(step, condition):
@@ -1835,6 +1844,9 @@ class Climb:
             again = any((did or "").startswith("remove the permissions") for did in state.did)
             alone = [] if again else without[:ALONE]
             self.cut = self.cut or not again and len(without) > ALONE
+        # What is in a pool has rights from there, and what is below a path from that one. So these
+        # come last, as it may need them to remove the others.
+        without.sort(key=lambda one: (one[0].startswith("/pool"), -one[0].count("/")))
         for some in [*([one] for one in alone), without]:
             if some:
                 names = " and ".join(sorted({name for *_, names in some for name in names}))
@@ -3114,6 +3126,17 @@ def no_folder(config, newer):
     return wrong
 
 
+def has_member(rights, pool):
+    """Does a guest, storage or network have rights that seem to come from this pool?"""
+    gives, acl = rights.ask(pool), rights.world.acl if rights.world else ()
+    for path in rights.entries:
+        above = path.rpartition("/")[0]
+        if re.fullmatch(r"/vms/\d+|/storage/[^/]+|/sdn/zones/[^/]+/.+", path) and path not in acl:
+            if gives <= rights.ask(path) and not gives <= rights.below(above):
+                return True
+    return False
+
+
 def without_repeats(places):
     """Only the first of all places where the account has the same rights, as in many pools."""
     found = {}
@@ -3217,12 +3240,15 @@ class Guests:
         self.places = [Place("as a new guest", "a new guest", others, ["VM.Allocate"], None, False,
                              others)]
         pools = {path for path in rights.entries if path.startswith("/pool/")}
-        self.old_pools = ()  # those that only a permission names, if nobody could read the list
+        self.old_pools = ()  # those that only a permission names, as no list has them
         asker = rights.now or rights  # these lists have what it may see now, not after a change
         try:
             listed = {f"/pool/{pool['poolid']}" for pool in api.get("/pools")}
             # The list has every pool that it may see, so an entry for another one is a mistake.
-            pools = listed | {path for path in pools if "Pool.Audit" not in asker.ask(path)}
+            hidden = {path for path in pools - listed if "Pool.Audit" not in asker.ask(path)}
+            pools = listed | hidden
+            hidden = {path for path in hidden if not has_member(asker, path)}
+            self.old_pools = {path[len("/pool/") :] for path in hidden}
         except (Refused, NoAnswer) as error:
             if error.status != 403:
                 self.old_pools = {path[len("/pool/") :] for path in pools}
@@ -3957,7 +3983,12 @@ class Guests:
 
             starts are those for the start, of which one is enough.
             """
-            tries = (also(first, one, *others) for one in starts)
+            rest = also(first, *others)
+            tries = [also(first, one, *others) for one in starts]
+            if len(starts) > 1 and f"with {asks.package} " not in rest:
+                if all(one.startswith("with ") for one in starts):
+                    either = f"with {asks.package} before {asks.version} or from {again.version} on"
+                    tries.insert(0, also(first, either, *others))
             return next((only for only in tries if not never(only)), None)
 
         def busy(settings):
@@ -4037,7 +4068,7 @@ class Guests:
                 ways.append(way(f"{first} and {how}", *wants, only=only_if, then=saved, **reads))
             if is_sure(ways) and not every:
                 break
-        others = sorted(ways, key=lambda step: step.get("only") in used)
+        others = sorted(ways, key=lambda step: conditions_of(step) in used)
         return ways if every else best(others)
 
     def off(self, guest):
@@ -4635,7 +4666,9 @@ class Guests:
             only = "if it is in no other pool"
         pools = [(f"/pool/{name}", name, there) for name, there in self.pools.items()]
         if self.new_pool:
-            pools.append(("/pool", None, self.new_pool))
+            # What it has in a new pool can come from /pool, or from / past an entry on /pool.
+            every = self.new_pool <= self.rights.ask("/pool")
+            pools.append(("/pool" if every else "the new pool", None, self.new_pool))
         tried = set()
         for path, name, there in pools:
             needed = [*needs, held(there, "Pool.Allocate", path)]
@@ -4665,16 +4698,18 @@ class Guests:
                 how = f"move it {words} and {step['how']}"
                 kept = {key: step[key] for key in ("copy", "then") if key in step}
                 kept["after"] = after, brings
+                if brings.keys().isdisjoint(step["needs"]):  # this also works without the move
+                    kept["spare"] = True
                 known = also(only, step.get("only"))
                 moves.append(way(how, *needed, *needs_all, only=known, **kept))
-            if not opens and is_sure(moves):
+            if not opens and is_sure([step for step in moves if "spare" not in step]):
                 break
         return self.also_inside(moves, mine)
 
     def also_inside(self, ways, mine):
         """The best way, and those after which the guest can open the disks of others."""
-        first = best(ways)
-        others = [step for step in self.by_tools(ways, mine) if step is not first[0]]
+        first = best([step for step in ways if "spare" not in step])
+        others = [step for step in self.by_tools(ways, mine) if not first or step is not first[0]]
         return first + [{**step, "spare": True} for step in others]
 
     def ask_agent(self, guest, mine, ways):
@@ -4855,7 +4890,7 @@ class Guests:
             # With an old one, this is only worth it if nothing else is as good.
             if not direct(MOST_OPEN[kind], None, False):
                 return []
-            known = {step.get("only") for step in ways}
+            known = {conditions_of(step) for step in ways}
             found = self.rollback_ways(guest, config, mine, direct, used=known)
             if min(map(rank, ways), default=(4, 0)) <= (0, int(kind == "qemu")):
                 found = [
@@ -4889,9 +4924,9 @@ class Guests:
             if least == inner == (0, 0) and not (gains and not moved and more is tries[0]):
                 continue
             # One that is no better can still work where the others do not.
-            known = {step.get("only") for step in ways}
+            known = {conditions_of(step) for step in ways}
             for step in more():
-                same = rank(step) == least and step.get("only") not in known
+                same = rank(step) == least and conditions_of(step) not in known
                 if "spare" not in step and (rank(step) < least or same):
                     ways.append(step)
                     least = min(least, rank(step))
@@ -5669,7 +5704,8 @@ class Guests:
                 kinds = [disk.kind] if older or disk.kind == "qemu" else [disk.kind, "qemu"]
                 for kind in kinds:
                     for machine in firsts(more(kind, nodes)):
-                        if f" of guest {guest['vmid']} " not in f"{machine.name} ":
+                        itself = f"guest {guest['vmid']}"
+                        if machine.name != itself and f" of {itself} " not in f"{machine.name} ":
                             found += opened_in(machine)
         return best(ways) + best(rest)
 
@@ -6727,6 +6763,8 @@ def gains(rights, later, storages, before):
         # It sees all backups with Datastore.Allocate, or else those of some guests.
         old, new = storage["rights"], later.on("/storage", name)
         if "backup" not in storage["content"] or held(old, "Datastore.Allocate"):
+            continue
+        if later.unsure(f"/storage/{name}"):  # there is a note about this
             continue
         backs_up = [
             held(space, "Datastore.AllocateSpace") and {
