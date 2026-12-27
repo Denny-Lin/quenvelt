@@ -714,6 +714,11 @@ def takes_password(config):
     return config.get("ostype") != "unmanaged" and init == ["/sbin/init"]
 
 
+def on_network(config):
+    """True if a guest is on a network, so that somebody may reach it with SSH."""
+    return any(name for name, *_ in networks(config))
+
+
 def backup_kind(item):
     """Is this the backup of a container ("lxc") or of a virtual machine ("qemu")?"""
     if item.get("subtype") in ("lxc", "qemu"):
@@ -1023,7 +1028,7 @@ class Guests:
             if not found and restored and self.version >= (9,) and takes_password(config or {}):
                 if "VM.Console" in rights:
                     found = [way("log in", "VM.Console", only=self.new_password())]
-                elif not change:
+                elif not change and (config is None or on_network(config)):
                     found = [way("log in", only=also(self.new_password(), OVER_SSH))]
         else:
             found = vm_ways(rights, config, cd_for(self.storages, node), self.version)
@@ -1066,8 +1071,8 @@ class Guests:
         if None in (disk, network) or is_on(config.get("protection")) or not mine.issuperset(needs):
             return []
         nets, change, unsure = network
-        if change and not console:  # without a network, nobody can log in over it
-            return []
+        if not console and (change or not on_network(config)):
+            return []  # nobody can log in over a network that it is not on
         lost = [*left_out(config), *(["its network"] if change else [])]
         if "parent" in config:
             lost.append("its snapshots")

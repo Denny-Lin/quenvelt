@@ -1049,13 +1049,18 @@ class Guests(unittest.TestCase):
         folder = {**box, "mp0": "/srv,mp=/srv"}
         self.assertEqual(self.copy(privs, folder), [])
         self.assertEqual(len(self.copy([*privs, "VM.Config.Disk"], folder)), 1)
-        found = self.copy(privs[:2], box)
+        online = {**box, "net0": "name=eth0,bridge=vmbr0"}
+        use = {"/sdn/zones/localnetwork/vmbr0": ["SDN.Use"]}
+        found = self.copy(privs[:2], online, paths=use)
         self.assertIn("over itself with a new SSH key for root", found[0]["how"])
         self.assertEqual(found[0]["only"], "if you can reach it with SSH")
         self.assertNotIn("VM.Console", found[0]["needs"])
         self.assertEqual(self.copy(privs[:1], box), [])
         self.assertEqual(self.copy(privs[1:], box), [])
         # Without a network, SSH does not help.
+        for offline in (box, {**box, "net0": "name=eth0"}):
+            self.assertEqual(self.copy(privs[:2], offline), [])
+            self.assertEqual(len(self.copy(privs, offline)), 1)
         far = {"new": ["VM.Config.Network"], **{"/nodes/one/network": []}}
         paths = {"/vms/100": [*privs, "VM.Config.Network"], "/storage": SPACE}
         away = {**box, "net0": "name=eth0,bridge=vmbr0"}

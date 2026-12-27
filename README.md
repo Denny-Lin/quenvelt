@@ -92,7 +92,7 @@ the answer can be `MAYBE`, with the names of the groups and users that it can ta
 | turn the console of a container into a root shell | `VM.Console`, `VM.Config.Options` and `VM.PowerMgmt` |
 | give a container another start command, which runs as root | `VM.Config.Options` and `VM.PowerMgmt`, on Proxmox VE 9 since pve-container 6.0.15 |
 | move the guest into a pool where the account may do more | `VM.Allocate` on the guest, and `Pool.Allocate` on this pool and on the one that the guest is in |
-| restore a container over itself with a new root password | `VM.Backup` or `VM.Allocate`, `VM.PowerMgmt` and `VM.Console`, only on Proxmox VE 9. Without `VM.Console` it can set an SSH key instead. This deletes its snapshots and everything that is not in the backup |
+| restore a container over itself with a new root password | `VM.Backup` or `VM.Allocate`, `VM.PowerMgmt` and `VM.Console`, only on Proxmox VE 9. Without `VM.Console` it can set an SSH key instead, if the container keeps its network. This deletes its snapshots and everything that is not in the backup |
 | migrate the guest to a Proxmox VE that you control | `VM.Migrate`. On Proxmox VE 9 also `VM.Audit` and `VM.Config.Disk`, since qemu-server 9.2.13 and pve-container 6.1.15 |
 | copy the guest and open the copy | `VM.Clone`, or `VM.Backup`, on the guest |
 | open an existing backup as a new guest, also of a guest that is deleted | `VM.Backup` on the old guest, or `Datastore.Allocate` on the storage with the backup |
@@ -181,6 +181,8 @@ again.
 - Ways over a realm, such as an LDAP server that the account can change, over the disk of one
   guest in another guest, over the network that a guest starts from, and over devices of the
   node that a guest uses.
+- That a restore on Proxmox VE 8 can start a guest which the account may not start. It knows this
+  for new guests, and for a restore into a pool of the account.
 - What an account could do after it joined a group that is strong, but cannot do everything.
 - That an account which may create users in the realm `pam`, but not in one of the type `pve`, can
   give a password to an account of the node itself. This works on Proxmox VE 8, and on 9 before
