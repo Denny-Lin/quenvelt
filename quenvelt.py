@@ -4375,6 +4375,9 @@ class Guests:
                 if saved is not None:
                     found.append((int(item.get("ctime") or 0), saved))
                     break
+            else:
+                if len(items) > OLDER + 1:
+                    doubt(guest, not_read(len(items) - OLDER - 1, name))
         return max(found, key=lambda entry: entry[0])[1] if found else None
 
     def unseen_backups(self):
@@ -4864,15 +4867,20 @@ class Guests:
                 use, own = reads_and_brings(name, storage)
                 if use and own:
                     yield [own, use, space], True, None, []
-                elif use and self.has_template(name, storage, node):
-                    yield [use, space], False, None, console
+                elif use:
+                    only = self.template_in(name, storage, node)
+                    if only is not None:
+                        yield [use, space], False, only or None, console
 
-    def has_template(self, name, storage, node):
-        """Is there a template for a container with a password in this storage?"""
+    def template_in(self, name, storage, node):
+        """Is there a template for a container with a password in this storage? None if not.
+
+        The answer is the condition for that, or "" if there is none.
+        """
         key = name, None if storage["shared"] else node
         if key in self.templates:
             return self.templates[key]
-        self.templates[key], errors, waited = False, [], 0
+        self.templates[key], errors, waited = None, [], 0
         # Any node can list a shared storage.
         for place in sorted(storage["nodes"]) if storage["shared"] else [node]:
             try:
@@ -4885,15 +4893,18 @@ class Guests:
                 if waited > 1:
                     break  # two nodes had to wait, that is enough
             else:
-                self.templates[key] = any(
-                    re.search(r"\.tar\.(gz|xz|zst|bz2)$", str(item.get("volid"))) for item in items
-                )
+                names = [str(item.get("volid")) for item in items]
+                if any(re.search(r"\.tar\.(gz|xz|zst|bz2)$", each) for each in names):
+                    self.templates[key] = ""
+                elif any(each.endswith(".tar") for each in names):
+                    # Only what is in the file tells it from an image of a single application.
+                    self.templates[key] = f"if a .tar template in storage {name} is a whole system"
                 return self.templates[key]
         self.notes.append(
             f"the container templates in storage {name} are missing here. It was not read "
             f"{errors[-1]}"
         )
-        return False
+        return None
 
     def open_disks(self, guests):
         """Say which disks it can attach to a guest that somebody else may control."""
