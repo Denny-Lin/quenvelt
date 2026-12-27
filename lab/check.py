@@ -906,7 +906,75 @@ def templates():
     same("container template: clones it", c.task("POST", "/nodes/pve/lxc/913/clone", newid=914, full=1, pool="farm", storage="disks"), "OK")
     same("container template: switches the console", c("PUT", "/nodes/pve/lxc/914/config", cmode="shell")[0], 200)
     same("container template: is root in the clone", open_copy("container template", c, 914), True)
-    node("pct stop 914; pct destroy 914; pct destroy 913; pct destroy 311; qm destroy 310")
+    node("pct stop 914; pct destroy 914; pct destroy 913")
+    # A restore on version 8 starts what it restores, but not the clone.
+    role("NoStart2", "Pool.Audit VM.Audit VM.Allocate VM.Clone VM.Console VM.Config.Options")
+    me = user("golden2", ("/vms/311", "Copier"), ("/pool/farm", "NoStart2"), ("/storage", "PVEDatastoreUser"),
+              ("/sdn/zones/localnetwork/vmbr0", "PVESDNUser"))
+    r, c = look(*me), Client(*me)
+    same("container template, may not start: not claimed", ways(r, 311), [])
+    done = c.task("POST", "/nodes/pve/lxc", vmid=913, start=1, **again)
+    same("container template, may not start: 913 does not run", (done, "running" in node("pct status 913", check=False)), (done, False))
+    if node("pct status 913", check=False).strip():
+        same("container template, may not start: clones it", c.task("POST", "/nodes/pve/lxc/913/clone", newid=914, full=1, pool="farm", storage="disks"), "OK")
+        same("container template, may not start: refused", c("POST", "/nodes/pve/lxc/914/status/start")[0], 403)
+    node("pct destroy 914; pct destroy 913", check=False)
+    node("pct destroy 311; qm destroy 310")
+
+
+def not_propagated():
+    """Permissions.Modify without the tick at "Propagate"."""
+    no_pools()
+    me = user("stayer", ("/", "PVEAuditor"), ("/vms/101", "PVEAuditor"))
+    node("pveum acl modify /vms --propagate 0 --users stayer@pve --roles Administrator")
+    r, c = look(*me), Client(*me)
+    same("not propagated: claimed", ways(r, 102)[:1], ["give itself every right on it"])
+    same("not propagated: not with an entry of its own", ways(r, 101), [])
+    same("not propagated: not before", c("PUT", "/nodes/pve/qemu/102/config", description="x")[0], 403)
+    same("not propagated: changes the entry", c("PUT", "/access/acl", path="/vms", users="stayer@pve", roles="Administrator", propagate=1)[0], 200)
+    same("not propagated: has it now", c("PUT", "/nodes/pve/qemu/102/config", description="x")[0], 200)
+    same("not propagated: but not 101", c("PUT", "/nodes/pve/qemu/101/config", description="x")[0], 403)
+    node("qm set 102 --delete description")
+
+    me = user("stayer2")
+    node("pveum acl modify /vms --propagate 0 --users stayer2@pve --roles Administrator")
+    r = look(*me)
+    same("not propagated: lists nothing", r["guests"], [])
+    same("not propagated: said", "the account can give itself every right on all guests, but may not list them" in r["notes"], True)
+
+    me = user("stayer3")
+    node("pveum acl modify /access --propagate 0 --users stayer3@pve --roles Administrator")
+    r, c = look(*me), Client(*me)
+    same("not propagated: full control", ('add stayer3@pve to the group "admins", which can do everything' in full(r),
+                                          "Permissions.Modify on /access/groups" in str(r["full_control"])), (True, True))
+    same("not propagated: may not join", c("PUT", "/access/users/stayer3@pve", groups="admins", append=1)[0], 403)
+    same("not propagated: changes /access", c("PUT", "/access/acl", path="/access", users="stayer3@pve", roles="Administrator", propagate=1)[0], 200)
+    same("not propagated: joins", c("PUT", "/access/users/stayer3@pve", groups="admins", append=1)[0], 200)
+    same("not propagated: is admin", admin_now(c), True)
+    node("pveum user delete stayer3@pve")
+
+
+def unseen_pool():
+    """Rights on all pools, but without the right to see them."""
+    no_pools()
+    node("pvesh create /pools --poolid lab; pct stop 200; pct clone 200 344 --full 1 --hostname pooled; pct start 200; "
+         "vzdump 344 --storage nightly --compress zstd --mode stop")
+    role("PoolBlind", "VM.Audit VM.Allocate VM.Console VM.Config.Options")
+    me = user("poolblind", ("/pool", "PoolBlind"), ("/vms", "PVEAuditor"), ("/storage/disks", "PVEDatastoreUser"),
+              ("/sdn/zones/localnetwork", "PVESDNUser"))
+    r, c = look(*me), Client(*me)
+    same("unseen pool: claimed on 8 only", ways(r, 344), [] if NINE else ["restore its backup over itself in a pool and open that"])
+    same("unseen pool: with the name", "if it knows the name of a pool" in conditions(r, 344), not NINE)
+    old = {"ostemplate": newest_backup(Client(*ROOT), 344), "restore": 1, "force": 1, "storage": "disks", "cmode": "shell", "start": 1}
+    same("unseen pool: not without it", c("POST", "/nodes/pve/lxc", vmid=344, **old)[0], 403)
+    done = c.task("POST", "/nodes/pve/lxc", vmid=344, pool="lab", **old)
+    same("unseen pool: restores it on 8 only", (done == "OK", done.startswith("403")), (not NINE, NINE))
+    if not NINE:
+        time.sleep(20)
+        same("unseen pool: is root in it", "uid=0(root)" in c.shell("/nodes/pve/lxc/344", [("id\n", 5)]), True)
+    node("pct stop 344", check=False)
+    node("pct destroy 344")
+    no_pools()
 
 
 def cpu_model():
@@ -1567,7 +1635,8 @@ def replaced_devices():
 
 def target_that_runs():
     """A restore over a guest that runs. On version 8, the right to stop it is not always needed."""
-    node("qm create 206 --name busy --memory 256 --kvm 0 --cpu qemu64 --serial0 socket; qm start 206")
+    node("qm create 206 --name busy --memory 256 --kvm 0 --cpu qemu64 --serial0 socket; qm start 206; "
+         "vzdump 101 --storage nightly --compress zstd --mode stop")  # the newest one may have a device of the node
     settle()
     role("Owner", "VM.Audit VM.Allocate VM.Console VM.Config.Options VM.Config.Network VM.Config.Cloudinit")
     me = user("owner", ("/vms/206", "Owner"), ("/storage", "PVEDatastoreAdmin"), ("/sdn/zones/localnetwork/vmbr0", "PVESDNUser"))
@@ -1729,7 +1798,8 @@ def known_name():
                  f"pvesh create /pools --poolid {other}; pvesh set /pools --poolid {other} --vms 342", check=False)
             settle()
             r = look(*me)
-            same(f"from the pool {other}: claimed", any(h.startswith("restore its backup over itself in the pool lab") for h in ways(r, 342)), wins)
+            same(f"from the pool {other}: claimed", any(h.startswith("restore its backup over itself in the pool lab") for h in ways(r, 342)), True)
+            same(f"from the pool {other}: with a condition", "if it is in no other pool" in conditions(r, 342), True)
             same(f"from the pool {other}: not before", c("PUT", "/nodes/pve/lxc/342/config", cmode="shell")[0], 403)
             same(f"from the pool {other}: restores it", c.task("POST", "/nodes/pve/lxc", vmid=342, **old), "OK")
             time.sleep(3)
@@ -1981,7 +2051,7 @@ def main():
                  mover, pool_by_name, groups_without_access, what_a_restore_deletes, start_with_a_restore, clone_needs_more,
                  start_command, own_cd, balancer, replaced_devices, target_that_runs, later, snapshots,
                  known_name, settings_of_deleted_guests, cloud_drive, own_pool, lost_with_the_pool, only_in_the_backup,
-                 renamed_backup, member_with_less,
+                 renamed_backup, member_with_less, not_propagated, unseen_pool,
                  odd_names, slow_storage, zones, templates, cpu_model,
                  second_factor, command_line, root, hidden_things)
     half = cases.index(deleted_guest)
