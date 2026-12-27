@@ -15,8 +15,8 @@ one account and works out whether it can:
 
 ## Features
 
-- Answers for every guest that the account can see, has a permission of its own on, or can see a
-  backup of
+- Answers for every guest that the account can see, that its permissions name, or that has a
+  backup which it can see
 - Explains each way: what to do, which privileges it takes and what else has to be true
 - Follows several steps, such as joining a group first
 - Only reads: apart from the login, it sends nothing but GET requests

@@ -8,7 +8,7 @@
 |---|---|
 | give itself any role | `Permissions.Modify` on `/` |
 | put every right into its own role | `Sys.Modify` on `/access`, and a role on `/` that is not a built-in one |
-| join or fill a group that can do everything | `User.Modify` on the group, and either the same on a group that it is in already, or `Realm.AllocateUser` on a realm of the type `pve` to create a user for it |
+| join or fill a group that can do everything | `User.Modify` on `/access/groups`. Or `User.Modify` on the group, and either the same on a group that it is in already, or `Realm.AllocateUser` on a realm of the type `pve` to create a user for it |
 | make a group or user again that is gone, but whose permissions are still there | for a group, what the row above says, and `Group.Allocate` on `/access/groups`. For a user, `Realm.AllocateUser` on the realm, of the type `pve`, and `User.Modify` on a group or on `/access/groups` |
 | log in as a user who can do everything, with a new password | `User.Modify` on a group of the user or on `/access/groups`, and `Realm.AllocateUser` on the realm, which has to be of the type `pve`. This is also enough to remove or replace a second factor. Not with a token |
 | the same, with a login server of its own | `Realm.Allocate` on `/access/realm`, for users of LDAP, Active Directory and OpenID Connect |
@@ -29,19 +29,19 @@ Most ways need more than this table says, such as `VM.PowerMgmt` for a restart, 
 | Way | Privileges |
 |---|---|
 | give itself every right on the guest | `Permissions.Modify` on it or on `/vms` |
-| run commands, set a password, write or read files with the guest agent | `VM.GuestAgent.Unrestricted` for all of it, `VM.GuestAgent.FileWrite` or `VM.GuestAgent.FileRead` for files. On Proxmox VE 8, `VM.Monitor` for all of it. If the account may ask the agent, with one of these or `VM.GuestAgent.Audit`, `quenvelt` finds out which commands it allows. If not, the way has a condition |
+| run commands, set a password, write or read files with the guest agent | `VM.GuestAgent.Unrestricted` for all of it, `VM.GuestAgent.FileWrite` or `VM.GuestAgent.FileRead` for files. On Proxmox VE 8, `VM.Monitor` for all of it. With `VM.GuestAgent.Audit`, `VM.GuestAgent.Unrestricted` or, on Proxmox VE 8, `VM.Monitor`, `quenvelt` asks the agent which commands it allows. Without one of these, the way has a condition |
 | set a new password or SSH key with cloud-init | `VM.Config.Cloudinit`, and `VM.Config.CDROM` if there is no cloud-init drive. Before qemu-server 9.2.11, `VM.Config.Network` is enough if there is one |
 | start a virtual machine from another CD, or from a CD or disk image of its own | `VM.Config.CDROM` or `VM.Config.Disk`, and a right on a storage with images |
-| get a root shell from the boot menu of a virtual machine | `VM.Console`, and `VM.PowerMgmt` unless Ctrl+Alt+Del restarts it |
+| get a root shell from the boot menu of a virtual machine | `VM.Console`, and `VM.PowerMgmt` to restart or reset it, unless Ctrl+Alt+Del restarts it |
 | turn the console of a container into a root shell | `VM.Console` and `VM.Config.Options` |
 | give a container another start command | `VM.Config.Options`, since pve-container 6.0.15 |
 | restore a container over itself with a new root password | `VM.Backup` or `VM.Allocate`, since pve-container 6.1.16 |
 | restore a guest over itself, for the old settings in the backup | `VM.Backup` or `VM.Allocate`. Before qemu-server 9.1.10 and pve-container 6.1.12, this also starts it without `VM.PowerMgmt` |
-| go back to a snapshot, for the old settings in it | `VM.Snapshot.Rollback` or `VM.Snapshot`. Before qemu-server 9.1.10 and pve-container 6.1.12, this also starts it without `VM.PowerMgmt`. Since qemu-server 9.2.16 and pve-container 6.1.21, it does so again if the guest runs |
+| go back to a snapshot, for the old settings in it | `VM.Snapshot.Rollback` or `VM.Snapshot`. Before qemu-server 9.1.10 and pve-container 6.1.12, this also starts it without `VM.PowerMgmt`. Since qemu-server 9.2.16 and pve-container 6.1.21, a guest that runs can again be restarted this way without `VM.PowerMgmt` |
 | take back a change to a virtual machine that waits for the next restart, such as the one that switches the guest agent off | any `VM.Config.*`, but not for drives, networks and devices |
 | restart it without `VM.PowerMgmt` | `VM.Backup` and space for a backup, `VM.Snapshot` in the versions where going back to a snapshot does not take `VM.PowerMgmt` (see that row), or `VM.Migrate` for a container in a cluster |
-| copy it and open the copy: clone, also to another node, snapshot, backup, or a backup job of the cluster | To make it: `VM.Clone` or `VM.Backup` on the guest, or `Datastore.Allocate` on the storage with its backups. A job takes `Datastore.Allocate` on the storage and `Sys.Modify` on `/`. To place it: `VM.Allocate` on a pool or a free number, or `VM.Allocate` or `VM.Backup` on another guest that a restored backup replaces |
-| attach its disk to another guest and open it there, or copy it into that one. This can also be a new guest or a clone | `VM.Config.Disk` on the guest that gets the disk. Also `Datastore.Allocate` on the storage, or `VM.Config.Disk` on the guest that the disk belongs to and `Datastore.Audit` on the storage, or for a copy `VM.Clone` on that guest |
+| copy it and open the copy: clone, also to another node, snapshot, backup, or a backup job of the cluster | To make it: `VM.Clone` or `VM.Backup` on the guest, or `Datastore.Allocate` on the storage with its backups. A job takes `Datastore.Allocate` on the storage and `Sys.Modify` on `/`. To place it: `VM.Allocate` on a pool or a free number, or `VM.Allocate` or `VM.Backup` on another guest that a restored backup replaces. Proxmox asks for no right on a backup that goes back to its old number, but does not list it either, so then there is only a note or a condition |
+| attach its disk to another guest and open it there, or copy it into that one. This can also be a new guest or a clone | `VM.Config.Disk` on the guest that gets the disk, and one of these: `Datastore.Allocate` on the storage; `VM.Config.Disk` on the guest that the disk belongs to and `Datastore.Audit` on the storage; for a copy, `VM.Clone` on that guest |
 | move it into a pool where the account may do more, or restore it over itself into such a pool | To move it: `VM.Allocate` on the guest and `Pool.Allocate` on the pool. To restore it: `VM.Backup` or `VM.Allocate` on the guest, and `Pool.Allocate` only for a new pool |
 | remove an entry in the permissions, if the account has more rights without it | `VM.Allocate` on the guest, or `Pool.Allocate` on a pool, `Datastore.Allocate` on a storage, or `SDN.Allocate` on a network since libpve-access-control 9.2.3 |
 | migrate it to a Proxmox VE that you control | `VM.Migrate`. Since qemu-server 9.2.13 and pve-container 6.1.15, also `VM.Audit` and `VM.Config.Disk` |
@@ -90,9 +90,9 @@ not all of them. The current version has not been through a complete run yet.
 These parts have only been tested without a server, and follow the source code of Proxmox VE: a
 cluster, a clone to another node, disks on Ceph, and networks of a zone that nobody has applied yet.
 
-It knows the rules of these versions. Where a rule changed in between, it goes by the version of
-the package on the node, which it sees with `Sys.Audit` on that node, or names it in a condition.
-A later release can change more of them, so trust a `no` less there.
+It knows the rules of Proxmox VE 8.4.21 and 9.3.1. Where a rule changed in between, it goes by the
+version of the package on the node, which it sees with `Sys.Audit` on that node, or names it in a
+condition. A later release can change more of them, so trust a `no` less there.
 
 ## What it does not tell you
 

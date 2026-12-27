@@ -104,8 +104,8 @@ Exit code: 0 done, 1 error, 2 wrong usage, 130 stopped with Ctrl-C.
 - **`no`** means that none of [the ways it looks for](ways.md) was found, not that the account is harmless. If
   it could not find out everything that matters, it says `no way found, but there may be one`, and why.
 - **`unprivileged=1`** or **`allow-identity-mismatch=1`** in a way: newer versions refuse the
-  restore without this option. Older ones do not know the second one, so it says `if the server asks
-  for it` where the version of the package cannot be read.
+  restore without this option. Older versions do not know `allow-identity-mismatch`, so it says `if
+  the server asks for it` where the version of the package cannot be read.
 
 A line can have several steps, such as `take bob@pve out of the group "guests" and run commands
 ...`. The account does them in this order, and the privileges below are for all of them. A privilege
