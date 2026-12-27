@@ -406,7 +406,11 @@ def vm_admin():
     status = c("POST", "/nodes/pve/qemu/100/agent/set-user-password", username="root", password="set-by-lab")[0]
     after = node("qm guest exec 100 -- grep ^root: /etc/shadow")
     same("vm admin: sets the password of root", (status, before != after), (200, True))
-    same("vm admin: agent of 101 is off", (has(r, 101, "switch on the guest agent"), has(r, 101, "cloud-init")), (True, False))
+    same("vm admin: agent of 101 is off", (has(r, 101, "switch on the guest agent"), has(r, 101, "set a new password")), (True, False))
+    same("vm admin: 101 has no cloud-init drive", ADD_DRIVE in ways(r, 101), True)
+
+
+ADD_DRIVE = "add a cloud-init drive, set a new password or SSH key with cloud-init and restart it"
 
 
 def cloud_init_by_network():
@@ -1159,7 +1163,7 @@ def customer_without_new_guests():
     me = user("user2", ("/pool/user2", roles), ("/sdn/zones", "PVESDNUser"))
     r, c = look(*me), Client(*me)
     same("customer: sees one guest", [g["id"] for g in r["guests"]], [101])
-    same("customer: claimed", ways(r, 101), ["start it from another CD and open its disk", MENU])
+    same("customer: claimed", ways(r, 101), ["start it from another CD and open its disk", MENU, ADD_DRIVE])
     same("customer: no clone", c("POST", "/nodes/pve/qemu/101/clone", newid=921, pool="user2", full=1, storage="disks")[0], 403)
     given = {"archive": newest_backup(c, 101), "storage": "disks", "pool": "user2"}
     same("customer: no restore", c("POST", "/nodes/pve/qemu", vmid=921, **given)[0], 403)
@@ -1175,7 +1179,7 @@ def commvault():
     r, c = look(*t), Client(*t)
     same("commvault: no full control", (full(r), *unknown(r)), ([], [], []))
     same("commvault: cloud-init of 100", has(r, 100, "cloud-init"), True)
-    same("commvault: 101 on 8 only", len(ways(r, 101)), 0 if NINE else 2)
+    same("commvault: 101", (len(ways(r, 101)), ways(r, 101)[-1:]), (1 if NINE else 3, [ADD_DRIVE]))
     same("commvault: no console", c("POST", "/nodes/pve/lxc/200/termproxy")[0], 403)
     command = ["give it another start command, which runs as root, and restart it"] if NINE else []
     # Only 200 has a backup. It needs no VM.Backup, because of Datastore.Allocate.
@@ -1765,6 +1769,162 @@ def settings_of_deleted_guests():
     node("for f in $(pvesm list vault --vmid 351 | awk 'NR>1{print $1}'); do pvesm free $f; done")
 
 
+def cloud_drive():
+    """A cloud-init drive that the account adds itself. Cloud-init is installed in the image."""
+    node("qm clone 102 352 --full 1 --name nodrive; qm set 352 --delete ide2,cipassword")
+    settle()
+    role("Half", "VM.Audit VM.Config.Cloudinit VM.PowerMgmt")
+    me = user("half", ("/vms/352", "Half"))
+    r, c = look(*me), Client(*me)
+    base = "/nodes/pve/qemu/352"
+    new = {"ide2": "disks:cloudinit"}
+    same("cloud drive: not claimed without VM.Config.CDROM", ways(r, 352), [])
+    same("cloud drive: refused", c("PUT", base + "/config", **new)[0], 403)
+    role("Whole", "VM.Audit VM.Config.Cloudinit VM.Config.CDROM VM.PowerMgmt")
+    me = user("whole", ("/vms/352", "Whole"))
+    r, c = look(*me), Client(*me)
+    same("cloud drive: claimed", ways(r, 352), [ADD_DRIVE])
+    same("cloud drive: with a condition", conditions(r, 352), "if cloud-init is installed in it")
+    secret = node("openssl passwd -6 -salt labsalt added-by-lab").strip()
+    same("cloud drive: adds it", c("PUT", base + "/config", cipassword=secret, ciuser="alpine", **new)[0], 200)
+    same("cloud drive: starts it", c.task("POST", base + "/status/start"), "OK")
+    same("cloud drive: the guest is up", agent_up(352), True)
+    for _ in range(20):
+        shadow = node("qm guest exec 352 -- grep ^alpine: /etc/shadow", check=False)
+        if secret in shadow:
+            break
+        time.sleep(6)
+    same("cloud drive: has the new password", secret in shadow, True)
+    node("qm stop 352; qm destroy 352 --purge 1", check=False)
+
+
+def own_pool():
+    """Pool.Allocate on /pool is enough to make a pool, also without seeing any."""
+    no_pools()
+    role("PoolMaker", "Pool.Allocate VM.Audit VM.Allocate VM.Console VM.Config.Options VM.PowerMgmt")
+    role("Allocator", "VM.Audit VM.Allocate")
+    role("Copier", "VM.Audit VM.Backup")
+    me = user("poolmaker", ("/pool", "PoolMaker"), ("/vms/200", "Copier"), ("/vms/201", "Allocator"),
+              ("/storage", "PVEDatastoreUser"), ("/sdn/zones/localnetwork/vmbr0", "PVESDNUser"))
+    r, c = look(*me), Client(*me)
+    same("own pool: claims a copy", ways(r, 200), ["back it up, restore it as a new guest in a new pool and open that"])
+    same("own pool: claims to move", ways(r, 201), ["move it into a new pool and switch its console to a root shell and restart it"])
+    same("own pool: not before", c("PUT", "/nodes/pve/lxc/201/config", cmode="shell")[0], 403)
+    same("own pool: makes it", c("POST", "/pools", poolid="mine")[0], 200)
+    same("own pool: moves the guest", c("PUT", "/pools", poolid="mine", vms=201)[0], 200)
+    same("own pool: switches the console", c("PUT", "/nodes/pve/lxc/201/config", cmode="shell")[0], 200)
+    same("own pool: stops it", c.task("POST", "/nodes/pve/lxc/201/status/stop"), "OK")
+    same("own pool: is root", open_copy("own pool", c, 201), True)
+    node("pct set 201 --delete cmode; pct stop 201; pct start 201", check=False)
+    given = {"restore": 1, "storage": "disks", "unique": 1}
+    same("own pool: backup", c.task("POST", "/nodes/pve/vzdump", vmid=200, storage="nightly", mode="stop"), "OK")
+    given["ostemplate"] = newest_backup(c, 200)
+    same("own pool: no new guest without it", c("POST", "/nodes/pve/lxc", vmid=904, **given)[0], 403)
+    same("own pool: restores", c.task("POST", "/nodes/pve/lxc", vmid=904, pool="mine", **given), "OK")
+    same("own pool: switches the console of the copy", c("PUT", "/nodes/pve/lxc/904/config", cmode="shell")[0], 200)
+    same("own pool: is root in the copy", open_copy("own pool, copy", c, 904), True)
+    node("pct stop 904; pct destroy 904", check=False)
+    no_pools()
+
+
+def lost_with_the_pool():
+    """On version 8, a guest in two pools has the rights of the first one only."""
+    if NINE:
+        return
+    no_pools()
+    node("pct stop 200; pct clone 200 343 --full 1 --hostname two; pct start 200; vzdump 343 --storage nightly --compress zstd --mode stop; "
+         "for i in first second; do pvesh create /pools --poolid $i; done; pvesh set /pools --poolid second --vms 343")
+    settle()
+    role("InFirst", "Pool.Audit VM.Audit VM.Allocate VM.Console")
+    role("InSecond", "Pool.Audit VM.Audit VM.Config.Options")
+    me = user("twopools", ("/pool/first", "InFirst"), ("/pool/second", "InSecond"), ("/storage/disks", "PVEDatastoreUser"),
+              ("/sdn/zones/localnetwork", "PVESDNUser"))
+    r, c = look(*me), Client(*me)
+    same("two pools: not claimed", ways(r, 343), [])
+    old = {"ostemplate": newest_backup(Client(*ROOT), 343), "restore": 1, "force": 1, "storage": "disks", "pool": "first"}
+    same("two pools: restores it", c.task("POST", "/nodes/pve/lxc", vmid=343, **old), "OK")
+    time.sleep(3)
+    same("two pools: may not change it", c("PUT", "/nodes/pve/lxc/343/config", cmode="shell")[0], 403)
+    node("pct stop 343; pct destroy 343 --purge 1", check=False)
+    no_pools()
+
+
+def only_in_the_backup():
+    """Ways that only the settings in the backup of a deleted guest show."""
+    node("qm clone 102 353 --full 1 --name gone; vzdump 353 --storage nightly --compress zstd --mode stop; qm destroy 353 --purge 1; "
+         "pct stop 200; pct clone 200 354 --full 1 --hostname gone2; pct start 200; pct set 354 --cmode shell; "
+         "vzdump 354 --storage nightly --compress zstd --mode stop; pct destroy 354 --purge 1")
+    settle()
+    want = ["restore its backup as a new guest and open that"]
+    role("Deployer", "VM.Audit VM.Allocate VM.PowerMgmt VM.Config.Cloudinit")
+    me = user("deployer", ("/vms", "Deployer"), ("/storage", "PVEDatastoreAdmin"), ("/sdn/zones/localnetwork", "PVESDNUser"))
+    r, c = look(*me), Client(*me)
+    same("in the backup: cloud-init claimed", (ways(r, 353), conditions(r, 353)), (want, ""))
+    given = {"archive": newest_backup(c, 353), "storage": "disks", "unique": 1}
+    same("in the backup: restores the machine", c.task("POST", "/nodes/pve/qemu", vmid=953, **given), "OK")
+    secret = node("openssl passwd -6 -salt labsalt in-the-backup").strip()
+    same("in the backup: sets a password", c("PUT", "/nodes/pve/qemu/953/config", cipassword=secret)[0], 200)
+    same("in the backup: starts it", c.task("POST", "/nodes/pve/qemu/953/status/start"), "OK")
+    same("in the backup: the guest is up", agent_up(953), True)
+    for _ in range(20):
+        shadow = node("qm guest exec 953 -- grep ^alpine: /etc/shadow", check=False)
+        if secret in shadow:
+            break
+        time.sleep(6)
+    same("in the backup: has the new password", secret in shadow, True)
+    node("qm stop 953; qm destroy 953 --purge 1", check=False)
+
+    role("ShellMaker", "VM.Audit VM.Allocate VM.PowerMgmt VM.Console")
+    me = user("shellmaker", ("/vms", "ShellMaker"), ("/storage", "PVEDatastoreAdmin"), ("/sdn/zones/localnetwork", "PVESDNUser"))
+    r, c = look(*me), Client(*me)
+    same("in the backup: shell claimed", (ways(r, 354), conditions(r, 354)), (want, ""))
+    given = {"ostemplate": newest_backup(c, 354), "restore": 1, "storage": "disks", "unique": 1}
+    same("in the backup: restores the container", c.task("POST", "/nodes/pve/lxc", vmid=954, **given), "OK")
+    same("in the backup: is root", open_copy("in the backup", c, 954), True)
+    node("pct stop 954; pct destroy 954", check=False)
+
+    # Nobody can give itself a right on a guest that is gone.
+    me = user("vmboss", ("/vms", "Administrator"), ("/storage/nightly", "PVEDatastoreUser"))
+    same("in the backup: nothing without a storage for disks", (ways(look(*me), 353), ways(look(*me), 354)), ([], []))
+    node("for i in 353 354; do for f in $(pvesm list nightly --vmid $i | awk 'NR>1{print $1}'); do pvesm free $f; done; done")
+
+
+def renamed_backup():
+    """The number in the list does not count for a file with another name."""
+    node("cd /srv/backups/dump; f=$(ls vzdump-lxc-200-*.tar.zst | tail -1); cp $f nightly-200-old.tar.zst; ls -l")
+    listed = [f for f in Client(*ROOT)("GET", "/nodes/pve/storage/nightly/content", content="backup")[1] if "nightly-200" in f["volid"]]
+    print("  listed as", listed)
+    if not listed:
+        return
+    path = "/nodes/pve/storage/nightly/content/" + urllib.parse.quote(listed[0]["volid"], safe="")
+    role("Copier", "VM.Audit VM.Backup")
+    me = user("renamed1", ("/vms/200", "Copier"), ("/storage/nightly", "PVEDatastoreUser"))
+    r, c = look(*me), Client(*me)
+    found = next(b for b in r["backups"] if b["storage"] == "nightly")
+    same("renamed: one is left", found["seen"] - found["deletable"], int("nightly-200" in str(c("GET", "/nodes/pve/storage/nightly/content")[1])))
+    same("renamed: refused", c("DELETE", path)[0], 403)
+    role("OnlyStore", "Datastore.Allocate Datastore.Audit")
+    me = user("renamed2", ("/storage/nightly", "OnlyStore"))
+    r, c = look(*me), Client(*me)
+    found = next(b for b in r["backups"] if b["storage"] == "nightly")
+    same("renamed: claimed", "delete those without a guest" in [w["how"] for w in found["ways"]], True)
+    same("renamed: deletes it", c.task("DELETE", path), "OK")
+
+
+def member_with_less():
+    """In a strong group, but with a weaker entry of its own, and it may not see why."""
+    if not NINE:  # there it makes a token for root@pam
+        return
+    role("OwnEntry", "VM.Audit User.Modify Realm.AllocateUser")
+    me = user("lessboss", ("/", "OwnEntry"), groups="admins")
+    r, c = look(*me), Client(*me)
+    same("member with less: not admin", (admin_now(c), full(r)), (False, []))
+    same("member with less: names the group", "admins" in unknown(r)[0], True)
+    same("member with less: creates a user", c("POST", "/access/users", userid="made2@pve", password="made-password", groups="admins")[0], 200)
+    same("member with less: who is admin", admin_now(Client("made2@pve", "made-password")), True)
+    node("pveum user delete made2@pve; pveum user delete lessboss@pve")
+
+
 def backup_token():
     role("Nightly", "VM.Audit VM.Backup Datastore.Audit Datastore.AllocateSpace Sys.Audit")
     me = user("nightly", ("/", "Nightly"))
@@ -1801,7 +1961,8 @@ def main():
                  privileged_container, tpm_and_devices, editor_of_users, hidden_group,
                  mover, pool_by_name, groups_without_access, what_a_restore_deletes, start_with_a_restore, clone_needs_more,
                  start_command, own_cd, balancer, replaced_devices, target_that_runs, later, snapshots,
-                 known_name, settings_of_deleted_guests,
+                 known_name, settings_of_deleted_guests, cloud_drive, own_pool, lost_with_the_pool, only_in_the_backup,
+                 renamed_backup, member_with_less,
                  odd_names, slow_storage, zones, templates, cpu_model,
                  second_factor, command_line, root, hidden_things)
     half = cases.index(deleted_guest)
