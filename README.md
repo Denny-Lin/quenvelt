@@ -10,14 +10,15 @@ one account and works out whether it can:
 - delete backups, including protected ones
 
 > **Work in progress.** It does not find everything yet (see the
-> [known gaps](https://github.com/Denny-Lin/quenvelt/issues/1), help is welcome), and the tests on
-> real servers are not finished. Use it only on systems that you own or are allowed to test.
+> [known gaps](https://github.com/Denny-Lin/quenvelt/issues/1), help is welcome), so a `no` does not
+> prove that an account is harmless. The tests on real servers are not finished. Use it only on
+> systems that you own or are allowed to test.
 
 ## Features
 
-- Answers for every guest that the account can see, that its permissions name, or that has a
-  backup which it can see
-- Explains each way: what to do, which privileges it takes and what else has to be true
+- Covers every guest that the account can see, that its permissions name, or that has a backup it
+  can see
+- Explains each way: what to do, which privileges it needs and what else has to be true
 - Follows several steps, such as joining a group first
 - Only reads: apart from the login, it sends nothing but GET requests
 - Knows which rules changed between versions, also within 8 and within 9
@@ -55,7 +56,8 @@ Backups it can delete: 4 of 5, and maybe 1 more
   ...
 ```
 
-This is part of what it printed on a test node with five guests. See
+This is part of what it printed on a test node with five guests. `100 files` is guest 100 with the
+name `files`, and `nightly` is a storage. See
 [all of it](https://github.com/Denny-Lin/quenvelt/blob/main/docs/usage.md#example).
 
 ## Installation
@@ -68,7 +70,7 @@ cd quenvelt
 python3 quenvelt.py --help
 ```
 
-If you want the command `quenvelt`, run `pipx install .` in this folder.
+To get the command `quenvelt`, run `pipx install .` in this folder.
 
 ## Usage
 
@@ -84,15 +86,14 @@ With an API token (it asks for the secret):
 python3 quenvelt.py 10.0.0.5 -u 'bob@pve!backup'
 ```
 
-If your computer does not trust the certificate of the node, `quenvelt` stops and shows the
-fingerprint. If that is the right one, add it with `--fingerprint`. In a test network, `-k` accepts any certificate.
+If your computer does not trust the certificate of the node, `quenvelt` stops and shows its
+fingerprint. If this is the fingerprint of your node, run the command again with `--fingerprint` and
+this value. Use `-k`, which accepts any certificate, only in a test network.
 
 ## Documentation
 
 - [Usage](https://github.com/Denny-Lin/quenvelt/blob/main/docs/usage.md): all options, how to read the answer, and the JSON output
 - [Ways](https://github.com/Denny-Lin/quenvelt/blob/main/docs/ways.md): what it looks for, with the privileges, and what it does not tell you
-
-If it finds nothing, that is no proof that the account is harmless.
 
 ## Contributing
 
