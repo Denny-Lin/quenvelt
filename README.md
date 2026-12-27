@@ -85,11 +85,11 @@ the answer can be `MAYBE`, with the names of the groups and users that it can ta
 | Way | Privileges |
 |---|---|
 | give itself every right on the guest | `Permissions.Modify` on it or on `/vms` |
-| run commands or set a password with the guest agent | `VM.GuestAgent.Unrestricted`, on Proxmox VE 8 `VM.Monitor`. If the agent is off, also `VM.Config.Options` and `VM.PowerMgmt` |
+| run commands or set a password with the guest agent | `VM.GuestAgent.Unrestricted`, on Proxmox VE 8 `VM.Monitor`. If the agent is off, also `VM.Config.Options`, and `VM.PowerMgmt` to restart the guest, or it works after the next restart |
 | write or read files with the guest agent, on Proxmox VE 9 | `VM.GuestAgent.FileWrite` or `VM.GuestAgent.FileRead`, and the same if the agent is off |
 | set a new password or SSH key with cloud-init | `VM.Config.Cloudinit`. Before qemu-server 9.2.11, `VM.Config.Network` is enough. If the guest has no cloud-init drive, `VM.Config.CDROM` to add one. `VM.PowerMgmt` to restart the guest, or it works after the next restart |
 | start a virtual machine from another CD | `VM.Config.CDROM`, `VM.PowerMgmt`, `VM.Console`, and `Datastore.Audit` or `Datastore.AllocateSpace` on a storage with a CD image. With `Datastore.AllocateTemplate` as well, it can bring its own |
-| start a virtual machine from a CD image that works without a console | `VM.Config.CDROM`, `VM.Config.Disk` for the boot order, `VM.PowerMgmt`, and `Datastore.AllocateTemplate` with one of the two rights above on a storage for CD images |
+| start a virtual machine from a CD image that works without a console | `VM.Config.CDROM`, `VM.Config.Disk` for the boot order, and `Datastore.AllocateTemplate` with one of the two rights above on a storage for CD images. `VM.PowerMgmt` to restart the guest, or it works after the next restart |
 | restart a virtual machine and start a root shell from its boot menu | `VM.Console` and `VM.PowerMgmt`. Works on many Linux guests, because few boot menus have a password. `VM.Console` alone is enough if the guest restarts on Ctrl+Alt+Del |
 | turn the console of a container into a root shell | `VM.Console`, `VM.Config.Options` and `VM.PowerMgmt` |
 | give a container another start command, which runs as root | `VM.Config.Options` and `VM.PowerMgmt`, on Proxmox VE 9 since pve-container 6.0.15 |
@@ -99,12 +99,16 @@ the answer can be `MAYBE`, with the names of the groups and users that it can ta
 | copy the guest and open the copy | `VM.Clone`, or `VM.Backup`, on the guest |
 | open an existing backup as a new guest, also of a guest that is deleted | `VM.Backup` on the old guest, or `Datastore.Allocate` on the storage with the backup |
 | restore a backup over another guest that the account controls, whose data is then lost | the same, and `VM.Allocate` or `VM.Backup` on that guest |
-| on Proxmox VE 8, restore a backup over the same guest, which puts it into a pool of the account | `VM.Allocate` on the pool. The guest has to be off, not protected, and in no pool or in one that comes later in the alphabet. The account needs the name of the backup |
+| restore a backup over the same guest, which puts it into a pool where the account may do more | `VM.Backup` or `VM.Allocate` on the guest, on Proxmox VE 8 `VM.Allocate` on the pool is enough. The guest must not be protected, and must be in no pool or in one that comes later in the alphabet. `VM.PowerMgmt` to stop it if it runs. This deletes its snapshots, and all disks of a container that are not in the backup |
 
 Proxmox VE asks for no right on a backup that goes back to its old number, so the name of the
 backup is enough. It has the number of the guest and the time of the backup in it, and the log of
 the backup job shows it. This also works for guests that are deleted. A note says so if the
 account can use it.
+
+Some ways work after the next restart of the guest. An account that can make a backup of it does
+not have to wait for that, because a backup in the mode `stop` restarts a running guest. This
+does not work if the guest is in high availability.
 
 The last four and a restore of a container over itself also need:
 
@@ -116,8 +120,9 @@ The last four and a restore of a container over itself also need:
 - `SDN.Use` on every network of the guest. With `VM.Config.Network` on the copy, a restore can
   also leave the network out, or on Proxmox VE 8 use another one
 - for a new guest, `VM.Allocate` and whatever opens it, on `/vms` or in a pool. `VM.PowerMgmt` to
-  start it, but not for a restore on Proxmox VE 8. The backup of a template of a container becomes
-  a template again, so this also needs `VM.Clone` and always `VM.PowerMgmt`
+  start it, but not for a restore on Proxmox VE 8, unless the copy then needs another CD or a
+  cloud-init drive. The backup of a template of a container becomes a template again, so this also
+  needs `VM.Clone` and always `VM.PowerMgmt`
 - `Mapping.Use` on every mapped device of the guest, and for a clone also on its CPU model if the
   cluster has its own. With `VM.Config.HWType` on the copy, a restore can replace USB devices and
   the random number generator of the node
