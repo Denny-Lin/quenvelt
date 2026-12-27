@@ -2943,6 +2943,10 @@ class Guests(unittest.TestCase):
         shell, tty = ({"cmode": name, "rootfs": "disks:x-100"} for name in ("shell", "tty"))
         want = "go back to its snapshot {} and start it, which loses everything newer, and {}"
         opens = "open its console, which is a root shell"
+        # With this one, it does not have to read the others.
+        found = self.back(tty, {"old": AssertionError("not needed"), "new": shell},
+                          ["VM.Snapshot.Rollback", "VM.PowerMgmt", "VM.Console"])[0]
+        self.assertEqual(how(found), [want.format("new", opens)])
         right, other, power = "VM.Snapshot.Rollback", "VM.Snapshot", "VM.PowerMgmt"
         for mine in ([right], [other], [right, other]):
             found, unknown = self.back(tty, {"old": shell}, ["VM.Console", *mine])
@@ -5788,6 +5792,22 @@ class Roots(unittest.TestCase):
                                     **{**more, f"{qemu}/pending": [], f"{qemu}/agent/info": info})
                 self.assertEqual(how(found), [want.format("guest 100, restart it")] * (
                     fine or now is good))
+
+    def test_change_an_older_state_for_a_folder(self):
+        """It may set the size of the memory, but not switch off that this can change."""
+        now = {"agent": 1, "memory": 512, "numa": 1, "hotplug": "memory"}
+        old, qemu = {"agent": 1}, "/nodes/one/qemu/100"
+        info = {"result": {"supported_commands": [{"name": name, "enabled": 1} for name in (
+            "guest-exec", "guest-exec-status")]}}
+        for right, setting in (("Memory", "memory=2048"), ("CPU", "numa=1"), ("Network", None)):
+            found = self.folder(
+                *["VM.Config.Disk", "VM.PowerMgmt", "VM.Monitor", "VM.Snapshot.Rollback"],
+                f"VM.Config.{right}", version="8.4.1", config=now,
+                **{f"{qemu}/snapshot": [{"name": "old", "snaptime": 5}], f"{qemu}/pending": [],
+                   f"{qemu}/snapshot/old/config": old, f"{qemu}/agent/info": info})
+            self.assertEqual(how(found), [
+                "share a folder of node one, such as /etc, with guest 100 with "
+                f"{setting}, restart it and change it as root in there"] * bool(setting))
 
     def test_share_it_with_a_copy(self):
         """It may not change the guest itself, but a clone of it."""

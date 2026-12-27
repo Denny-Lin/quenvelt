@@ -3250,10 +3250,10 @@ class Guests:
                     continue
                 if not memory and how.startswith("press Ctrl+Alt+Del"):
                     how, more = how.partition(" and ")[2], has_open_menu(saved)
-                every = dict.fromkeys([*needs, *step["needs"]])
+                wants = dict.fromkeys([*needs, *step["needs"]])
                 reads = {"reads": True} if step.get("reads") else {}
                 only_if = also(only, locked, more)
-                ways.append(way(f"{first} and {how}", *every, only=only_if, then=saved, **reads))
+                ways.append(way(f"{first} and {how}", *wants, only=only_if, then=saved, **reads))
             if is_sure(ways) and not every:
                 break
         return ways if every else best(ways)
@@ -4243,11 +4243,7 @@ class Guests:
                 ways = self.rollback_ways(guest, config, mine, direct, True)
                 ways += self.itself_ways(guest, config, sources, mine, True)
                 found.append((guest, [step for step in ways if step.get("then")]))
-            newer = {node: self.release(node).has(SHARES_WITHOUT_SIZE) for node in self.nodes.names}
-            self.made[key] = [
-                machine for machine in self.machines(found)
-                if kind == "lxc" or not no_folder(machine.config, newer[machine.node])
-            ]
+            self.made[key] = self.machines(found)
         return self.made[key]
 
     @staticmethod
