@@ -961,10 +961,13 @@ def not_propagated():
     me = user("stayer3")
     node("pveum acl modify /access --propagate 0 --users stayer3@pve --roles Administrator")
     r, c = look(*me), Client(*me)
-    same("not propagated: full control", ('add stayer3@pve to the group "admins", which can do everything' in full(r),
+    way_in = 'add stayer3@pve to the group "admins", which can do everything' if NINE else ROOT_TOKEN
+    same("not propagated: full control", (way_in in full(r),
                                           "Permissions.Modify on /access/groups" in str(r["full_control"])), (True, True))
     same("not propagated: may not join", c("PUT", "/access/users/stayer3@pve", groups="admins", append=1)[0], 403)
+    same("not propagated: no token yet", makes_token(c, "root@pam"), 403)
     same("not propagated: changes /access", c("PUT", "/access/acl", path="/access", users="stayer3@pve", roles="Administrator", propagate=1)[0], 200)
+    same("not propagated: a token for root on 8 only", makes_token(c, "root@pam"), 403 if NINE else True)
     same("not propagated: joins", c("PUT", "/access/users/stayer3@pve", groups="admins", append=1)[0], 200)
     same("not propagated: is admin", admin_now(c), True)
     node("pveum user delete stayer3@pve")
@@ -1768,6 +1771,8 @@ def upload(c, storage, name, data):
 
 def balancer():
     """What a load balancer for Proxmox asks for. It can send guests to another cluster, here to the same node."""
+    node("qm start 101", check=False)
+    settle()
     role("Balancer", "Datastore.Audit Sys.Audit VM.Audit VM.Migrate")
     me = user("balancer", ("/", "Balancer"))
     r, c = look(*me), Client(*me)
@@ -2149,7 +2154,13 @@ def only_in_the_backup():
     role("Deployer", "VM.Audit VM.Allocate VM.PowerMgmt VM.Config.Cloudinit")
     me = user("deployer", ("/vms", "Deployer"), ("/storage", "PVEDatastoreAdmin"), ("/sdn/zones/localnetwork", "PVESDNUser"))
     r, c = look(*me), Client(*me)
-    same("in the backup: cloud-init claimed", (ways(r, 353), conditions(r, 353)), (want, ""))
+    # To read the settings in a backup, version 8 always asks for VM.Backup.
+    unread = "if it has a cloud-init drive and if its settings, which could not be read, need no other right"
+    same("in the backup: cloud-init claimed", (ways(r, 353), conditions(r, 353)), (want, "" if NINE else unread))
+    if not NINE:
+        node("pveum role modify Deployer --privs 'VM.Audit VM.Allocate VM.PowerMgmt VM.Config.Cloudinit VM.Backup'")
+        r = look(*me)
+        same("in the backup: cloud-init claimed after reading it", (ways(r, 353), conditions(r, 353)), (want, ""))
     given = {"archive": newest_backup(c, 353), "storage": "disks", "unique": 1}
     same("in the backup: restores the machine", c.task("POST", "/nodes/pve/qemu", vmid=953, **given), "OK")
     secret = node("openssl passwd -6 -salt labsalt in-the-backup").strip()
@@ -2164,7 +2175,7 @@ def only_in_the_backup():
     same("in the backup: has the new password", secret in shadow, True)
     node("qm stop 953; qm destroy 953 --purge 1", check=False)
 
-    role("ShellMaker", "VM.Audit VM.Allocate VM.PowerMgmt VM.Console")
+    role("ShellMaker", "VM.Audit VM.Allocate VM.PowerMgmt VM.Console" + ("" if NINE else " VM.Backup"))
     me = user("shellmaker", ("/vms", "ShellMaker"), ("/storage", "PVEDatastoreAdmin"), ("/sdn/zones/localnetwork", "PVESDNUser"))
     r, c = look(*me), Client(*me)
     same("in the backup: shell claimed", (ways(r, 354), conditions(r, 354)), (want, ""))
