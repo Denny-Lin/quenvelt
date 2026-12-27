@@ -1,5 +1,8 @@
 # quenvelt
 
+> **Work in progress.** This is an early version that is still being written and tested. It misses
+> some ways, and the tests on real servers are not finished. See [Status](#status).
+
 **Show how far one Proxmox VE account or API token can reach.** For Proxmox VE 8 and 9.
 
 A backup job, a monitoring script or a helpdesk account on Proxmox VE often has more rights than
