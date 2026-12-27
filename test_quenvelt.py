@@ -591,6 +591,16 @@ class FullControl(unittest.TestCase):
         one, two = "User.Modify on /access/groups/leads", "User.Modify on /access/groups/x"
         self.assertEqual([step["needs"] for step in found], [[one, two], [one, realm]])
 
+    def test_an_entry_between_two_paths(self):
+        """It may take away what comes from above, if nobody knows for whom it is."""
+        for path, want in ((None, True), ("/", True), ("/vms", True), ("/vms/1000", True),
+                           ("/storage/vms", True), ("/vms/100", False)):
+            entries = [entry("ops", "PVEAuditor", path)] if path else []
+            for privs in (["Sys.Audit"], []):
+                rights = quenvelt.Rights(Fake({"/access": privs}, answers={
+                    "/access/acl": entries}))
+                self.assertIs(rights.goes_down("/vms", "/vms/100"), want or not privs, path)
+
     def test_a_limited_token_makes_a_full_one_for_its_own_user(self):
         users = [{"userid": "bob@pve"}, {"userid": "root@pam"}]
         groups = [{"groupid": "x", "users": "bob@pve"}]
@@ -4974,6 +4984,8 @@ class Backups(unittest.TestCase):
             ({"/storage/bk": SPACE, "/vms/100": move, "/pool/lab": [*fill, "VM.Backup"]}, (),
              [moved]),
             ({"/storage/bk": SPACE, "/vms/100": move, "/pool/lab": fill}, (), []),
+            ({"/storage/bk": SPACE, "/vms/100": move[1:], "/pool/lab": [*fill, "VM.Backup"]}, (),
+             []),
             ({"/storage/bk": [AUDIT], "/vms/100": ["Permissions.Modify"]}, (), []),
         ):
             fake = Fake(rights, {"/vms": below}, answers={
@@ -7034,6 +7046,66 @@ class Mapped(unittest.TestCase):
             busy = [self.ways(kind, a, a, status="running")[0]["only"] for a in (one, both)]
             self.assertEqual(["is free" in only for only in busy], [kind == "pci", False])
 
+    def test_a_device_that_another_guest_uses(self):
+        """Only one guest at a time can have it. Here, a stopped one that starts needs it."""
+        mine = ["VM.Audit", "VM.PowerMgmt", "VM.Console", "VM.Config.Cloudinit"]
+        wait = "if the device {} is free"
+        for own, others, status, want in (
+            ("mapping=x", "mapping=x", "running", "x"), ("mapping=x", "mapping=x", "unknown", "x"),
+            ("mapping=x", "mapping=x", "stopped", None),
+            ("mapping=x", "mapping=y", "running", None),
+            ("mapping=x,mdev=a", "mapping=x,mdev=a", "running", None),
+            ("mapping=x", "mapping=x,mdev=a", "running", None),
+            ("0000:01:00.0", "host=01:00.0,pcie=1", "running", "0000:01:00.0"),
+            ("01:00", "0000:01:00.1", "running", "01:00"),
+            ("01:00.1", "01:00", "running", "01:00.1"),
+            ("01:00.0", "01:00.1", "running", None), ("01:00.0", "02:00.0", "running", None),
+            ("03:00;01:00", "01:00", "running", "01:00"),
+        ):
+            for node, count in (("one", 1), ("two", 0)):
+                config = {"ostype": "l26", "scsi0": "disks:vm-100-disk-0",
+                          "ide2": "disks:vm-100-cloudinit,media=cdrom"}
+                fake = Fake({"/vms/100": mine, "/vms/101": ["VM.Audit"]}, answers={
+                    "/nodes": [{"node": "one"}, {"node": "two"}],
+                    "/cluster/resources": [
+                        guest(100, status="stopped"), guest(101, status=status, node=node)],
+                    "/nodes/one/qemu/100/config": {**config, "hostpci0": own},
+                    f"/nodes/{node}/qemu/101/config": {"hostpci3": others},
+                    f"/nodes/{node}/qemu/101/status/current": {"status": status}})
+                found = quenvelt.examine(fake, "bob@pve")["guests"][0]["ways"]
+                self.assertTrue(found)
+                told = [wait.format(want) in step.get("only", "") for step in found]
+                self.assertEqual(set(told), {bool(want and count)}, (own, others, status, node))
+                if not (want and count):
+                    self.assertNotIn("only", found[0])
+
+    def test_a_copy_over_another_guest(self):
+        """This one stops, but not the guest of the backup, which may use the device alone."""
+        config = {"ostype": "l26", "scsi0": "disks:vm-100-disk-0", "hostpci0": "mapping=x",
+                  "ide2": "disks:vm-100-cloudinit,media=cdrom"}
+        over = ["VM.Audit", "VM.Backup", "VM.Console", "VM.PowerMgmt", "VM.Config.Cloudinit"]
+        for status, uses, there, want in (
+            ("running", None, "stopped", True), ("unknown", None, "stopped", True),
+            ("stopped", None, "stopped", False), ("stopped", "mapping=x", "running", False),
+            ("running", None, "running", True),
+        ):
+            fake = Fake({"/vms/100": ["VM.Audit"], "/vms/101": over, "/storage/disks": SPACE,
+                         "/storage/bk": WHOLE_STORAGE, "/mapping/pci/x": ["Mapping.Use"]}, answers={
+                "/cluster/resources": [guest(100, status=status), guest(101, status=there)],
+                "/nodes/one/storage": [DISKS, BACKUPS],
+                "/nodes/one/storage/bk/content?backup": [backup(100, 1)],
+                "/nodes/one/vzdump/extractconfig": "".join(
+                    f"{name}: {value}\n" for name, value in config.items()),
+                "/cluster/mapping/pci": [{"id": "x", "map": ["node=one,path=0000:01:00.0"]}],
+                "/nodes/one/qemu/100/status/current": {"status": status},
+                "/nodes/one/qemu/100/config": config,
+                "/nodes/one/qemu/101/config": {"hostpci0": uses} if uses else {}})
+            found = [step for step in quenvelt.examine(fake, "bob@pve")["guests"][0]["ways"]
+                     if "over guest 101" in step["how"]]
+            self.assertEqual(len(found), 1, (status, uses, there))
+            told = "if the device x is free" in found[0].get("only", "")
+            self.assertEqual(told, want, (status, uses, there))
+
     def test_a_device_that_is_not_right(self):
         for kind in self.KINDS:
             word = "errors" if kind == "usb" else "checks"
@@ -7109,6 +7181,16 @@ class Disks(unittest.TestCase):
         self.assertIn(quenvelt.DISK_ELSEWHERE, found[0]["unknown"])
         self.assertEqual(how(found[1]["ways"]), ["start its disk as a new guest and open that"])
         self.assertEqual(found[1]["unknown"], [])
+        # The same goes for a copy of that disk.
+        rights.update({"/vms/101": ["VM.Audit", "VM.Clone"], "/storage/disks": [AUDIT, *SPACE]})
+        found = self.examine(rights, new=new, kinds=("lxc", "qemu"), **{
+            "/cluster/resources": [guest(100, "lxc"), guest(101, status="stopped")],
+            "/nodes/one/qemu/101/config": {
+                "net0": "virtio=AA:BB,bridge=vmbr0", "scsi0": "disks:vm-101-disk-0"}})["guests"]
+        self.assertEqual(found[0]["ways"], [])
+        self.assertIn(quenvelt.DISK_ELSEWHERE, found[0]["unknown"])
+        self.assertEqual(how(found[1]["ways"]),
+                         ["start a copy of its disk as a new guest and open that"])
 
     def test_a_storage_that_is_not_for_virtual_machines(self):
         """None starts with a disk from there, but one that runs takes it."""
@@ -8186,14 +8268,56 @@ class Disks(unittest.TestCase):
     def test_what_is_no_disk(self):
         for item in ({"volid": "disks:vm-100-state-before"}, {"volid": "disks:vm-100-cloudinit"},
                      {"volid": "disks:100/vm-100-cloudinit.qcow2"},
-                     {"volid": "disks:vm-100-disk-1", "size": 540672},
-                     {"volid": "disks:vm-100-disk-1", "size": 4 << 20},
                      {"volid": "disks:vm-100-disk-1", "vmid": None},
                      {"volid": "disks:vm-100-disk-1", "content": "iso"}):
             listed = {self.LISTED: [{"vmid": 100, "content": "images", **item}]}
             self.assertEqual(self.ways(config={"scsi0": "none"}, **listed), [], item)
-        listed[self.LISTED][0].update(content="images", size=5 << 20, volid="disks:vm-100-disk-1")
-        self.assertEqual(len(self.ways(config={"scsi0": "none"}, **listed)), 1)
+
+    def test_a_disk_does_not_help_if_it_has_a_better_way(self):
+        """The best one of its other ways counts, not the last one."""
+        mine = ["VM.Audit", "VM.Console", "VM.PowerMgmt"]
+        found = []
+        for more in ([], ["VM.Config.Cloudinit"]):
+            report = self.examine(
+                {"/vms/100": mine + more, "/vms/101": ["VM.Audit", ADMIN],
+                 "/storage/disks": WHOLE_STORAGE},
+                **{"/nodes/one/qemu/100/config": {
+                    "ostype": "win11", "scsi0": "disks:vm-100-disk-0",
+                    "ide2": "disks:vm-100-cloudinit,media=cdrom"}})
+            found.append(how(report["guests"][0]["ways"]))
+        disk = "stop it, attach its disk to guest 101 and open it there"
+        self.assertIn(disk, found[0])
+        self.assertNotIn(disk, found[1])
+        self.assertTrue(found[1])
+
+    def test_a_small_disk(self):
+        """It may only have the settings of the firmware, but nobody says so."""
+        new = ["VM.Allocate", "VM.Config.Disk", "VM.PowerMgmt", "VM.Console"]
+        small = {"vmid": 100, "content": "images", "volid": "disks:vm-100-disk-0"}
+        large = {**small, "volid": "disks:vm-100-disk-1", "size": 5 << 20}
+        for kind in ("qemu", "lxc"):
+            for size, count in ((540672, 1), (4 << 20, 1), ((4 << 20) + 1, 0), (None, 0)):
+                items = [{**small, "size": size, "volid": f"disks:{name}",
+                          "content": "images" if kind == "qemu" else "rootdir"}
+                         for name in ("vm-100-disk-0",)]
+                found = self.ways(config={"scsi0": "none"}, kinds=(kind, kind),
+                                  **{self.LISTED: items})
+                self.assertEqual(len(found), 1, (kind, size))
+                told = quenvelt.FIRMWARE in found[0].get("only", "")
+                self.assertEqual(told, bool(count) and kind == "qemu", (kind, size))
+        # No system starts from it, and it changes nothing for the large one.
+        for mine in (["VM.Audit"], ["VM.Audit", ADMIN]):
+            unseen = {"/vms/101": mine, "/storage/disks": WHOLE_STORAGE + SPACE}
+            found = []
+            for items in ([large], [large, {**small, "size": 540672}],
+                          [{**small, "size": 540672}]):
+                report = self.examine(unseen, new=new, **{
+                    self.LISTED: items, "/cluster/resources": [guest(101)]})
+                found.append([entry["ways"] for entry in report["guests"] if entry["id"] == 100])
+            self.assertEqual(found[1], found[0])
+            self.assertEqual(len(found[0]), 1)
+            told = [how(ways) for ways in found[2]]
+            self.assertFalse([line for line in told if any("start" in words for words in line)])
 
     def test_start_a_disk_that_no_guest_uses(self):
         """An old system may still be on it."""
@@ -10107,6 +10231,8 @@ class Changes(unittest.TestCase):
             self.assertEqual(old, [] if only is None else [only], version)
         self.assertEqual(how(ways(net, store)), [
             f"remove the permissions of bob@pve on {lan}, /storage/disks{end}"])
+        self.assertIn("with libpve-access-control 9.2.3 or later",
+                      ways(net, store, version="9.2.1")[0]["only"])
         # The rights of a pool do not count for new guests in it while it has less there.
         acl[1] = entry("bob@pve", "New", "/pool")
         self.assertEqual(ways(entry("bob@pve", "Pool", "/pool/lab"), pools={"lab": []})[0]["how"],

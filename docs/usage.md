@@ -69,7 +69,7 @@ something special. Only in the Windows Command Prompt, leave them out.
 | `-u` | the account or API token, see above |
 | `-p` | password, or secret of the token. If you leave it out, `quenvelt` asks for it. With `-p` it ends up in the history of your shell, and other users of your computer can see it while the program runs |
 | `-P` | port, if it is not 8006 |
-| `--fingerprint` | accept only the certificate with this SHA-256 fingerprint. By default, a node has a certificate that it made itself, which your computer does not trust. To compare the fingerprint, open the node in the web interface, then System, Certificates. Select `pveproxy-ssl.pem`, or `pve-ssl.pem` if there is no such file, and click View Certificate |
+| `--fingerprint` | accept only the certificate with this SHA-256 fingerprint. By default, a node has a certificate that it made itself, which your computer does not trust. To compare the fingerprint, open the node in the web interface, then System, Certificates. Select `pveproxy-ssl.pem`, or `pve-ssl.pem` if there is no such file, and click View Certificate. This takes an account with `Sys.Audit` on the node |
 | `-k` | accept any certificate, only for a test network. Not together with `--fingerprint` |
 | `--json` | print the result as JSON |
 
@@ -90,7 +90,8 @@ Exit code: 0 done, whatever it found, 1 error, 2 wrong usage, 130 stopped with C
   knows of nothing else that is needed. It does not try it.
 - **`Without it:`** comes after certain full control. The account has all guests and backups then,
   and the lists below only show what it could do without that.
-- The line that starts with **`with`** below a way lists the privileges that this way needs.
+- The line that starts with **`with`** below a way lists the privileges that this way needs. After a
+  step that logs in as another account, they are those of that account.
 - **Conditions** are in brackets after a way. `if` is something that `quenvelt` could not find out,
   or that you have to do, such as connecting to another node. `with` names the package version that
   is needed. `once` and `after` are things that have not happened yet, such as somebody starting the
@@ -98,11 +99,13 @@ Exit code: 0 done, whatever it found, 1 error, 2 wrong usage, 130 stopped with C
 - **`MAYBE`**: all ways to full control have a condition, or there are only leads, such as a group
   that the account can join without seeing what the group may do.
 - **`Guests it can take over`** counts every guest with at least one way in, even if all its ways
-  have a condition. Look for a way without brackets to find the certain ones.
+  have a condition. Look for a way without a condition to find the certain ones. The number after
+  `of` is how many guests this account can find, with deleted ones that still have backups or disks.
+  The cluster can have more.
 - **`Guests where ways may be missing`**: something could not be read, such as the settings of the
   guest, or was not looked into. The line below the guests says what.
-- **`Guests it can only read from`**: the account can read files or memory of these guests, but not
-  take them over.
+- **`Guests it can only read from`**: the account can read files or memory of these guests, but
+  `quenvelt` found no way to take them over.
 - **`What else it can do`**: rights on the cluster, nodes, storages, networks, devices and realms
   that may lead further. `quenvelt` only follows some of them, such as new realms and shared
   folders, and only for the ways in [ways.md](ways.md). It leaves this out if full control is
@@ -117,7 +120,8 @@ Exit code: 0 done, whatever it found, 1 error, 2 wrong usage, 130 stopped with C
 
 A line can have several steps, such as `take bob@pve out of the group "guests" and run commands
 ...`. The account does them in this order, and the privileges below are for all of them. A privilege
-without a path is one on the guest itself.
+without a path is one on the guest itself. If several end with one guest, such as `VM.Allocate,
+VM.PowerMgmt on a new guest`, all of them are on that one.
 
 Be careful if you use a way in a test. Some restart a guest, replace it with its backup, or change
 the password of a real user. Read the whole line, and expect a stop or restart wherever it lists
@@ -165,5 +169,6 @@ An entry in `backups`:
 | `ways` | the ways to delete them |
 | `unknown` | why there may be more backups |
 
-A way has `how` and `needs` (the privileges). `only` has the text in brackets, if there is one: a
-condition or a hint, see above. With `"reads": true` it only reads.
+A way has `how` and `needs` (the privileges, one entry can hold several on the same guest). `only`
+has the text in brackets, if there is one: a condition or a hint, see above. With `"reads": true` it
+only reads.
