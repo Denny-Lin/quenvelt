@@ -11963,8 +11963,8 @@ class Together(unittest.TestCase):
         now, shell = "VM.Console", "open its console, which is a root shell"
         for more, count in (([now, "VM.Allocate"], 1), ([now], 0), (["VM.Allocate"], 1)):
             roles = {"mine": ["VM.Audit", *more], "other": ["VM.Audit"],
-                     "pool": ["Pool.Allocate", "VM.Config.Disk", now],
-                     "less": ["Pool.Allocate", now], "stores": WHOLE_STORAGE,
+                     "pool": ["Pool.Allocate", "Pool.Audit", "VM.Config.Disk", now],
+                     "less": ["Pool.Allocate", "Pool.Audit", now], "stores": WHOLE_STORAGE,
                      "see": ["Sys.Audit", "Pool.Audit"]}
             acl = [entry("bob@pve", role, path) for role, path in (
                 ("mine", "/vms/100"), ("other", "/vms/200"), ("pool", "/pool/lab"),
@@ -11982,7 +11982,7 @@ class Together(unittest.TestCase):
             first = "" if now in more else "move it into the pool first and "
             self.assertEqual(how(ways[100]), [first + shell])
             into = [step for step in ways[200] if "to guest 100" in step["how"]]
-            self.assertEqual(len(into), count)
+            self.assertEqual(how(into), ["attach its disk to guest 100 and open it there"] * count)
             for step in into:
                 self.assertIn("VM.Config.Disk on /pool/lab", step["needs"])
 
@@ -12017,6 +12017,29 @@ class Together(unittest.TestCase):
             self.assertEqual(len(found), int(want is not None), case)
             for step in found:
                 self.assertTrue(step["only"].startswith(want), (case, step["only"]))
+
+    def test_a_pool_for_a_guest_that_is_open_already(self):
+        """A sure way into it now does not end the search, if a pool lets it change more."""
+        plug = "VM.Config.HWType"
+        for pools, count in (({"some": [], "lab": [plug]}, 1), ({"some": []}, 0)):
+            roles = {name: ["Pool.Allocate", "Pool.Audit", *more] for name, more in pools.items()}
+            roles.update(mine=["VM.Audit", "VM.Allocate", "VM.Config.Disk", "VM.Config.Cloudinit",
+                               "VM.PowerMgmt"], folders=["Mapping.Modify", "Mapping.Use"],
+                         see=["Sys.Audit", "Pool.Audit"])
+            acl = [entry("bob@pve", name, f"/pool/{name}") for name in pools]
+            acl += [entry("bob@pve", role, path) for role, path in (
+                ("mine", "/vms/100"), ("folders", "/mapping/dir"), ("see", "/access"),
+                ("see", "/pool"))]
+            fake = Cluster("bob@pve", acl, roles, pools={name: [] for name in pools}, **{
+                "/pools": [{"poolid": name} for name in pools], "/cluster/resources": [guest(100)],
+                "/nodes/one/qemu/100/config": {
+                    **self.BOOT, "memory": 2048, "hotplug": "disk,memory", "scsi0": "disks:x",
+                    "ide2": "disks:vm-100-cloudinit,media=cdrom"}})
+            report = quenvelt.examine(fake, "bob@pve")
+            self.assertEqual(how(report["guests"][0]["ways"]),
+                             ["set a new password or SSH key with cloud-init and restart it"])
+            self.assertEqual([f"{plug} on /pool/lab" in step["needs"]
+                              for step in report["full_control"]], [True] * count)
 
     def test_a_restart_with_the_right_of_the_next_pool(self):
         """The guest gets the disk in the old pool, and shows it after a restart in the new one."""
@@ -12165,6 +12188,24 @@ class Together(unittest.TestCase):
             self.assertEqual(len(keys), int(want != 0), status)
             for step in keys:
                 self.assertEqual("if it runs now" in step["only"], bool(want), status)
+
+    def test_a_copy_of_a_disk_in_a_folder_with_zeros(self):
+        """The server asks for the right on /vms/00200 then, which nobody has an entry for."""
+        for folder, above, want in (("200", [], "VM.Clone"), ("00200", [], None),
+                                    ("00200", ["VM.Clone"], "VM.Clone on /vms/00200")):
+            for name in ("vm-200-disk-0.raw", "vm-200-disk-0.qcow2"):
+                disk = f"disks:{folder}/{name}"
+                rights = {"/vms/101": ["VM.Audit", "VM.Config.Disk", AGENT_RIGHT],
+                          "/vms/200": ["VM.Audit", "VM.Clone"], "/vms": above,
+                          "/storage/disks": [AUDIT, *SPACE]}
+                fake = Fake(rights, {"/vms": above}, answers={
+                    "/nodes/one/storage": [DISKS],
+                    "/cluster/resources": [guest(101), {**guest(200), "status": "stopped"}],
+                    "/nodes/one/qemu/101/config": {"ostype": "win10", "agent": 1},
+                    "/nodes/one/qemu/200/config": {"ostype": "win10", "scsi0": disk}})
+                ways = quenvelt.examine(fake, "bob@pve")["guests"][-1]["ways"]
+                copies = [step for step in ways if "copy its disk to guest 101" in step["how"]]
+                self.assertEqual([step["needs"][0] for step in copies], [want] if want else [])
 
     def test_a_lock_only_keeps_it_from_more_than_the_files(self):
         """Nobody has to stop the owner of the disk, so the disk opens at once."""

@@ -5411,9 +5411,12 @@ class Guests:
             other = owner != int(guest["vmid"])
             hidden = self.rights.unsure(f"/vms/{owner}", f"guest {owner}") if other else None
             source = owners.get(owner) if other else None if gone else guest
-            clone = source and held(source["mine"], "VM.Clone")
+            clone, on = source and source["mine"], f" on guest {owner}" if other else ""
+            if source and str(owner) != owner_in_volume(disk.volume):  # no entry is for this path
+                clone, on = self.rights.below("/vms"), f" on /vms/{owner_in_volume(disk.volume)}"
+            clone = source and held(clone, "VM.Clone")
             if clone and disk.kind == "qemu" and self.takes("qemu", disk):
-                clone += f" on guest {owner}" if other else ""
+                clone += on
                 where = nodes & {source["node"]} if source["visible"] else nodes
                 contents = "images", "vm-vol"
                 spaces = {node: storage_for(self.storages, node, *contents) for node in where}
