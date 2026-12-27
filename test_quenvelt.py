@@ -4149,6 +4149,12 @@ class Cluster(Fake):
             **answers,
         })
 
+    @staticmethod
+    def parents(path):
+        """The path and those above it, which the server lists as well."""
+        parts = path.strip("/").split("/")
+        return ["/" + "/".join(parts[: end + 1]) for end in range(len(parts))]
+
     def level(self, who, path, last):
         """The roles that come from the entries on this path, or None if there are none."""
         for kinds in (("user", "token"), ("group",)):
@@ -4193,7 +4199,8 @@ class Cluster(Fake):
         if url == "/access/permissions":
             paths = [params["path"]] if "path" in params else {
                 "/", "/access", "/access/groups", "/nodes", "/pool", "/sdn", "/storage", "/vms",
-                *(e["path"] for e in self.acl), *(m for some in self.pools.values() for m in some)}
+                *(parent for e in self.acl for parent in self.parents(e["path"])),
+                *(member for some in self.pools.values() for member in some)}
             found = {path: self.rights_of(params.get("userid", self.user), path) for path in paths}
             return {path: privs for path, privs in found.items() if privs}
         if url == "/pools":
@@ -4318,6 +4325,12 @@ class Changes(unittest.TestCase):
             "User.Modify on /access/groups", "Realm.AllocateUser on /access/realm/pve",
             "Sys.Modify on /access"])
         self.assertEqual(report["unknown"], [])
+        # It is enough that it may change these groups, and make users in one realm.
+        few = [self.BOB[0], *(entry("bob@pve", "PVEUserAdmin", f"/access/{name}")
+                              for name in ("groups/tools", "groups/big", "realm/pve"))]
+        report = self.cluster(*acl, groups=groups, who=few).examine()
+        self.assertIn('create a new user in the groups "big" and "tools"',
+                      how(report["full_control"])[0])
         # One of the two is not enough.
         for name in groups:
             some = {other: groups[other] for other in groups if other != name}
