@@ -194,6 +194,7 @@ def best(report, number):
 
 
 UNSEEN = "if no entry on /vms takes its rights away"  # the account does not see all permissions
+CLOUD = "if cloud-init is installed in it"
 
 
 def has(report, number, words):
@@ -3616,7 +3617,7 @@ def later():
     me = user("cloudy", ("/vms/102", "CloudOnly"), ("/storage/nightly", "PVEDatastoreUser"))
     r, c = look(*me), Client(*me)
     step = r["guests"][0]["ways"]
-    same("later: claimed", [(w["how"], w.get("only")) for w in step], [("set a new password or SSH key with cloud-init and restart it with a backup", None)])
+    same("later: claimed", [(w["how"], w.get("only")) for w in step], [("set a new password or SSH key with cloud-init and restart it with a backup", CLOUD)])
     before = node("qm guest exec 102 -- grep ^alpine: /etc/shadow")
     same("later: sets a password", c("PUT", "/nodes/pve/qemu/102/config", cipassword="later-password")[0], 200)
     same("later: may not restart it", c("POST", "/nodes/pve/qemu/102/status/stop")[0], 403)
@@ -3947,7 +3948,7 @@ def cloud_drive():
     me = user("whole", ("/vms/352", "Whole"))
     r, c = look(*me), Client(*me)
     same("cloud drive: claimed", ways(r, 352), [ADD_DRIVE])
-    same("cloud drive: with a condition", conditions(r, 352), "if cloud-init is installed in it")
+    same("cloud drive: with a condition", conditions(r, 352), CLOUD)
     secret = node("openssl passwd -6 -salt labsalt added-by-lab").strip()
     same("cloud drive: adds it", c("PUT", base + "/config", cipassword=secret, ciuser="alpine", **new)[0], 200)
     same("cloud drive: starts it", c.task("POST", base + "/status/start"), "OK")
@@ -4023,13 +4024,13 @@ def only_in_the_backup():
     me = user("deployer", ("/vms", "Deployer"), ("/storage", "PVEDatastoreAdmin"), ("/sdn/zones/localnetwork", "PVESDNUser"))
     r, c = look(*me), Client(*me)
     # To read the settings in a backup, version 8 always asks for VM.Backup.
-    unread = ("if it has a cloud-init drive and if its settings, which could not be read, "
+    unread = (f"if it has a cloud-init drive and {CLOUD} and if its settings, which could not be read, "
               "neither prevent it nor need another right")
-    same("in the backup: cloud-init claimed", (ways(r, 353), conditions(r, 353)), (want, "" if NINE else unread))
+    same("in the backup: cloud-init claimed", (ways(r, 353), conditions(r, 353)), (want, CLOUD if NINE else unread))
     if not NINE:
         node("pveum role modify Deployer --privs 'VM.Audit VM.Allocate VM.PowerMgmt VM.Config.Cloudinit VM.Backup'")
         r = look(*me)
-        same("in the backup: cloud-init claimed after reading it", (ways(r, 353), conditions(r, 353)), (want, ""))
+        same("in the backup: cloud-init claimed after reading it", (ways(r, 353), conditions(r, 353)), (want, CLOUD))
     given = {"archive": newest_backup(c, 353), "storage": "disks", "unique": 1}
     same("in the backup: restores the machine", c.task("POST", "/nodes/pve/qemu", vmid=953, **given), "OK")
     secret = node("openssl passwd -6 -salt labsalt in-the-backup").strip()
@@ -4070,12 +4071,12 @@ def older_backup():
     r, c = look(*me), Client(*me)
     want = ["restore its backup as a new guest in the pool farm and open that"]
     # Version 8 asks for VM.Backup to show the settings in a backup.
-    same("older backup: claimed for its settings, not for those of today", best(r, 356), (want[0], UNSEEN) if NINE else ("", ""))
+    same("older backup: claimed for its settings, not for those of today", best(r, 356), (want[0], f"{UNSEEN} and {CLOUD}") if NINE else ("", ""))
     if not NINE:
         role("Reader", "VM.Audit VM.Backup")
         node("pveum acl modify /vms/356 --users deployer2@pve --roles Reader")
         r = look(*me)
-        same("older backup: claimed after reading it", best(r, 356), (want[0], UNSEEN))
+        same("older backup: claimed after reading it", best(r, 356), (want[0], f"{UNSEEN} and {CLOUD}"))
         node("pveum acl delete /vms/356 --users deployer2@pve --roles Reader")
     old = {"archive": newest_backup(c, 356), "storage": "disks", "pool": "farm", "unique": 1}
     base = "/nodes/pve/qemu/956"
@@ -4098,7 +4099,8 @@ def older_backup():
     r = look(*me)
     # If it can read the older one, which has the drive, it takes that. It was restored above.
     same("older backup: without the drive", best(r, 356),
-         (want[0].replace("backup", "backup " + old["archive"]), UNSEEN) if NINE else (want[0], "if the backup, which could not be read, has the same settings and " + UNSEEN))
+         (want[0].replace("backup", "backup " + old["archive"]), f"{UNSEEN} and {CLOUD}") if NINE
+         else (want[0], f"if the backup, which could not be read, has the same settings and {UNSEEN} and {CLOUD}"))
     old["archive"] = newest_backup(c, 356)
     same("older backup: restores it without the drive", c.task("POST", "/nodes/pve/qemu", vmid=956, **old), "OK")
     same("older backup: has no drive", "cloudinit" in str(c("GET", base + "/config")[1]), False)
