@@ -564,6 +564,69 @@ def store_admin():
     node("qm stop 903; qm destroy 903")
 
 
+def entries_of_one():
+    """An entry of one guest or storage says nothing about the others, whatever the name is."""
+    role("OnlyAgent", f"VM.Audit {AGENT}")
+    for every, one in (("PVEAuditor", "OnlyAgent"), ("OnlyAgent", "PVEAuditor")):
+        me = user("single", ("/vms", every), ("/vms/999999999", one))
+        r, c = look(*me), Client(*me)
+        may = every == "OnlyAgent"
+        same(f"one guest: {every} on all: claimed", has(r, 100, "run commands"), may)
+        same(f"one guest: {every} on all: tried", c("POST", "/nodes/pve/qemu/100/agent/exec", command="id")[0] == 200, may)
+    node("mkdir -p /srv/spare/dump; cp /srv/backups/dump/vzdump-qemu-101-* /srv/spare/dump/; rm -f /srv/spare/dump/*.log; "
+         "pvesm add dir not-in-use --path /srv/spare --content backup")
+    role("Holder", "Datastore.Audit Datastore.Allocate")
+    me = user("single2", ("/storage", "Holder"), ("/storage/not-in-use", "PVEDatastoreUser"), ("/vms/101", "PVEVMUser"))
+    r, c = look(*me), Client(*me)
+    said = {b["storage"]: (b["deletable"], [w["how"] for w in b["ways"]]) for b in r["backups"]}
+    files = {name: c("GET", f"/nodes/pve/storage/{name}/content", content="backup", vmid=101)[1] for name in ("nightly", "not-in-use")}
+    print(" ", said, {name: len(found) for name, found in files.items()})
+    same("one storage: deletes all in this one", said["not-in-use"], (len(files["not-in-use"]), ["delete them"]))
+    same("one storage: not in the other", "delete them" in said["nightly"][1], False)
+    for name, status in (("nightly", 403), ("not-in-use", 200)):
+        file = urllib.parse.quote(files[name][0]["volid"], safe="")
+        same(f"one storage: deletes from {name}", c("DELETE", f"/nodes/pve/storage/{name}/content/{file}")[0], status)
+    node("pvesm remove not-in-use; rm -rf /srv/spare", check=False)
+
+
+def backups_of_the_same_time():
+    """Pruning keeps one backup of each guest, even if two have the same time."""
+    node("pvesm add dir twins --path /srv/twins --content backup; mkdir -p /srv/twins/dump; cd /srv/twins/dump; echo x > x; "
+         "for f in 200-2026_12_01-00_00_00.tar 200-2026_12_01-00_00_00.tar.zst 200-2026_11_01-00_00_00.tar.gz 201-2026_12_01-00_00_00.tar; do cp x vzdump-lxc-$f; done; rm x")
+    role("Holder", "Datastore.Audit Datastore.Allocate")
+    me = user("pruner", ("/storage/twins", "Holder"))
+    r, c = look(*me), Client(*me)
+    said = next(b for b in r["backups"] if b["storage"] == "twins")
+    same("same time: claimed", (said["seen"], said["deletable"], said["guests"]), (4, 2, [200]))
+    base = "/nodes/pve/storage/twins"
+    same("same time: prunes", c.task("DELETE", base + "/prunebackups", prune_backups="keep-last=1"), "OK")
+    left = [f["volid"] for f in c("GET", base + "/content", content="backup")[1]]
+    print(" ", left)
+    same("same time: as many are gone", 4 - len(left), 2)
+    node("pvesm remove twins; rm -rf /srv/twins", check=False)
+
+
+def pool_in_a_pool():
+    """A pool can be in another one, and gets the rights of that one."""
+    no_pools()
+    node("pvesh create /pools --poolid outer; pvesh create /pools --poolid outer/inner")
+    role("Copier", "VM.Audit VM.Backup")
+    more = [("/vms/200", "Copier"), ("/storage", "PVEDatastoreUser"), ("/sdn/zones/localnetwork", "PVESDNUser")]
+    for path in ("/pool/outer/inner", "/pool/outer"):
+        me = user("nested", (path, "PVEVMAdmin,PVEPoolUser"), *more)
+        r, c = look(*me), Client(*me)
+        name = path[len("/pool/"):]
+        want = f"back it up, restore it as a new guest in the pool {name} and open that"
+        same(f"pool in a pool: {name}: claimed", want in ways(r, 200), True)
+        same(f"pool in a pool: {name}: backup", c.task("POST", "/nodes/pve/vzdump", vmid=200, storage="nightly", mode="stop"), "OK")
+        given = {"ostemplate": newest_backup(c, 200), "restore": 1, "storage": "disks", "unique": 1, "pool": name}
+        same(f"pool in a pool: {name}: restores it", c.task("POST", "/nodes/pve/lxc", vmid=957, **given), "OK")
+        same(f"pool in a pool: {name}: opens it", c("PUT", "/nodes/pve/lxc/957/config", cmode="shell")[0], 200)
+        same(f"pool in a pool: {name}: is root", open_copy(name, c, 957), True)
+        node("pct stop 957; pct destroy 957 --purge 1", check=False)
+    node("pvesh delete /pools --poolid outer/inner; pvesh delete /pools --poolid outer", check=False)
+
+
 def open_copy(what, c, number, password=None):
     """Start the copy of a container and see if there is a root shell on its console."""
     base = f"/nodes/pve/lxc/{number}"
@@ -2516,7 +2579,7 @@ def main():
     cases = (example, auditor, user_manager, user_manager_seeing, helpdesk, permission_editor, roles_that_can_change, groups_that_change_their_role, groups_on_the_same_path,
                  terraform,
                  monitoring, tenant, customer_without_new_guests, commvault, pool_and_group, vm_user, vm_admin, cloud_init_by_network, hidden_guest,
-                 container_shell, backup_user, store_admin, backup_token, copier, renewer, container_cloner,
+                 container_shell, backup_user, store_admin, entries_of_one, backups_of_the_same_time, pool_in_a_pool, backup_token, copier, renewer, container_cloner,
                  cloner, agent_switched_off, other_cd, boot_menu, deleted_guest, over_its_own_guest,
                  privileged_container, tpm_and_devices, editor_of_users, hidden_group,
                  mover, pool_by_name, groups_without_access, what_a_restore_deletes, start_with_a_restore, clone_needs_more,
