@@ -4307,7 +4307,14 @@ def follow(guests, states, nodes, storages, before, notes):
                 add(set(entry["unknown"]) - set(entries[key]["unknown"]), state,
                     missing.setdefault(key, {}))
         add(more, state, missing.setdefault(None, {}))
-    notes += [texts[0][1] for texts in missing.pop(None, {}).values()]
+    alike = {}  # the notes that start with the same words
+    for what, texts in missing.pop(None, {}).items():
+        alike.setdefault(tuple(what.split()[:4]), []).append(texts[0][1])
+    for words, some in alike.items():
+        notes += some[:SHOWN]
+        if some[SHOWN:]:
+            count = len(some) - SHOWN
+            notes.append(f"{count} more of these, after other changes: {' '.join(words)} ...")
     told, dids = {f"guest {number}" for number, _ in better}, {}
     for words, did in unlisted.items():
         if words not in told:

@@ -6615,6 +6615,27 @@ class Changes(unittest.TestCase):
         self.assertIn("Guests it can take over: at least 7 of 60", text)
         self.assertIn("Backups it can delete: at least 0 of 0", text)
 
+    def test_many_notes(self):
+        """Only the first few of those that say the same for another group."""
+        numbers = range(100, 100 + quenvelt.SHOWN + 3)
+        groups = {f"g{number}": set() for number in numbers}
+        acl = [entry("bob@pve", "PVEAuditor", "/vms"), entry("bob@pve", "Store", "/storage"),
+               *[entry(f"g{number}", "Disk", f"/vms/{number}") for number in numbers]]
+        roles = {"Store": [*WHOLE_STORAGE, *SPACE], "Disk": ["VM.Audit", "VM.Config.Disk"]}
+        for some, shown in ((numbers, quenvelt.SHOWN), (numbers[:2], 3)):  # one, the other, both
+            answers = {f"/nodes/one/qemu/{number}/config": {
+                "scsi0": f"disks:vm-{number}-disk-0"} for number in some}
+            report = self.cluster(*acl, groups=groups, roles=roles, **{
+                "/cluster/resources": [guest(number) for number in some],
+                "/nodes/one/storage": [DISKS], **answers}).examine()
+            alike = [note for note in report["notes"] if note.startswith("if you control")]
+            self.assertEqual(len(alike), shown)
+            self.assertEqual(len({note.split(":")[1] for note in alike}), shown)
+            more = [note for note in report["notes"] if " more of these" in note]
+            self.assertEqual(len(more), int(shown == quenvelt.SHOWN))
+            for note in more:
+                self.assertRegex(note, r"^\d+ more .*: if you control the \.\.\.$")
+
     def test_mixes_of_many_groups(self):
         """It cannot try all, but it knows which of them take something away."""
         def world(count, *acl):
