@@ -78,7 +78,8 @@ TEMPLATES_STAY_WRITABLE = {"qemu": {"zfspool", "zfs", "rbd"}, "lxc": {"zfspool"}
 FOLDERS_OF_A_SERVER = {"nfs", "cifs", "cephfs", "glusterfs"}  # these may ignore that it is fixed
 FOLDERS = {"dir", "btrfs", *FOLDERS_OF_A_SERVER}
 SHARED_FOLDERS = (8, 4)  # the first version that lets a virtual machine open a folder of its node
-# Before, such a machine only starts if its settings have the size of its memory, or with NUMA.
+# Before, such a machine only starts if its settings have a plain number as the size of its memory
+# and not "current=2048", or with NUMA.
 SHARES_WITHOUT_SIZE = Rule("qemu-server", "9.2.16", (9, 2, 29))
 # Settings that not even a token of root@pam may change.
 ONLY_ROOT_SETS = {
@@ -157,7 +158,7 @@ Source = collections.namedtuple(
 Place = collections.namedtuple("Place", "words name rights needs known stop during")
 # A guest that opens the disks of others: the privileges on it, what else it takes to get in, a
 # condition, for a container see users_of, all privileges on it, and see has_size.
-Machine = collections.namedtuple("Machine", "name kind node rights more only users mine sized")
+Machine = collections.namedtuple("Machine", "name kind node rights more only users mine config")
 # A disk: where it is in the settings, the volume, the node with it, the kind of its guest, if it
 # is not in use, and for a container see root_of.
 Disk = collections.namedtuple("Disk", "name volume node kind idle root", defaults=[False, None])
@@ -2479,12 +2480,18 @@ def root_of(users, setting):
     return None if None in found else tuple(found)
 
 
-def has_size(config):
-    """If a virtual machine starts with a folder of its node, see SHARES_WITHOUT_SIZE.
+def no_folder(config, newer):
+    """The settings with which a virtual machine does not start with a folder of its node.
 
-    None if nobody knows.
+    newer is true if its version has SHARES_WITHOUT_SIZE.
     """
-    return None if config is None else "memory" in config or is_on(config.get("numa"))
+    wrong = []
+    if config is None or "memory" in re.split(r"[,;\s]+", str(config.get("hotplug"))):
+        wrong.append("hotplug")
+    if not newer and not is_on((config or {}).get("numa")):
+        if not re.fullmatch(r"\d+", str((config or {}).get("memory"))):
+            wrong.append("memory")
+    return wrong
 
 
 def firsts(machines):
@@ -3192,10 +3199,9 @@ class Guests:
                 if held(place.rights, "VM.Config.Disk") and not replace:
                     name = f"a {'restored copy' if restored else 'clone'} of guest {guest['vmid']}"
                     name += f" on node {node}" if node != home else ""
-                    sized = has_size(config)
                     copies[-1]["machine"] = Machine(
                         *(name, kind, node, [*inside, held(place.rights, "VM.Config.Disk")]),
-                        *(needed, known, users, place.rights, sized),
+                        *(needed, known, users, place.rights, config),
                     )
                 if "only" not in copies[-1]:
                     return copies[-1:]
@@ -4134,7 +4140,7 @@ class Guests:
                         known, name = also(place.known, None if own else only), place.name
                         first = Machine(
                             *(name, kind, node, inside, [*more, *source], known),
-                            *(USERS if kind == "lxc" else None, place.rights, False),
+                            *(USERS if kind == "lxc" else None, place.rights, {}),
                         )
                         if kind == "qemu":
                             found.append(first)
@@ -4174,7 +4180,7 @@ class Guests:
             ]
             found, sure = [], set()
             for guest, config, mine in self.guests if places else ():
-                same = guest.get("type"), guest.get("users"), has_size(config)
+                same = guest.get("type"), guest.get("users"), str(no_folder(config, False))
                 if guest["visible"] and config is not None and same not in sure:
                     sources = self.sources(guest, config, mine)
                     for step in self.copy_ways(
@@ -4436,36 +4442,49 @@ class Guests:
                 off, right = guest.get("status") == "stopped", held(machine.mine, "VM.PowerMgmt")
                 starts, power = f", {'' if off else 're'}start it", [right] if right else []
                 later = None if right else "once somebody starts it" if off else LATER
-            for size, setting, since in self.sizes(machine, guest, configs):
-                yield way(
+            config = machine.config
+            if guest:
+                now = configs.get(guest["vmid"])
+                config = now and self.later(guest, now)
+                machine = machine._replace(config=config)
+            for changes, setting, unless in self.settings_for_folder(machine, guest, configs):
+                step = way(
                     text.format(machine.node, f"{machine.name}{setting}{starts}"),
-                    *[*pair, *self.through(machine, *size, *power)],
-                    only=also(later, unsure, since, machine.only),
+                    *[*pair, *self.through(machine, *changes, *power)],
+                    only=also(later, unsure, unless, machine.only),
                 )
+                yield step
+                if "only" not in step:  # there is no better one
+                    return
 
-    def sizes(self, machine, guest, configs):
-        """How this one can start with a folder: privileges, a setting for it, a condition."""
-        version = self.release(machine.node)
-        if guest and not version.has(SHARES_WITHOUT_SIZE):
-            now = configs.get(guest["vmid"])
-            later = now and self.later(guest, now)
-            machine = machine._replace(sized=has_size(later))
-            if has_size(now) and not machine.sized:
-                # Who may change its disks may also withdraw the change that waits.
-                back = next(back for some, back in withdrawn(now, later) if has_size(some))
-                yield [], f" with revert={','.join(back)}", None
-                return
-        if machine.sized or version.has(SHARES_WITHOUT_SIZE):
+    def settings_for_folder(self, machine, guest, configs):
+        """What to change so that this one starts with a folder: privileges, words, a condition."""
+        version, config = self.release(machine.node), machine.config
+        newer = version.has(SHARES_WITHOUT_SIZE)
+        wrong = no_folder(config, newer)
+        if not wrong:
             yield [], "", None
             return
-        if machine.sized is None:
-            yield [], "", "if its settings have the size of its memory"
-        elif version.has(SHARES_WITHOUT_SIZE) is None:
-            yield [], "", version.since(SHARES_WITHOUT_SIZE)
-        for name, setting in ("Memory", "memory=2048"), ("CPU", "numa=1"):
-            right = held(machine.mine, f"VM.Config.{name}")
-            if right:
-                yield [right], f" with {setting}", None
+        # Who may change its disks may also withdraw a change that waits.
+        for mixed, back in withdrawn(configs[guest["vmid"]], config) if guest and config else ():
+            if not no_folder(mixed, newer):
+                yield [], f" with revert={','.join(back)}", None
+                return
+        able = {
+            "hotplug": [("HWType", "hotplug=1", None)],
+            "memory": [("Memory", "memory=2048", None), ("CPU", "numa=1", None)],
+        }
+        if config is None:
+            able["hotplug"].append((None, None, "if it has no hotplug of memory"))
+            able["memory"].append((None, None, "if its settings have the size of its memory"))
+        elif newer is None:
+            able["memory"].append((None, None, version.since(SHARES_WITHOUT_SIZE)))
+        for changes in itertools.product(*(able[name] for name in wrong)):
+            rights = [held(machine.mine, f"VM.Config.{name}") for name, *_ in changes if name]
+            words = " and ".join(setting for _, setting, _ in changes if setting)
+            only = also(*(only for *_, only in changes))
+            if all(rights):
+                yield rights, f" with {words}" if words else "", only
 
     def unlisted_backups(self):
         """Say which backups it may not list now, but once it has given itself another right."""

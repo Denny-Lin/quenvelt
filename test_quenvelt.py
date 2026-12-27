@@ -5347,7 +5347,9 @@ class Roots(unittest.TestCase):
             for step in found:
                 self.assertEqual(since in step["only"], version == "9.2.10" and which == [2])
                 self.assertEqual(any(right in step["needs"][-1] for right in more), which != [2])
-        for extra, count in (({"memory": 512}, 1), ({"numa": 1}, 1), ({"numa": 0}, 0)):
+        for extra, count in (({"memory": 512}, 1), ({"numa": 1}, 1), ({"numa": 0}, 0),
+                             ({"memory": "current=512"}, 0), ({"memory": "512"}, 1),
+                             ({"memory": "current=512", "numa": 1}, 1)):
             found = self.folder("VM.Config.Disk", "VM.PowerMgmt", "VM.Monitor", version="8.4.1",
                                 config={**config, **extra})
             self.assertEqual(how(found), [want.format("guest 100, restart it")] * count)
@@ -5360,6 +5362,8 @@ class Roots(unittest.TestCase):
             ({"numa": 1}, {"numa": None, "cores": 2}, "numa"),
             ({"numa": 1, "memory": 512}, {"memory": None}, ""), ({"numa": 1}, {"cores": 2}, ""),
             ({"numa": 1, "memory": 512}, {"memory": None, "numa": 0}, "memory"),
+            ({"memory": 512}, {"memory": "current=512"}, "memory"),
+            ({"memory": "current=512"}, {"memory": 512}, ""),
         ):
             now = {**config, **now}
             keys = sorted({*now, *waits})
@@ -5397,6 +5401,57 @@ class Roots(unittest.TestCase):
             self.assertEqual(how(found), [want.format(f"guest 100{size}, restart it")])
             self.assertEqual("if its settings have the size of its memory" in found[0]["only"],
                              only)
+
+    def test_a_folder_and_hotplug_of_memory(self):
+        """No version starts a virtual machine with both."""
+        want = "share a folder of node one, such as /etc, with {} and change it as root in there"
+        hardware, unread = "VM.Config.HWType", "if it has no hotplug of memory"
+        config = {"agent": 1, "memory": 512, "numa": 1, "scsi0": "disks:vm-100-disk-0"}
+        for version, agent in (("8.4.1", "VM.Monitor"), ("9.3.1", AGENT_RIGHT)):
+            mine = ["VM.Config.Disk", "VM.PowerMgmt", agent]
+            for features, blocks in (("memory", True), ("disk,network,usb,memory,cpu", True),
+                                     ("disk;memory", True), ("1", False), ("0", False), (1, False),
+                                     ("disk,network,usb,cpu", False)):
+                now = {**config, "hotplug": features}
+                found = self.folder(*mine, version=version, config=now)
+                self.assertEqual(how(found), [] if blocks else [
+                    want.format("guest 100, restart it")], (version, features))
+                found = self.folder(*mine, hardware, version=version, config=now)
+                words = " with hotplug=1" if blocks else ""
+                self.assertEqual(how(found), [want.format(f"guest 100{words}, restart it")])
+                self.assertEqual(hardware in found[0]["needs"][-1], blocks)
+            # One that waits, and one that goes away with the restart
+            on, off = {"key": "hotplug", "value": "memory"}, {"key": "hotplug", "value": "disk"}
+            others = [{"key": key, "value": value} for key, value in config.items()]
+            for entry, words in (({**on, "pending": "disk"}, ""), ({**on, "delete": 1}, ""),
+                                 ({**off, "pending": "memory"}, " with revert=hotplug")):
+                now = {**config, "hotplug": entry["value"]}
+                found = self.folder(*mine, version=version, config=now,
+                                    **{"/nodes/one/qemu/100/pending": [*others, entry]})
+                self.assertEqual(how(found), [want.format(f"guest 100{words}, restart it")])
+            # A clone keeps it.
+            given = {"stores": [DISKS], "rights": {"/storage/disks": SPACE}, "version": version}
+            new = ["VM.Allocate", "VM.Config.Disk", "VM.PowerMgmt", agent]
+            now = {**config, "hotplug": "memory"}
+            self.assertEqual(self.folder("VM.Clone", config=now, new=new, **given), [])
+            found = self.folder("VM.Clone", config=now, new=[*new, hardware], **given)
+            self.assertEqual(how(found), [want.format("a clone of guest 100 with hotplug=1")])
+            # Nobody knows its settings.
+            broken = {"/nodes/one/qemu/100/config": quenvelt.Refused(500, "broken")}
+            found = self.folder(*mine, version=version, **broken)
+            self.assertEqual(how(found), [want.format("guest 100, restart it")])
+            self.assertIn(unread, found[0]["only"])
+            found = self.folder(*mine, hardware, "VM.Config.CPU", version=version, **broken)
+            words = "hotplug=1 and numa=1" if version[0] == "8" else "hotplug=1"
+            self.assertEqual(how(found), [want.format(f"guest 100 with {words}, restart it")])
+            self.assertNotIn(unread, found[0]["only"])
+        # An older version needs both changes.
+        now = {**config, "hotplug": "memory", "memory": "current=512", "numa": 0}
+        mine = ["VM.Config.Disk", "VM.PowerMgmt", "VM.Monitor", hardware]
+        self.assertEqual(self.folder(*mine, version="8.4.1", config=now), [])
+        found = self.folder(*mine, "VM.Config.Memory", version="8.4.1", config=now)
+        words = "with hotplug=1 and memory=2048"
+        self.assertEqual(how(found), [want.format(f"guest 100 {words}, restart it")])
 
     def test_share_it_with_a_copy(self):
         """It may not change the guest itself, but a clone of it."""
