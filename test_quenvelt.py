@@ -2713,6 +2713,52 @@ def backup(number, when, **more):
     return {"volid": name, "vmid": number, "ctime": when, "node": "one", **more}
 
 
+class Names(unittest.TestCase):
+    """What the account may do on one thing does not count for the others."""
+
+    def test_guests_and_storages_with_any_name(self):
+        """The rights that all others have come from a name that nobody uses."""
+        paths = {"/vms": range(9 * 10**8, 10**9), "/storage": None, "/pool": None,
+                 "/access/groups": None, "/sdn/zones/z/net": range(4095, 10000)}
+        for path, numbers in paths.items():
+            asked = set()
+            for _ in range(20):
+                fake = Fake({}, {path: ["VM.Audit"]})
+                rights = quenvelt.Rights(fake)
+                for _ in range(2):  # the answer counts for all
+                    self.assertEqual(rights.below(path), {"VM.Audit"})
+                self.assertEqual(rights.on(path, "other"), {"VM.Audit"})
+                self.assertEqual(len(fake.asked), 2)
+                name = fake.asked[1][1]["path"][len(path) + 1 :]
+                self.assertTrue(int(name) in numbers if numbers else name.startswith("unused-"))
+                asked.add(name)
+            self.assertGreater(len(asked), 15)
+
+    def test_an_entry_of_one_guest(self):
+        agent = "VM.GuestAgent.Unrestricted"
+        numbers = (100, 999999999)
+        for every, one in (([], [agent]), ([agent], [])):
+            answers = {f"/nodes/one/qemu/{number}/config": {"agent": 1} for number in numbers}
+            answers["/cluster/resources"] = [guest(number) for number in numbers]
+            fake = Fake({"/vms/999999999": ["VM.Audit", *one]}, {"/vms": ["VM.Audit", *every]},
+                        answers=answers)
+            found = {g["id"]: len(g["ways"]) for g in quenvelt.examine(fake, "bob@pve")["guests"]}
+            self.assertEqual(found, {100: len(every), 999999999: len(one)})
+
+    def test_an_entry_of_one_storage(self):
+        whole = [AUDIT, "Datastore.Allocate"]
+        stores = [BACKUPS, {**BACKUPS, "storage": "not-in-use"}]
+        rights = {"/storage/not-in-use": [AUDIT, *SPACE], "/vms/100": ["VM.Backup"]}
+        fake = Fake(rights, {"/storage": whole}, answers={
+            "/nodes/one/storage": stores,
+            "/nodes/one/storage/bk/content?backup": [backup(100, 1)],
+            "/nodes/one/storage/not-in-use/content?backup": [backup(100, 1)],
+        })
+        found = quenvelt.examine(fake, "bob@pve")["backups"]
+        self.assertEqual({entry["storage"]: entry["deletable"] for entry in found},
+                         {"bk": 0, "not-in-use": 1})
+
+
 class Backups(unittest.TestCase):
     def reach(self, rights, backups, seen=(), kind="dir", vms=()):
         fake = Fake(rights, {"/vms": vms})
@@ -2738,6 +2784,22 @@ class Backups(unittest.TestCase):
         # the older one of 100 and the one without a guest
         self.assertEqual((entry["deletable"], entry["guests"], entry["protected"]), (2, [100], 0))
         self.assertEqual(len(entry["ways"]), 2)
+
+    def test_backups_of_the_same_time(self):
+        """Pruning keeps only one of them, such as when somebody packed one again."""
+        rights = {"/storage/bk": ["Datastore.Allocate"]}
+        names = ("vma", "vma.zst", "vma.gz")
+        same = [{**backup(100, 5), "volid": f"bk:backup/vzdump-qemu-100-2026_12_01-00_00_00.{x}"}
+                for x in names]
+        elsewhere = {**same[0], "node": "two"}
+        for backups, count in ((same[:1], 0), (same[:2], 1), (same, 2), ([*same, elsewhere], 2),
+                               ([*same, backup(100, 9)], 3), ([backup(100, 9), *same], 3),
+                               ([backup(100, 1), *same], 3)):
+            self.assertEqual(self.reach(rights, backups)["deletable"], count)
+        for old, new in ((1, 0), (0, 1)):  # the newest one stays, in any order
+            backups = [backup(100, 1, protected=old), backup(100, 2, protected=new)]
+            for order in (backups, backups[::-1]):
+                self.assertEqual(self.reach(rights, order)["protected"], old)
 
     def test_whole_storage_and_the_guest(self):
         """VM.Backup on the guest needs another right on the storage."""
@@ -3159,7 +3221,8 @@ class Login(unittest.TestCase):
         self.assertIn("refused the login of bob@pve!t", text)
 
     def test_what_it_asks_for(self):
-        for user, want in (("bob@pve", "Password of bob"), ("bob@pve!t", "Secret of the token bob")):
+        for user, want in (("bob@pve", "Password of bob"),
+                           ("bob@pve!t", "Secret of the token bob")):
             with mock.patch.object(quenvelt.getpass, "getpass", return_value="x") as asked:
                 self.run_main("-u", user)
             self.assertIn(want, asked.call_args[0][0])
