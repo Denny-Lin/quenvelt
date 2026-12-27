@@ -20,7 +20,7 @@ Guests it can take over: 4 of 5
         with VM.GuestAgent.FileWrite
     - read any file with the guest agent
         with VM.GuestAgent.FileRead
-    - set a new password or SSH key with cloud-init and restart it
+    - set a new password or SSH key with cloud-init and restart it (if cloud-init is installed in it)
         with VM.Config.Cloudinit, VM.PowerMgmt
     - start it from another CD and open its disk (if its disk is not encrypted and one of the CD images starts a system)
         with VM.Config.CDROM, VM.PowerMgmt, VM.Console, Datastore.Audit on /storage/local
@@ -45,7 +45,7 @@ Backups it can delete: 4 of 5, and maybe 1 more
   vault: 0 and maybe 1 more, of guests 200
     - delete them (if the backup server lets the node delete them)
         with VM.Backup, Datastore.AllocateSpace on /storage/vault
-  vault: can read the files inside 1 backup
+  vault: can read the files inside 1 backup, in virtual machines only from known file systems
 ```
 
 This is what it printed on a test node with five guests. `100 files` is guest 100 with the name
@@ -92,18 +92,19 @@ Exit code: 0 done, whatever it found, 1 error, 2 wrong usage, 130 stopped with C
 - **`YES`**, or a way without a condition: the permissions and settings allow it, and `quenvelt`
   knows of nothing else that is needed. It does not try it.
 - **`Without it:`** comes after certain full control. The account has all guests and backups then.
-  The lists below show what it could do without that, with the rights that it has now. Some of these
-  can come from the same role as the full control. The lists are not complete: ways that take another
-  step first, such as joining a group, are missing, or only some of them are there. To see what is
-  left, take the full control away and run it again.
+  Only a Proxmox Backup Server has permissions of its own, so it may not let the node read or delete
+  the backups there. The lists below show what it could do without that, with the rights that it has
+  now. Some of these can come from the same role as the full control. The lists are not complete:
+  ways that take another step first, such as joining a group, are missing, or only some of them are
+  there. To see what is left, take the full control away and run it again.
 - The line that starts with **`with`** below a way lists the privileges that this way needs. If the
   way logs in as another account, the privileges of your account come first, then those of the other
   account.
 - **Conditions** are in brackets after a way. `if` is something that `quenvelt` could not find out,
-  or that you have to do, such as connecting to another node. `with` names the package version that
-  is needed. `once` and `after` are things that have not happened yet, such as somebody starting the
-  guest. This can also be your own account, if it has the privilege for that.
-- Two texts in brackets are hints and no conditions. `the account is switched off, but it can switch
+  or that you have to do, such as connecting to another node. `with`, in brackets, is the package
+  version that is needed. `once` and `after` are things that have not happened yet, such as somebody
+  starting the guest. `somebody` can also be your own account, if it has the privilege for that.
+- Two texts in brackets are hints, not conditions. `the account is switched off, but it can switch
   it on` is one. The other is `for more than its files once somebody starts it`: the account can
   open the files on the disk now, but it controls the running guest only after somebody starts it.
   The end can also be `once it is not locked any more (backup)`.
@@ -112,7 +113,8 @@ Exit code: 0 done, whatever it found, 1 error, 2 wrong usage, 130 stopped with C
   account or one of its groups. `quenvelt` cannot see that. An administrator can look it up under
   Datacenter, Permissions. It is the same for a storage, such as `/storage/nightly`.
 - **`if no pool takes these rights away`**: the guest, storage or network must not be in a pool
-  where the account has the role `NoAccess`.
+  where the account has the role `NoAccess`. Other texts about an entry or a pool mean the same:
+  look there for something that takes rights away.
 - **`MAYBE`**: all ways to full control have a condition, or there are only leads, such as a group
   that the account can join without seeing what the group may do.
 - **`Guests it can take over`** counts every guest with at least one way in, even if all its ways
@@ -127,12 +129,23 @@ Exit code: 0 done, whatever it found, 1 error, 2 wrong usage, 130 stopped with C
   that may lead further. `quenvelt` only follows some of them, such as new realms and shared
   folders, and only for the ways in [ways.md](ways.md). It leaves this out if full control is
   certain.
-- **`at least`** before a number: there may be more, and the answer says why.
+- **`at least`** before a number: there may be more. The answer says why, maybe in another section.
 - **`no`** means that none of [the ways it looks for](ways.md) was found, not that the account is
   harmless. If it could not find out everything that matters, it says `no way found, but there may
   be one`, and why.
 - **`Note:`** at the end says what could not be read, and what else the account may be able to do
   that is not in the lists and numbers above. Read the notes also after a `no`.
+
+These conditions are common:
+
+| Text | Meaning |
+|---|---|
+| `if its settings, which could not be read, neither prevent it nor need another right` | the account may not read the settings of this guest, for example because it has no `VM.Audit` on it. Ask an administrator for them |
+| `if no waiting change of it prevents it` | the changes that wait for its next restart could not be read |
+| `if cloud-init is installed in it` | only cloud-init in the guest makes use of the new password or key. A cloud-init drive does not mean that it is installed, and `quenvelt` cannot look into the guest. In Windows, it is Cloudbase-Init |
+| `if it gets into guest 101` | the disk is opened in guest 101, and `quenvelt` found no certain way into that one. You need a login there |
+| `if it knows the name of a backup` | the account can use the backup, but may not list it |
+| `if it has no linked clones` | a template with linked clones cannot be turned back into a guest |
 
 These words can also be in the answer:
 
@@ -140,9 +153,14 @@ These words can also be in the answer:
 |---|---|
 | `(name not visible)` | the server does not list this guest for the account, or its node is off and the server does not know the name |
 | `(deleted)` | the guest is gone, but a backup or disk of it is left |
+| `open that`, `open it there` | get into the new guest or the other guest with one of the ways in [ways.md](ways.md#guests). The privileges at the end of the line show which one |
+| `a CD image that opens the disk by itself` | the account has no console for this, so the image has to do its work without any input |
+| `a new pool with a name before lab` | the name of the new pool has to come before `lab` in the order of the characters, where capital letters come before small ones |
 | `prune, which leaves the newest backup of every guest` | the account can delete the older backups, but not the newest one |
 | `delete those without a guest number in their name` | backups that somebody has renamed, for example. Those of a deleted guest still have its number |
 | `1 protected, but it can remove the protection` | one of the backups in the number above is protected |
+| `can read the files inside 1 backup` | the account can read single files out of this backup, without restoring it. In the backup of a virtual machine, Proxmox VE only opens the file systems that it knows, and none that is encrypted |
+| `This is for what it can do if it does this first` | the gap is only about the ways after that step, not about what the account can do now |
 | `withdraw its waiting change of agent`, `with revert=hotplug` | undo a change that waits for the next restart, Revert in the web interface |
 | `which applies its waiting changes` | the restart also puts these changes into effect |
 | `resume it` | start a virtual machine that is suspended to disk |
@@ -154,19 +172,26 @@ These words can also be in the answer:
 A line can have several steps, such as `take bob@pve out of the group "guests" and run commands
 ...`. The account does them in this order, and the privileges below are for all of them.
 
-A privilege without a path is one on the guest itself. If the line ends with another guest, only the
-privileges after the last path are on that one. In `VM.Clone, Datastore.AllocateSpace on
-/storage/disks, VM.Allocate, VM.PowerMgmt, VM.Console on a new guest`, `VM.Clone` is on the guest
-itself, and the last three are on the new guest. `on it in the pool lab` means the guest itself once
-it is in that pool. A privilege right before that can be one that it only takes before the move. In
-the JSON output, all that it takes after the move is one entry in `needs`. `Pool.Allocate` is always
-on the pool: with `on a new guest in a new pool`, the account makes this pool first. A privilege such
-as `VM.Config.Disk on /pool/lab` counts for a guest once the account has moved it into this pool.
+Where the account has these privileges:
+
+- A privilege without a path is one on the guest itself.
+- If the line ends with another guest, such as `on guest 101` or `on a new guest`, the privileges
+  after the last path or after `on it` are on that one. In `VM.Clone, Datastore.AllocateSpace on
+  /storage/disks, VM.Allocate, VM.PowerMgmt, VM.Console on a new guest`, `VM.Clone` is on the guest
+  itself, and the last three are on the new guest.
+- `on it in the pool lab` means the guest itself once it is in that pool. A privilege right before
+  that can be one that it only takes before the move. In the JSON output, all that it takes after
+  the move is one entry in `needs`.
+- `Pool.Allocate` is always on the pool. With `on a new guest in a new pool`, the account makes this
+  pool first.
+- A privilege such as `VM.Config.Disk on /pool/lab` counts for a guest once the account has moved it
+  into this pool.
 
 Be careful if you use a way in a test. Some restart a guest. Some delete data, such as everything
 that is newer than a snapshot or backup, or another guest. Some change the password of a real user,
-or the login of a whole realm. Read the whole line, and expect a stop or restart wherever it speaks
-of a start or lists `VM.PowerMgmt`.
+or the login of a whole realm. Read the whole line. Expect that the guest stops or restarts wherever
+the line speaks of a start or of going back to a snapshot, or lists `VM.PowerMgmt` for the guest
+itself.
 
 ## JSON
 
@@ -183,8 +208,9 @@ of a start or lists `VM.PowerMgmt`.
 | `others` | rights that may lead further, in the same form as ways. Empty if full control is certain |
 | `notes` | what could not be read, and what else the account may be able to do |
 
-If full control is certain, the account has all guests and backups. The lists then show what it
-could do without that, but they are not complete, see `Without it:` above.
+If full control is certain, the account has all guests and backups, except that a Proxmox Backup
+Server has permissions of its own. The lists then show what it could do without that, but they are
+not complete, see `Without it:` above.
 
 An entry in `guests`:
 
@@ -204,7 +230,7 @@ An entry in `backups`:
 |---|---|
 | `storage`, `type` | name and type of the storage |
 | `seen` | how many backups the account can see there |
-| `opened` | how many of them `quenvelt` read the settings of. In a storage of the type `pbs`, the account can read single files out of these, and out of the other ones if the server allows it |
+| `opened` | how many of them `quenvelt` read the settings of. In a storage of the type `pbs`, the account can read single files out of these, and out of the other ones if the server allows it. `quenvelt` does not try that, and in virtual machines it depends on the file system |
 | `deletable`, `maybe` | how many the account can delete, and how many more under a condition |
 | `protected` | how many of those in `deletable` and `maybe` are protected |
 | `guests` | the numbers of the guests that the backups in `deletable` and `maybe` belong to. A backup without a guest number in its name is not in it |

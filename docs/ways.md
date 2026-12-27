@@ -2,7 +2,13 @@
 
 In the tables below, `Permissions.Modify` on a path can replace every other privilege on that path.
 This is also true for the paths below it, unless the account or one of its groups has a permission
-there. On `/pool`, it is also true for the guests, storages and networks in the pools.
+there. On `/pool` or on one pool, it is also true for the guests, storages and networks in it.
+
+Most ways need more than the tables say, such as `VM.PowerMgmt` for a restart, space for a copy, or
+`SDN.Use` for a network. The answer has the full list for every way.
+
+Where a version matters, `qemu-server` is the package for virtual machines and `pve-container` the
+one for containers. Only the one for this kind of guest counts.
 
 ## Full control
 
@@ -15,8 +21,8 @@ there. On `/pool`, it is also true for the guests, storages and networks in the 
 | log in as a user who can do everything, with a new password | `User.Modify` on a group of the user or on `/access/groups`, and `Realm.AllocateUser` on the realm, which has to be of the type `pve`. This is also enough to remove or replace a second factor. Not with a token |
 | log in as a user of another realm who can do everything, by sending the logins of that realm to a login server that the account controls | `Realm.Allocate` on `/access/realm`, for users of LDAP, Active Directory and OpenID Connect. Also with a token |
 | log in as a new user in a group, with an OpenID Connect provider that the account controls | `Realm.Allocate` on `/access/realm`, if the name of the group has the form `name-realm`. Since libpve-access-control 8.2.1 |
-| make an API token for `root@pam` or another user | `User.Modify` on a group of the user or on `/access/groups`, on Proxmox VE 8, and on 9 before libpve-access-control 9.2.1. Later versions only allow a token with privilege separation, which has no rights until the account gives it some. `quenvelt` leaves out those for `root@pam` |
-| run commands on the node with the monitor of a virtual machine | `Sys.Modify` on `/` and `VM.Monitor`, only on Proxmox VE 8. This can also be a new virtual machine, with `VM.Allocate` |
+| make an API token for `root@pam` or another user | `User.Modify` on a group of the user or on `/access/groups`, on Proxmox VE 8, and on 9 before libpve-access-control 9.2.1. Later versions only allow a token with privilege separation (`a limited API token` in the answer), which has no rights until the account gives it some. `quenvelt` leaves out those for `root@pam` |
+| run commands on the node with the monitor of a virtual machine | `Sys.Modify` on `/` and `VM.Monitor`, only on Proxmox VE 8. This can also be a new virtual machine, with `VM.Allocate`, or one that the account first moves into a pool where it has `VM.Monitor` |
 | share a folder of the node, such as `/etc`, with a virtual machine | `Mapping.Modify` and `Mapping.Use` on `/mapping/dir` or on one folder mapping in it, `VM.Config.Disk`, and a way into the virtual machine, which can be a new one or a clone. Since Proxmox VE 8.4 |
 
 An account needs `Sys.Audit` on `/access` to see what groups and other users may do. Without it,
@@ -25,14 +31,11 @@ list`, and you have to look up what they may do.
 
 ## Guests
 
-Most ways need more than this table says, such as `VM.PowerMgmt` for a restart, space for a copy, or
-`SDN.Use` for its network. The answer has the full list for every guest.
-
 | Way | Privileges |
 |---|---|
 | give itself every right on the guest | `Permissions.Modify` on it or on `/vms` |
 | run commands, set a password, write or read files with the guest agent | `VM.GuestAgent.Unrestricted` for all of it, `VM.GuestAgent.FileWrite` or `VM.GuestAgent.FileRead` for files. On Proxmox VE 8, `VM.Monitor` for all of it. With `VM.GuestAgent.Audit`, `VM.GuestAgent.Unrestricted` or, on Proxmox VE 8, `VM.Monitor`, `quenvelt` asks the agent which commands it allows. Without one of these, the way has a condition |
-| set a new password or SSH key with cloud-init | `VM.Config.Cloudinit`, and `VM.Config.CDROM` if there is no cloud-init drive. Before qemu-server 9.2.11, `VM.Config.Network` is enough if there is one |
+| set a new password or SSH key with cloud-init | `VM.Config.Cloudinit`, and `VM.Config.CDROM` if there is no cloud-init drive. Before qemu-server 9.2.11, `VM.Config.Network` is enough if there is one. It only works if cloud-init is installed in the guest, or Cloudbase-Init in Windows |
 | start a virtual machine from another CD, or from a CD or disk image that the account uploads | `VM.Config.CDROM` or `VM.Config.Disk`, and a right on a storage with images |
 | get a root shell from the boot menu of a virtual machine | `VM.Console`, and `VM.PowerMgmt` to restart or reset it, unless Ctrl+Alt+Del restarts it |
 | turn the console of a container into a root shell | `VM.Console` and `VM.Config.Options`. If it is one already, `VM.Console` is enough |
@@ -43,7 +46,7 @@ Most ways need more than this table says, such as `VM.PowerMgmt` for a restart, 
 | revert a pending change of a virtual machine, such as one that switches the guest agent off | any `VM.Config.*`, but not for drives, networks and devices |
 | restart it without `VM.PowerMgmt` | `VM.Backup` and space for a backup, `VM.Snapshot` in some versions, see [Starts](#starts), or `VM.Migrate` for a container in a cluster |
 | copy it and open the copy: clone, also to another node, snapshot, backup, or a backup job of the cluster | one to make the copy and one to place it, see [Copies](#copies) |
-| attach its disk to another guest and open it there, or copy it into that one. This can also be a new guest or a clone | `VM.Config.Disk` on the guest that gets the disk, and one of these: `Datastore.Allocate` on the storage; `VM.Config.Disk` on the guest that the disk belongs to and `Datastore.Audit` on the storage; for a copy, `VM.Clone` on the guest that the disk belongs to |
+| attach its disk to another guest and open it there, or copy it into that one. This can also be a new guest or a clone | `VM.Config.Disk` on the guest that gets the disk, and one of these: `Datastore.Allocate` on the storage; `VM.Config.Disk` on the guest that the disk belongs to and `Datastore.Audit` on the storage; for a copy, `VM.Clone` on the guest that the disk belongs to. If the name of the disk has the number of the guest that gets it, `VM.Config.Disk` on that guest is enough |
 | move it into a pool where the account may do more, or restore it over itself into such a pool | To move it: `VM.Allocate` on the guest and `Pool.Allocate` on the new pool, and also on the pool where it is now. To restore it: `VM.Backup` or `VM.Allocate` on the guest or, before qemu-server 9.2.13 and pve-container 6.1.15, `VM.Allocate` on the pool. This takes `Pool.Allocate` only if the account makes the pool first |
 | remove an entry in the permissions, if the account has more rights without it | `VM.Allocate` on the guest, or `Pool.Allocate` on a pool, `Datastore.Allocate` on a storage, or `SDN.Allocate` on a network since libpve-access-control 9.2.3 |
 | migrate it to a Proxmox VE that you control | `VM.Migrate`. Since qemu-server 9.2.13 and pve-container 6.1.15, also `VM.Audit` and `VM.Config.Disk`, and `VM.Config.Cloudinit` for a virtual machine that has a password for cloud-init or the setting `cicustom` |
@@ -52,19 +55,19 @@ Most ways need more than this table says, such as `VM.PowerMgmt` for a restart, 
 
 ### Starts
 
-- Before qemu-server 9.1.10 and pve-container 6.1.12, going back to a snapshot or restoring a guest
-  over itself also starts it without `VM.PowerMgmt`. A restore only works while the guest is
-  stopped.
-- Since qemu-server 9.2.16 and pve-container 6.1.21, this works again for going back to a snapshot,
-  but only if the guest is running. It is restarted then. To start a stopped guest, the account
-  needs `VM.PowerMgmt`.
+- Before qemu-server 9.1.10 and pve-container 6.1.12, an account that goes back to a snapshot or
+  restores a guest over itself can have the guest started in the same step, without `VM.PowerMgmt`.
+  A restore only works while the guest is stopped.
+- Since qemu-server 9.2.16 and pve-container 6.1.21, going back to a snapshot restarts a guest that
+  is running without `VM.PowerMgmt` again. To start a stopped guest, the account needs
+  `VM.PowerMgmt`.
 - A snapshot with the memory of a virtual machine goes on from there, without a start. Before
   qemu-server 9.2.16, going back to it never needs `VM.PowerMgmt`, even if the machine is stopped.
-  Since then, it only needs none if the machine is running.
+  Since then, it needs `VM.PowerMgmt` if the machine is stopped.
 - With `VM.Snapshot`, the account can also take a new snapshot and go back to it at once. Where
-  going back takes no `VM.PowerMgmt`, see the first two points, that is a restart. In the newer
-  versions, it drops the changes that wait for the next restart. All disks of the guest have to be
-  able to have snapshots. In a folder, for example, only qcow2 files can.
+  going back takes no `VM.PowerMgmt`, see the first two points, that is a restart. It drops the
+  changes that wait for the next restart. All disks of the guest have to be able to have snapshots.
+  In a folder, for example, only qcow2 files can.
 
 ### Copies
 
