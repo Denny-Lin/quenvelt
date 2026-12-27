@@ -147,6 +147,12 @@ backup is enough. It has the number of the guest and the time of the backup in i
 the backup job shows it. This also works for guests that are deleted, unless the option `next-id`
 of the datacenter forbids using a number again. A note says so if the account can use it.
 
+If the account can only attach the disk of a virtual machine to another one, this is a note too,
+because the tool cannot know whether you control the system of that one. Accounts that make the
+volumes of Kubernetes often can. This takes `VM.Config.Disk` on the other one, and
+`Datastore.Allocate` on the storage of the disk or `Datastore.Audit` there and `VM.Config.Disk` on
+the first one.
+
 Some ways work after the next restart of the guest. An account that can make a backup of it does
 not have to wait for that, because a backup in the mode `stop` restarts a running guest. The
 answer then says so and names `VM.Backup` and the right on the storage instead of
@@ -161,8 +167,8 @@ The last four and a restore of a container over itself also need:
   virtual machine, `Datastore.AllocateSpace` on the storage that is set for its memory, and
   `Sys.Console` on `/` if it uses the CD drive of the node
 - `SDN.Use` on every network of the guest. With `VM.Config.Network` on the copy, a restore can
-  also leave the network out, or on Proxmox VE 8 use another one. For a virtual
-  machine that it restores over itself, this right on the old guest is enough
+  also leave the network out, or on Proxmox VE 8 use another one. For a guest that it restores
+  over itself, this right on the old guest is enough
 - for a new guest, `VM.Allocate` and whatever opens it, on `/vms` or in a pool. `VM.PowerMgmt` to
   start it, but not for a restore on Proxmox VE 8, unless the copy then needs another CD or a
   cloud-init drive. The backup of a template of a container becomes a template again, so this also
@@ -179,7 +185,8 @@ If you try a restore: a container needs `unprivileged=1` if the backup is of one
 unprivileged. Over a guest you need `force=1`, and over another one on current versions also
 `allow-identity-mismatch=1`. To leave the network out, give the guest a network card without a
 bridge, such as `net0=name=eth0` for a container and `net0=virtio` for a virtual machine. A
-container starts only after you deleted this card.
+container does not start with such a card. With `unique=1`, Proxmox VE puts the old card back, so
+it starts. Without `unique=1`, or on a node that does not have the old bridge, delete the card first.
 
 A guest that it can only read files from, with `VM.GuestAgent.FileRead`, is in a list of its own.
 
@@ -256,6 +263,7 @@ again.
   machine, if it has `Sys.Audit` on the guest, or `VM.Monitor` on Proxmox VE 8.
 - That a mapped device of a guest is missing on another node. A copy cannot start there.
 - That a template can be turned back into a normal guest and started. It only looks for copies.
+- Attaching the disk of a container to another container.
 - Copying the disk of a virtual machine into another one. This only takes `VM.Clone` on the first
   one, `VM.Config.Disk` on the second one, and `Datastore.AllocateSpace` on a storage.
 - Ways over a realm, such as an LDAP server that the account can change, over the network that a
