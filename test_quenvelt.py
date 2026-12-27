@@ -5242,6 +5242,18 @@ class Versions(unittest.TestCase):
         for name, want in (("bob@pve", "q"), ("bob@pve!own", "pq"), ("bob@pve!all", "q")):
             self.assertEqual([pool for pool in "pq" if world.is_denied(name, pool)], list(want))
 
+    def test_a_pool_that_denies_a_storage(self):
+        """A storage can be in several pools, a guest in one. So a guest would leave that one."""
+        acl = [entry("bob@pve", "PVEAuditor", "/storage"), entry("bob@pve", "PVEAuditor", "/vms"),
+               entry("bob@pve", "PVEVMUser", "/pool/mine"), entry("bob@pve", "NoAccess", "/pool/p")]
+        inside = {"/storage/bk": {"mine"}, "/vms/100": {"mine"}}
+        world = quenvelt.World(acl, Cluster.BUILT_IN, {}, pools=inside)
+        for path, others, want in (
+                ("/storage/bk", ["p", "q"], ["p"]), ("/vms/100", ["p", "q"], ["p", "q"]),
+                ("/storage/bk", ["q"], []), ("/storage/bk", [], [])):
+            world.maybe_in = {path: others}
+            self.assertEqual(world.denying("bob@pve", path), want, path)
+
     def test_a_server_that_does_not_say_its_version(self):
         report = quenvelt.examine(Fake({}, answers={"/version": {}}), "bob@pve")
         self.assertEqual(report["version"], "unknown")
@@ -9786,6 +9798,11 @@ class Leads(unittest.TestCase):
             self.assertEqual(report["maybe"]["tokens"], tokens)
             self.assertEqual(report["maybe"]["users"], [])
             self.assertEqual("if you connect to node two, which is older" in text, bool(tokens))
+            # If it can log in as her here too, she is only there once.
+            report, _ = self.look({**rights, "/access/realm/pve": ["Realm.AllocateUser"]},
+                                  {"version": version}, users=["eve@pve"], **ops)
+            self.assertEqual((report["maybe"]["users"], report["maybe"]["tokens"]),
+                             (["eve@pve"], []))
 
 
 class Screens(unittest.TestCase):
@@ -10449,6 +10466,15 @@ class Login(unittest.TestCase):
         with mock.patch.object(Server, "text", '{"data": null}'):
             with self.assertRaisesRegex(quenvelt.NoAnswer, "an empty answer for /version"):
                 self.api.get("/version")
+        # After a server that does not answer at all, it asks this node nothing more.
+        for kind, sure in ((quenvelt.NoData, True), (quenvelt.NoAnswer, False)):
+            fake = Fake({"/vms": ["VM.Audit", AGENT_RIGHT]}, answers={
+                "/cluster/resources": [guest(100), guest(101)],
+                "/nodes/one/qemu/100/config": kind("nothing"),
+                "/nodes/one/qemu/101/config": {"agent": "1"}})
+            first, second = quenvelt.examine(fake, "bob@pve")["guests"]
+            self.assertIn("its settings could not be read: nothing", first["unknown"])
+            self.assertEqual("could not be read" in str(second), not sure, second)
 
     def test_a_server_that_does_not_answer(self):
         for error in (TimeoutError, quenvelt.socket.timeout):  # the same since Python 3.10

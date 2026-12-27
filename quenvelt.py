@@ -218,6 +218,10 @@ class NoAnswer(Failure):
     status, body = 0, ""  # as in Refused, but the server did not say anything
 
 
+class NoData(NoAnswer):
+    """The server answered one request, but without any data."""
+
+
 class Refused(Exception):
     """The server answered one request with an error."""
 
@@ -432,7 +436,7 @@ class Api:
             data = None
         else:
             if data is None and method == "GET":
-                raise NoAnswer(f"{self.host} port {self.port} sent an empty answer for {path}")
+                raise NoData(f"{self.host} port {self.port} sent an empty answer for {path}")
         if data is None:
             asked = f" when asked for {path}" if method == "GET" else ""
             raise Failure(f"{self.host} port {self.port} did not answer like Proxmox VE{asked}")
@@ -2071,6 +2075,8 @@ def packages_of(nodes, node):
 
 def too_late(error):
     """True if nothing came back, or a node had to give up waiting for another one."""
+    if isinstance(error, NoData):
+        return False
     return isinstance(error, NoAnswer) or error.status >= 595
 
 
