@@ -610,21 +610,41 @@ class FullControl(unittest.TestCase):
     def test_paths_where_it_may_have_an_entry(self):
         """If nobody can tell, it says so for guests, storages and all others."""
         up = {path: [ADMIN] for path in ("/vms", "/storage", "/pool")}
-        names = {"/vms": ["100"], "/storage": ["bk"], "/pool": [f"p{n}" for n in range(9)]}
         see = ["VM.Audit", AUDIT]
-        listed = {f"{path}/{name}": see for path in names for name in names[path]}
-        fake = Fake({**up, **listed}, dict.fromkeys(up, see), answers={
-            "/cluster/resources": [guest(100)], "/nodes/one/qemu/100/config": {},
-            "/nodes/one/storage": [BACKUPS]})
-        report = quenvelt.examine(fake, "bob@pve")
         text = "it can give itself every right on {} with {} on {}, if it has no entry of its own "
         text += "there"
-        self.assertEqual(report["guests"][0]["unknown"], [text.format("/vms/100", ADMIN, "/vms")])
-        self.assertIn(text.format("/storage/bk", ADMIN, "/storage"),
-                      report["backups"][0]["unknown"])
-        some = ", ".join(f"/pool/p{n}" for n in range(quenvelt.SHOWN))
-        some += f" and {9 - quenvelt.SHOWN} more"
-        self.assertIn(text.format(some, ADMIN, "/pool"), report["notes"])
+        for count, more in ((quenvelt.SHOWN, ""), (quenvelt.SHOWN + 2, " and 2 more")):
+            pools = [f"p{n}" for n in range(count)]
+            names = {"/vms": ["100"], "/storage": ["bk"], "/pool": pools}
+            listed = {f"{path}/{name}": see for path in names for name in names[path]}
+            fake = Fake({**up, **listed}, dict.fromkeys(up, see), answers={
+                "/cluster/resources": [guest(100)], "/nodes/one/qemu/100/config": {},
+                "/nodes/one/storage": [BACKUPS]})
+            report = quenvelt.examine(fake, "bob@pve")
+            self.assertEqual(report["guests"][0]["unknown"],
+                             [text.format("/vms/100", ADMIN, "/vms")])
+            self.assertIn(text.format("/storage/bk", ADMIN, "/storage"),
+                          report["backups"][0]["unknown"])
+            some = ", ".join(f"/pool/{name}" for name in pools[:quenvelt.SHOWN])
+            self.assertIn(text.format(some + more, ADMIN, "/pool"), report["notes"])
+        # On /access, one of two rights is enough.
+        for mine in ([ADMIN], ["Sys.Modify"], ["Sys.Modify", ADMIN]):
+            fake = Fake({"/access": mine, "/access/groups/x": see}, {"/access": see})
+            rights = quenvelt.Rights(fake)
+            self.assertEqual(rights.ask("/access/groups/x"), set(see))
+            self.assertEqual(list(rights.may_give("/access/groups/x", "/access/groups/y")),
+                             [text.format("/access/groups/x", min(mine), "/access")])
+
+    def test_the_path_of_a_right_on_another_guest(self):
+        """It may have it only above the guests, and then it is one privilege for all of them."""
+        step = {"how": "x", "needs": [ADMIN, f"{ADMIN} on guest 101", "VM.Config.Disk",
+                                      f"{ADMIN} on a new guest", f"{ADMIN} on /pool/x"]}
+        for own in ([], [f"{ADMIN} on guest 101"]):
+            fake = Fake({"/vms": [ADMIN], **({"/vms/101": [ADMIN]} if own else {})})
+            rights = quenvelt.Rights(fake)
+            finder = quenvelt.Guests(fake, quenvelt.Nodes(fake, rights), rights, {}, [])
+            self.assertEqual(finder.placed(step, 102), {"how": "x", "needs": [
+                f"{ADMIN} on /vms", *own, "VM.Config.Disk", f"{ADMIN} on /pool/x"]})
 
     def test_a_limited_token_makes_a_full_one_for_its_own_user(self):
         users = [{"userid": "bob@pve"}, {"userid": "root@pam"}]
@@ -6942,6 +6962,12 @@ class OlderBackups(unittest.TestCase):
                 found = self.examine({self.LISTED: [item]}, {
                     item["volid"]: error or "agent: 1\nostype: l26\n"}, **packages)[0]["ways"]
                 self.assertEqual(len(found), int(only is not False), (name, version))
+                if error and only:
+                    # With another file that it cannot read, nobody knows which of them helps.
+                    new = backup(100, 2)
+                    more = self.examine({self.LISTED: [item, new]}, {
+                        item["volid"]: error, new["volid"]: error})[0]["ways"]
+                    self.assertNotIn("older than", more[0]["only"])
                 if error and only:  # a file that could be read has no such problem
                     self.assertIn(only, found[0]["only"])
                 elif found:

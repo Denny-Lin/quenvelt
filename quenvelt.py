@@ -5331,8 +5331,9 @@ class Guests:
         """
         # Another guest may have had a number before. Nothing of that one can be started.
         there = [guest for guest, _ in self.found if guest.get("status") != "deleted"]
-        monitor = self.nodes.either(lambda: list(self.by_monitor(there)))
-        return best(monitor) + best(self.nodes.either(lambda: list(self.by_folder(there))))
+        ways = best(self.nodes.either(lambda: list(self.by_monitor(there))))
+        ways += best(self.nodes.either(lambda: list(self.by_folder(there))))
+        return [self.placed(step) for step in ways]
 
     def new_machine(self, *wants):
         """What it takes to create and start a virtual machine with these rights on it, where."""
@@ -5670,8 +5671,7 @@ class Guests:
                 "status": guest.get("status"),
                 "template": bool(guest.get("template")),
                 "ways": [
-                    {k: v for k, v in step.items() if k not in INSIDE}
-                    | {"needs": [self.where(need, guest["vmid"]) for need in step["needs"]]}
+                    {k: v for k, v in self.placed(step, guest["vmid"]).items() if k not in INSIDE}
                     for step in ways
                 ],
                 "unknown": guest.get("unknown", []),
@@ -5679,16 +5679,23 @@ class Guests:
             for guest, ways in found
         ]
 
-    def where(self, need, number):
-        """The same privilege with the path if it only has it above this guest or a new one."""
-        found = re.fullmatch(
-            r"Permissions\.Modify(?: on (a new guest)| on (?:the new )?guest (\d+))?", need
-        )
-        if not found:
-            return need
-        path = self.rights.beside("/vms") if found[1] else f"/vms/{found[2] or number}"
-        above = self.rights.ask(path).lent.get("Permissions.Modify")
-        return f"Permissions.Modify on {above}" if above else need
+    def placed(self, step, number=None):
+        """This way into a guest with the paths where it has the privileges.
+
+        It can have one only above the guest, or above another or a new one that the way needs.
+        """
+
+        def where(need):
+            found = re.fullmatch(
+                r"Permissions\.Modify(?: on (a new guest)| on (?:the new )?guest (\d+))?", need
+            )
+            if not found:
+                return need
+            path = self.rights.beside("/vms") if found[1] else f"/vms/{found[2] or number}"
+            above = self.rights.ask(path).lent.get("Permissions.Modify")
+            return f"Permissions.Modify on {above}" if above else need
+
+        return {**step, "needs": list(dict.fromkeys(map(where, step["needs"])))}
 
 
 # ---------------------------------------------------------------------- backups
