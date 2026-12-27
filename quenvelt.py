@@ -4826,8 +4826,7 @@ class Guests:
         old = self.release(node) < (9,)
         if "Permissions.Modify" in rights or old == (self.nodes.release() < (9,)):
             return ways
-        name = "VM.Monitor" if old else AGENT + "Unrestricted"
-        only = f"if it also has {name} on node {node}"
+        only = f"if it also has {self.agent_right(old)} on node {node}"
         if node in self.nodes.releases:
             only += f", which runs Proxmox VE {8 if old else 9}"
         return [
@@ -4836,6 +4835,28 @@ class Guests:
             else step
             for step in ways
         ]
+
+    @staticmethod
+    def agent_right(old):
+        """The privilege for everything with the guest agent. old is for Proxmox VE 8."""
+        return "VM.Monitor" if old else AGENT + "Unrestricted"
+
+    def only_there(self, guest, config, mine, ways):
+        """What to say if a node with another version may show a privilege that opens this guest."""
+        node = guest.get("node")
+        if not guest["visible"] or guest["type"] != "qemu" or guest.get("template"):
+            return None
+        there, here = self.release(node), self.nodes.release()
+        old = there < (9,)
+        if not (there.known and here.known) or old == (here < (9,)):
+            return None
+        right = self.agent_right(old)
+        if is_sure(ways) or right in str(ways) or not self.direct_ways(guest, {right}, config):
+            return None
+        return (
+            f"node {node} runs Proxmox VE {8 if old else 9}, and only there it shows if the "
+            f"account has {right} on it. Connect to that node as well"
+        )
 
     def ways(self, guest, config, mine, moved=None):
         """The ways to take over a guest. If it is in another pool by then, moved are the rights
@@ -6486,6 +6507,11 @@ class Guests:
                 still = STILL.format(f"guest {guest['vmid']}")
                 ways[:] = [{**step, "only": also(still, step.get("only"))} for step in ways]
         self.found = found
+        known = {id(guest): ways for guest, ways in found}
+        for guest, config, mine in () if before else guests:
+            text = self.only_there(guest, config, mine, known.get(id(guest), []))
+            if text:
+                doubt(guest, text)
         return [
             {
                 "id": int(guest["vmid"]),

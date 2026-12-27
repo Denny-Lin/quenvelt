@@ -100,14 +100,14 @@ Exit code: 0 done, whatever it found, 1 error, 2 wrong usage, 130 stopped with C
   full control away and run it again.
 - The line that starts with **`with`** below a way lists the privileges that this way needs. If the
   way logs in as another account, the privileges of your account come first, then those of the other
-  account. `Sys.Modify` on `/access` can be missing in the line. This happens if only the group or
-  user that your account takes over has it.
+  account. If your account gets `Sys.Modify` on `/access` only from the group or user that it takes
+  over, the line does not list it.
 - **Conditions** are in brackets after a way. `if` is something that `quenvelt` could not find out,
   or that you have to do, such as connecting to another node. `with`, in brackets, is the package
   version that is needed. `once` and `after` are things that have not happened yet, such as somebody
   starting the guest. `somebody` can also be your own account, if it has the privilege for that.
-  `it` is the guest, or the account where only that makes sense, as in `if it knows ...`, `if it
-  gets into ...` and `if it also has ...`.
+  `it` is mostly the guest. In `if it knows ...`, `if it gets into ...` and `if it also has ...`, it
+  is the account.
 - Two texts in brackets are hints, not conditions. `the account is switched off, but it can switch
   it on` is one. The other is `for more than its files once somebody starts it`: the account can
   open the files on the disk now, but it controls the running guest only after somebody starts it.
@@ -117,11 +117,12 @@ Exit code: 0 done, whatever it found, 1 error, 2 wrong usage, 130 stopped with C
   account or one of its groups. `quenvelt` cannot see that. An administrator can look it up under
   Datacenter, Permissions. The same text with `/storage/nightly` is about a storage.
 - **`if no pool takes these rights away`**: the account must not have the role `NoAccess` on the
-  pool that the guest, storage or network is in. Other texts that end with `rights away` mean the
-  same for the place that they name, such as `if no entry on /vms takes its rights away`.
-- **`if it is not in the pool dark`**: in that pool, the account would have fewer rights on it, or
-  none. An administrator can look up in which pool it is. `in a pool below cust` means every pool
-  inside the pool `cust`, such as `cust/web`.
+  pool that the guest, storage or network is in. `if no entry on /vms takes its rights away` means
+  the same for `/vms`.
+- **`if it is not in the pool dark`**, or **`if it is in no pool that takes these rights away`**: in
+  that pool, or in some pools, the account would have fewer rights on it, or none. An administrator
+  can look up in which pool it is, and what the account may do there. `in a pool below cust` means
+  every pool inside the pool `cust`, such as `cust/web`.
 - **`MAYBE`**: all ways to full control have a condition, or there are only leads, such as a group
   that the account can join without seeing what the group may do.
 - **`Guests it can take over`** counts every guest with at least one way in, even if all its ways
@@ -144,23 +145,24 @@ Exit code: 0 done, whatever it found, 1 error, 2 wrong usage, 130 stopped with C
   harmless. If it could not find out everything that matters, it says `no way found, but there may
   be one`, and why.
 - **`Note:`** at the end says what could not be read, and what else the account may be able to do
-  that is not in the lists and numbers above. Read the notes also after a `no`.
+  that is not in the lists and numbers above. Read the notes also after a `no`. If one says that the
+  account gets rights on something that it may not list now, run `quenvelt` again after that step.
 
 These conditions are common:
 
 | Text | Meaning |
 |---|---|
-| `if its settings, which could not be read, neither prevent it nor need another right` | `quenvelt` could not read the settings of this guest, because the account has no `VM.Audit` on it or the node did not answer. Ask an administrator for them |
+| `if its settings, which could not be read, neither prevent it nor need another right` | `quenvelt` could not read the settings of this guest or of its backup, for example because the account has no `VM.Audit` on it or the node did not answer. Ask an administrator for them |
 | `if no waiting change of it prevents it` | the changes that wait for its next restart could not be read |
 | `if the agent runs in the guest and allows it`, or `is installed` | the QEMU guest agent has to be there, and its own settings must not block the command. `quenvelt` could not find that out |
 | `if cloud-init is installed in it` | only cloud-init in the guest makes use of the new password or key. A cloud-init drive does not mean that it is installed, and `quenvelt` cannot look into the guest. In Windows, it is Cloudbase-Init |
 | `if it gets into guest 101` | the disk or folder is opened in guest 101. So one of the ways into guest 101 itself has to work, or you need a login there. A way that opens a copy of it, or moves it to another Proxmox VE, does not count |
 | `if it is in no other pool` | the account may not see every pool. If the guest is in another one, a move also takes `Pool.Allocate` there. Restoring it into a pool then leaves it in both, and only the one whose name comes first counts |
 | `if the pool lab is still there` | only a permission names this pool. The account may not see if there is such a pool |
-| `if the network web is in the zone green`, or `in another zone` | the account may use networks of more than one zone, but may not see in which zone this one is. An administrator can look it up under Datacenter, SDN, VNets |
-| `if no change of the network web waits to be applied` | somebody may have moved or deleted the network under SDN without applying that yet. The account may not see such a change, and it can need another right then |
+| `if the network web is in the zone green`, or `in another zone` | `quenvelt` could not see in which zone this network is. An administrator can look it up under Datacenter, SDN, VNets |
+| `if no change of the network web waits to be applied` | somebody may have moved or deleted the network under SDN without applying that yet. The account may not see such a change, and it can need another right then. `is about to be moved` and `is about to be deleted` are about the same |
 | `if it knows the name of a backup` | the account can use the backup, but may not list it |
-| `if it has no linked clones` | a template with linked clones cannot be turned back into a guest |
+| `if it has no linked clones` | since qemu-server 9.2.25, the template of a virtual machine cannot be turned back while it has linked clones |
 
 These words can also be in the answer:
 
@@ -168,21 +170,21 @@ These words can also be in the answer:
 |---|---|
 | `(name not visible)` | the server does not list this guest for the account, or its node is off and the server does not know the name |
 | `(deleted)` | the guest is gone, but a backup or disk of it is left |
-| `open that`, `open it there` | get into the new guest or the other guest with one of the ways in [ways.md](ways.md#guests). The privileges at the end of the line show which one |
+| `open that`, `open it there` | get into the new guest or the other guest with one of the ways in [ways.md](ways.md#guests). The privileges at the end of the line show which one. After a migration to a Proxmox VE of your own, you are its administrator |
 | `a CD image that opens the disk by itself`, or `a disk image` | the image has to do its work without any input, for example because the account cannot use the console while the guest starts from it |
 | `a new pool with a name before lab` | the name of the new pool has to come before `lab` in the order of the characters, where capital letters come before small ones |
 | `prune, which leaves the newest backup of every guest` | the account can delete the older backups, but not the newest one |
 | `delete those without a guest number in their name` | backups that somebody has renamed, for example. Those of a deleted guest still have its number |
 | `1 protected, but it can remove the protection` | one of the backups in the number above is protected |
 | `can read the files inside 1 backup` | only for a Proxmox Backup Server: the account can read single files out of this backup, without restoring it. In the backup of a virtual machine, Proxmox VE only opens the file systems that it knows, and none that is encrypted |
-| `This is for what it can do if it does this first` | the gap is only about the ways after that step, not about what the account can do now |
+| `This is for what it can do if it does this first` | this line is only about what the account can do after that step, not about now |
 | `withdraw its waiting change of agent`, `with revert=hotplug` | undo a change that waits for the next restart, Revert in the web interface |
 | `which applies its waiting changes` | the restart also puts these changes into effect |
 | `resume it` | start a virtual machine that is suspended to disk |
 | `template=0`, `hotplug=1`, `idmap=...` and others | settings to use in this step |
 | `unprivileged=1`, `allow-identity-mismatch=1` | options for the restore. The server can refuse it without them. All versions know `unprivileged`, but older ones do not know `allow-identity-mismatch`. If `quenvelt` cannot read the version, it adds `if the server asks for it` to this one |
 | `not-listed` in a path | a zone that the account may not list |
-| `if it also has VM.Monitor on node two` | a privilege on the guest that only this node knows, as it runs another version. Run `quenvelt` with the address of that node too |
+| `if it also has VM.Monitor on node two` | a privilege on the guest, or on the new one, that only this node knows, as it runs another version. Run `quenvelt` with the address of that node too |
 
 A line can have several steps, such as `take bob@pve out of the group "guests" and run commands
 ...`. The account does them in this order, and the privileges below are for all of them. Some of
@@ -192,8 +194,8 @@ Where the account has these privileges:
 
 - A privilege without a path is one on the guest itself. For backups, it is one on the guests that
   they are of.
-- A place such as `on guest 101` or `on a new guest` counts for all privileges before it, back to
-  the one before that has a place of its own, such as a path or `on it`. In `VM.Clone,
+- A path, such as `on /storage/disks`, is only for the one privilege right before it. `on guest
+  101` or `on a new guest` is for all privileges before it that have no place yet. In `VM.Clone,
   Datastore.AllocateSpace on /storage/disks, VM.Allocate, VM.PowerMgmt, VM.Console on a new guest`,
   `VM.Clone` is on the guest itself, and the last three are on the new guest. `on it` is the guest
   itself. If in doubt, use `--json`, where each entry in `needs` is for one place.

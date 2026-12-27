@@ -5914,6 +5914,15 @@ class Versions(unittest.TestCase):
                 self.assertEqual(step["only"], allows + also * (node != asked), (asked, node))
         step = report(*new, "Permissions.Modify")["guests"][0]["ways"][0]
         self.assertNotIn("only", step)
+        # Without any of them, it says that the other node may show one that this one does not know.
+        for (asked, version), agent, name in ((new, 1, "VM.Monitor"), (old, 1, AGENT_RIGHT),
+                                              (new, 0, None), (("9.3.1", "9.2.1"), 1, None)):
+            found = report(asked, version, "VM.Console", **{
+                "/nodes/two/qemu/100/config": {"agent": agent, "vga": "none"}})["guests"][0]
+            self.assertEqual((found["ways"], found["unknown"]), ([], [] if name is None else [
+                f"node two runs Proxmox VE {version[0]}, and only there it shows if the account "
+                f"has {name} on it. Connect to that node as well"]))
+        self.assertEqual(report(*new, "Permissions.Modify")["guests"][0]["unknown"], [])
         # In version 8, an answer of the agent takes the same privilege. In version 9, it does not.
         says = {"result": {"supported_commands": [{"name": "guest-exec", "enabled": True}]}}
         for (asked, version), right, sure in ((new, AGENT_RIGHT, True), (old, "VM.Monitor", False)):
