@@ -2198,7 +2198,8 @@ class Guests:
                 elif not change and (config is None or on_network(config)):
                     found = [way("log in", only=also(version.since(sets), OVER_SSH))]
         else:
-            cd, image = cd_for(self.storages, node), image_for(self.storages, node)
+            cd = cd_for(self.storages, node)
+            image = image_for(self.storages, node) if restarts else None
             found = vm_ways(rights, config, cd, version, image=image)
             found = [step for step in found if not step.get("reads")]
             if not restarts:  # a restore takes no new drive, only settings

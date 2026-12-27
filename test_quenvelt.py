@@ -1225,6 +1225,26 @@ class Guests(unittest.TestCase):
         found = ways(*mine, "VM.Config.CDROM")
         self.assertEqual(how(found), [want.replace("a disk image", "a CD image")])
 
+    def test_a_disk_image_for_a_copy(self):
+        """A restore that starts the copy cannot give it a new disk as well."""
+        store = {"storage": "local", "type": "dir", "content": "import"}
+        where = {**DISKS, "content": "images,backup"}
+        opens = ["VM.Audit", "VM.Allocate", "VM.Config.Disk"]
+
+        def ways(version, *more):
+            fake = Fake({"/vms/100": ["VM.Audit", "VM.Backup"], "/pool/lab": [*opens, *more],
+                         "/storage/local": ["Datastore.AllocateTemplate", AUDIT],
+                         "/storage/disks": SPACE}, answers={
+                "/version": {"version": version}, "/pools": [{"poolid": "lab"}],
+                "/cluster/resources": [guest(100)], "/nodes/one/storage": [store, where],
+                "/nodes/one/qemu/100/config": {"scsi0": "disks:vm-100-disk-0"}})
+            return how(quenvelt.examine(fake, "bob@pve")["guests"][0]["ways"])
+
+        want = ["back it up, restore it as a new guest in the pool lab and open that"]
+        for version in ("8.4.1", "9.3.1"):
+            self.assertEqual(ways(version), [])
+            self.assertEqual(ways(version, "VM.PowerMgmt"), want)
+
     def test_cd_of_another_node(self):
         audit = "Datastore.Audit on /storage/cds"
         store = {"content": {"iso"}, "rights": {"Datastore.Audit"}, "nodes": {"one"}}
