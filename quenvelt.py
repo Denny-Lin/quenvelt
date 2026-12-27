@@ -782,12 +782,12 @@ class Guests:
             self.places.append((place, mine | others, ["VM.Allocate"], None))
         # What it may do in a pool that it makes, or that the server does not list for it
         unseen = rights.on("/pool", "not-in-use")
-        self.sees_pools = "Pool.Audit" in unseen
+        self.sees_pools = all("Pool.Audit" in mine for mine in [unseen, *self.pools.values()])
         self.new_pool = unseen if "Pool.Allocate" in unseen else None
         if self.new_pool:
             needs = ["Pool.Allocate", "VM.Allocate"]
             self.places.append(("a new guest in a new pool", unseen | others, needs, None))
-        elif not self.sees_pools:
+        elif "Pool.Audit" not in unseen:
             only = "if it knows the name of a pool"
             self.places.append(("a new guest in a pool", unseen | others, ["VM.Allocate"], only))
 
@@ -1132,6 +1132,9 @@ class Guests:
             None if home or self.sees_pools else "if it is in no other pool",
             "once somebody stops it" if runs and not stop else None,
         )
+        if home:  # it loses the rights of the pool where it is now, but not for the restore
+            restore = {"VM.Allocate", "VM.PowerMgmt"}
+            mine = mine & (self.rights.ask(f"/vms/{UNUSED_ID}") | restore)
         places = [
             (f"over itself in the pool {name}", f"it in the pool {name}", mine | there)
             for name, there in self.pools.items()

@@ -1757,10 +1757,24 @@ class Guests(unittest.TestCase):
         seen = {"inherited": {"/pool": ["Pool.Audit"]}, "guest": {"status": "stopped"}}
         found = self.ways([], config, paths=pool, stores=[DISKS], version="8.4.1", **seen)
         self.assertNotIn("in no other pool", found[0]["only"])
+        pool["/pool/hidden"] = ["VM.Audit"]  # it may not see what is in this one
+        found = self.ways([], config, paths=pool, stores=[DISKS], version="8.4.1", **seen)
+        self.assertIn("in no other pool", found[0]["only"])
+        del pool["/pool/hidden"]
         self.assertEqual(ways(version="9.3.1"), [])
         self.assertEqual(ways(pool="other"), [])
         found = ways(pool="p2")  # the first pool in the alphabet counts
         self.assertEqual(found[0]["only"].count("pool"), 0)
+        # What it may do because of the old pool is lost, apart from the restore itself.
+        agent = {"config": {"ostype": "win11"}, "pool": "p2"}
+        pool["/pool/p"] += ["VM.Monitor"]
+        self.assertEqual(ways(["VM.Config.Options"], **agent), [])
+        pool["/pool/p"] += ["VM.Config.Options"]
+        self.assertEqual(len(ways([], **agent)), 1)
+        pool["/pool/p"].remove("VM.Allocate")
+        self.assertEqual(ways([], **agent), [])
+        self.assertEqual(len(ways(["VM.Allocate"], **agent)), 1)
+        pool["/pool/p"] = ["VM.Allocate", "VM.Console", "Pool.Audit"]
         self.assertEqual(ways(pool="p2", version="9.3.1"), [])
         self.assertEqual(ways(template=1), [])
         seen["inherited"]["/pool"] += ["Pool.Allocate", "VM.Allocate", "VM.Console"]
