@@ -2943,6 +2943,10 @@ class Guests(unittest.TestCase):
         shell, tty = ({"cmode": name, "rootfs": "disks:x-100"} for name in ("shell", "tty"))
         want = "go back to its snapshot {} and start it, which loses everything newer, and {}"
         opens = "open its console, which is a root shell"
+        # With this one, it does not have to read the others.
+        found = self.back(tty, {"old": AssertionError("not needed"), "new": shell},
+                          ["VM.Snapshot.Rollback", "VM.PowerMgmt", "VM.Console"])[0]
+        self.assertEqual(how(found), [want.format("new", opens)])
         right, other, power = "VM.Snapshot.Rollback", "VM.Snapshot", "VM.PowerMgmt"
         for mine in ([right], [other], [right, other]):
             found, unknown = self.back(tty, {"old": shell}, ["VM.Console", *mine])
@@ -3036,7 +3040,7 @@ class Guests(unittest.TestCase):
         """Some storages only go back to the newest snapshot."""
         shell, tty = ({"cmode": name, "rootfs": "disks:x-100"} for name in ("shell", "tty"))
         then, right = {"first": shell, "second": tty}, "VM.Snapshot.Rollback"
-        doubt = "if its storage can go back to a snapshot that is not the newest"
+        doubt = "if no newer snapshot of its disks is in the way"
         for version, store, only in (
             ("9.3.1", "lvmthin", None), ("9.3.1", "rbd", None), ("9.3.1", "btrfs", None),
             ("9.3.1", "zfspool", False), ("9.3.1", "zfs", False), ("9.3.1", "lvm", False),
@@ -3055,6 +3059,47 @@ class Guests(unittest.TestCase):
             self.assertEqual(found[0]["how"].startswith(first), only is not None)
             self.assertNotIn("only", found[0])
             self.assertEqual(found[0]["needs"], ["VM.Snapshot", "VM.Console"])
+
+    def test_go_back_to_the_disks_of_before(self):
+        """Only a snapshot of the same disks can be in the way of an older one."""
+        doubt = "if no newer snapshot of its disks is in the way"
+        moved = {"cmode": "tty", "rootfs": "disks:x-101"}
+        shell = {"cmode": "shell", "rootfs": "disks:x-100"}
+        fails = quenvelt.Refused(500, "x")
+        same, broken = {**moved, "mp0": "disks:x-100,mp=/old"}, {"snapstate": "delete"}
+        for newer, only in (
+            ([moved], None), ([moved, moved], None), ([same], False), ([moved, same], False),
+            ([fails], doubt), ([fails, moved], doubt), ([fails, same], False),
+            ([{**moved, **broken}], None), ([{**same, **broken}], False),
+        ):
+            for store in ("zfspool", "lvm"):
+                then = {"old": shell, **{f"n{place}": new for place, new in enumerate(newer)}}
+                found = self.back(moved, then, ["VM.Console", "VM.Snapshot.Rollback"], store=store)
+                self.assertEqual([step.get("only") for step in found[0]],
+                                 [] if only is False else [only], newer)
+                self.assertEqual("could not be read" in str(found[1]), fails in newer)
+        # Of two disks, one is enough.
+        both = {**shell, "mp0": "disks:x-102,mp=/data"}
+        for data, count in (("disks:x-102,mp=/data", 0), ("disks:x-103,mp=/data", 1)):
+            found = self.back(moved, {"old": both, "new": {**moved, "mp0": data}},
+                              ["VM.Console", "VM.Snapshot.Rollback"], store="zfspool")[0]
+            self.assertEqual(len(found), count, data)
+
+    def test_which_snapshot_is_the_newest(self):
+        """The times can be the same, or wrong."""
+        def names(*snapshots):
+            made = [{"name": name, **({"snaptime": when} if when else {}),
+                     **({"parent": parent} if parent else {})} for name, when, parent in snapshots]
+            return "".join(entry["name"] for entry in quenvelt.newest_first(made))
+
+        for times in ((1, 2, 3), (5, 5, 5), (9, 5, 1), (None, None, None), ("9", "7", "8")):
+            line = [(name, when, parent) for name, when, parent in zip("abc", times, " ab")]
+            for order in itertools.permutations(line):
+                self.assertEqual(names(*order), "cba", times)
+        # Two that come from the same one, and one whose parent is gone
+        self.assertEqual(names(("a", 1, None), ("b", 5, "a"), ("c", 3, "a"), ("d", 4, "x")), "bdca")
+        self.assertEqual(sorted(names(("a", 1, "b"), ("b", 1, "a"))), ["a", "b"])
+        self.assertEqual(names(), "")
 
     def test_restart_it_with_a_snapshot(self):
         """Older versions stop and start a guest for this without another right."""
@@ -5708,6 +5753,62 @@ class Roots(unittest.TestCase):
         words = "with hotplug=1 and memory=2048"
         self.assertEqual(how(found), [want.format(f"guest 100 {words}, restart it")])
 
+    def test_a_folder_after_an_older_state(self):
+        """What counts is if it starts with the settings that it gets back."""
+        want = "share a folder of node one, such as /etc, with {} and change it as root in there"
+        good = {"agent": 1, "memory": 512, "numa": 1, "scsi0": "disks:vm-100-disk-0"}
+        bad, off = {**good, "hotplug": "memory"}, {"agent": 0}
+        qemu = "/nodes/one/qemu/100"
+        for now, then, fine in ((good, bad, False), (bad, good, True), (good, good, True)):
+            for version, agent in (("8.4.1", "VM.Monitor"), ("9.3.1", AGENT_RIGHT)):
+                mine = ["VM.Config.Disk", "VM.PowerMgmt", agent]
+                more = {f"{qemu}/snapshot": [{"name": "old", "snaptime": 5}],
+                        f"{qemu}/snapshot/old/config": then,
+                        # What waits is lost.
+                        f"{qemu}/pending": [{"key": "hotplug", "value": 1, "pending": "memory"}]}
+                found = self.folder(*mine, "VM.Snapshot.Rollback", version=version,
+                                    config={**now, **off}, **more)
+                self.assertEqual(how(found), [want.format("guest 100, restart it")] * fine)
+                if fine:
+                    self.assertIn("VM.Snapshot.Rollback", found[0]["needs"][-1])
+                    self.assertEqual(found[0]["only"], "if it gets into guest 100")
+                found = self.folder(*mine, "VM.Snapshot.Rollback", "VM.Config.HWType",
+                                    version=version, config={**now, **off}, **more)
+                words = "guest 100, restart it" if fine else "guest 100 with hotplug=1, restart it"
+                self.assertEqual(how(found), [want.format(words)])
+                # The same with a backup
+                lines = "".join(f"{name}: {value}\n" for name, value in then.items())
+                found = self.folder(
+                    *mine, "VM.Backup", version=version, config={**now, **off},
+                    stores=[DISKS, BACKUPS],
+                    rights={"/storage/disks": SPACE, "/storage/bk": ["Datastore.Allocate", AUDIT]},
+                    **{"/nodes/one/storage/bk/content?backup": [backup(100, 1)], SAVED: lines})
+                self.assertEqual(how(found), [want.format("guest 100, restart it")] * fine)
+                # The agent runs now as well.
+                info = {"result": {"supported_commands": [
+                    {"name": "guest-exec", "enabled": 1}, {"name": "guest-exec-status",
+                                                           "enabled": 1}]}}
+                found = self.folder(*mine, "VM.Snapshot.Rollback", version=version, config=now,
+                                    **{**more, f"{qemu}/pending": [], f"{qemu}/agent/info": info})
+                self.assertEqual(how(found), [want.format("guest 100, restart it")] * (
+                    fine or now is good))
+
+    def test_change_an_older_state_for_a_folder(self):
+        """It may set the size of the memory, but not switch off that this can change."""
+        now = {"agent": 1, "memory": 512, "numa": 1, "hotplug": "memory"}
+        old, qemu = {"agent": 1}, "/nodes/one/qemu/100"
+        info = {"result": {"supported_commands": [{"name": name, "enabled": 1} for name in (
+            "guest-exec", "guest-exec-status")]}}
+        for right, setting in (("Memory", "memory=2048"), ("CPU", "numa=1"), ("Network", None)):
+            found = self.folder(
+                *["VM.Config.Disk", "VM.PowerMgmt", "VM.Monitor", "VM.Snapshot.Rollback"],
+                f"VM.Config.{right}", version="8.4.1", config=now,
+                **{f"{qemu}/snapshot": [{"name": "old", "snaptime": 5}], f"{qemu}/pending": [],
+                   f"{qemu}/snapshot/old/config": old, f"{qemu}/agent/info": info})
+            self.assertEqual(how(found), [
+                "share a folder of node one, such as /etc, with guest 100 with "
+                f"{setting}, restart it and change it as root in there"] * bool(setting))
+
     def test_share_it_with_a_copy(self):
         """It may not change the guest itself, but a clone of it."""
         want = ("share a folder of node one, such as /etc, with a clone of guest 100{} and change "
@@ -6129,13 +6230,13 @@ class Disks(unittest.TestCase):
         """In a privileged one, it is the same user, so it does not matter whose files these are."""
         want = "attach its disk to guest 101{} and open it there"
         keep, since = " with idmap=passthrough", "with pve-container 6.1.6 or later"
-        able = "if root in guest 101 may open its files"
-        fits = f"{able}, or with the idmap that fits their owner"
+        able = "if the owner of its files is a user in guest 101"
+        fits = f"{able}, or with the idmap that fits this owner"
         for its, other, version, words, only in (
             (1, 1, "8.4.1", "", None), (0, 0, "8.4.1", "", None), (1, 0, "8.4.1", "", None),
             (0, 1, "8.4.1", None, None), (0, 1, "9.1.12", keep, None), (0, 1, "9.1.2", keep, since),
             (None, 1, "9.1.12", "", fits), (None, 0, "8.4.1", "", None),
-            (None, 1, "8.4.1", "", "if guest 100 is an unprivileged container"),
+            (None, 1, "8.4.1", "", able),
             (None, 0, "9.3.1", "", None), (1, None, "9.3.1", "", fits),
             (0, None, "9.3.1", "", fits), (0, None, "8.4.1", "", able),
             (None, None, "8.4.1", "", able),
@@ -6204,7 +6305,101 @@ class Disks(unittest.TestCase):
             "/cluster/resources": [guest(101, "lxc")], self.LISTED: [left],
             "/nodes/one/lxc/101/config": low})
         self.assertEqual(report["guests"][0]["ways"][0]["only"],
-                         "if guest 100 has the same lxc.idmap")
+                         "if the owner of its files is a user in guest 101")
+        # Neither does anybody know this for one that is not in use, whatever guest 100 has now.
+        volume = "disks:vm-100-disk-5"
+        idle = {**left, "volid": volume}
+        for its, other in ((one, one), (low, one), (one, low), ({}, one), (one, {})):
+            for version in ("8.4.1", "9.3.1"):
+                for config, listed in (({**its, "unused0": volume}, []), (its, [idle])):
+                    report = self.examine(rights, kinds=("lxc", "lxc"), version=version, **{
+                        "config": {"rootfs": "disks:vm-100-disk-0", **config},
+                        self.LISTED: listed, "/nodes/one/lxc/101/config": other})
+                    found = [step.get("only", "") for step in report["guests"][0]["ways"]
+                             if "unused0" in step["how"] or "disk-5" in step["how"]]
+                    self.assertEqual(["the owner of its files" in only for only in found],
+                                     [other != {}], (its, other, version, listed))
+
+    def test_the_users_after_an_older_state(self):
+        """The way into the other container can bring back older settings, also its users."""
+        want = "attach its disk to guest 101{} and open it there"
+        low = {"lxc": [["lxc.idmap", f"{kind} 0 200000 65536"] for kind in "ug"]}
+        one, whole = {"unprivileged": 1}, {"unprivileged": 0}
+        text = {id(one): "unprivileged: 1\n", id(whole): "", id(low): "".join(
+            f"{name}: {value}\n" for name, value in low["lxc"])}
+
+        def ask(by, its, now, then, version, is_open=False):
+            disk, mine = {"rootfs": "disks:subvol-101-disk-0"}, {
+                "snapshot": ["VM.Snapshot.Rollback", "VM.Console"],
+                "backup": ["VM.Backup", "VM.PowerMgmt", "VM.Console"], "now": ["VM.Console"]}[by]
+            rights = {"/vms/100": ["VM.Audit"], "/storage/disks": [*WHOLE_STORAGE, *SPACE],
+                      "/vms/101": ["VM.Audit", "VM.Config.Disk", *mine]}
+            lxc, more = "/nodes/one/lxc/101", {}
+            if by == "snapshot":
+                more = {f"{lxc}/snapshot": [{"name": "old", "snaptime": 5}],
+                        f"{lxc}/snapshot/old/config": {**disk, "cmode": "shell", **then}}
+            elif by == "backup":
+                rights["/storage/bk"] = ["Datastore.Allocate", AUDIT]
+                more = {"more": [BACKUPS], "/nodes/one/storage/bk/content?backup": [{
+                            **backup(101, 1), "volid": "bk:backup/vzdump-lxc-101-x.tar.zst"}],
+                        SAVED: "rootfs: disks:subvol-101-disk-0\ncmode: shell\n" + text[id(then)]}
+            report = self.examine(
+                rights, kinds=("lxc", "lxc"), version=version,
+                config={"rootfs": "disks:subvol-100-disk-0", **its},
+                store={"type": "zfspool", "content": "rootdir"}, **{
+                    f"{lxc}/config": {**disk, "cmode": "shell" if by == "now" or is_open else "tty",
+                                     **now},
+                    **more})
+            self.assertNotIn("then", json.dumps(report))
+            found = next(e["ways"] for e in report["guests"] if e["id"] == 100)
+            self.assertNotIn("only", str(found))
+            return how(found)
+
+        plain, same = [want.format("")], " with idmap=passthrough"
+        for its, now, then, open_now, after in (
+            (one, one, low, True, False), (one, low, one, False, True),
+            (whole, whole, one, True, False), (whole, one, whole, False, True),
+            (low, one, low, False, True), (low, low, one, True, False),
+        ):
+            case = its, now, then
+            self.assertEqual(ask("now", its, now, then, "8.4.1"), plain * open_now, case)
+            self.assertEqual(ask("snapshot", its, now, then, "8.4.1"), plain * after, case)
+        self.assertEqual(ask("snapshot", whole, whole, one, "9.3.1"), [want.format(same)])
+        self.assertEqual(ask("snapshot", whole, one, whole, "9.3.1"), plain)
+        # A restore keeps the flag, but not the lines with users of its own.
+        for its, now, then, after in ((one, low, one, True), (whole, whole, one, False),
+                                      (whole, one, whole, True), (low, low, low, True),
+                                      (one, one, low, True)):
+            self.assertEqual(ask("backup", its, now, then, "8.4.1"), plain * after,
+                             (its, now, then))
+        self.assertEqual(ask("backup", low, low, one, "8.4.1"), [])
+        # Its console may be open now as well, but its users are others.
+        for by, its, now, then, after in (
+            ("snapshot", one, low, one, True), ("snapshot", low, one, low, True),
+            ("snapshot", low, one, one, False), ("backup", whole, one, whole, True),
+            ("backup", one, low, one, True), ("backup", low, one, one, False),
+        ):
+            self.assertEqual(ask(by, its, now, then, "8.4.1", True), plain * after,
+                             (by, its, now, then))
+
+    def test_more_than_one_older_state(self):
+        """The newest snapshot that lets it in may have the wrong users, and an older one not."""
+        disk, one = {"rootfs": "disks:subvol-101-disk-0", "cmode": "shell"}, {"unprivileged": 1}
+        low = {"lxc": [["lxc.idmap", f"{kind} 0 200000 65536"] for kind in "ug"]}
+        lxc = "/nodes/one/lxc/101"
+        for its, fits in ((one, True), (low, True), ({"unprivileged": 0}, False)):
+            fake = {f"{lxc}/snapshot": [{"name": "a", "snaptime": 5}, {"name": "b", "snaptime": 6}],
+                    f"{lxc}/snapshot/a/config": {**disk, **one},
+                    f"{lxc}/snapshot/b/config": {**disk, **low}}
+            report = self.examine(
+                {"/vms/100": ["VM.Audit"], "/storage/disks": WHOLE_STORAGE, "/vms/101": [
+                    "VM.Audit", "VM.Config.Disk", "VM.Snapshot.Rollback", "VM.Console"]},
+                kinds=("lxc", "lxc"), version="8.4.1",
+                config={"rootfs": "disks:subvol-100-disk-0", **its},
+                store={"type": "lvmthin", "content": "rootdir"},
+                **{f"{lxc}/config": {**disk, **low, "cmode": "tty"}, **fake})
+            found = next(e["ways"] for e in report["guests"] if e["id"] == 100)
+            self.assertEqual(len(found), int(fits), its)
 
     ISO = {"storage": "cds", "type": "dir", "content": "iso", "shared": 0}
     NEW = ["VM.Allocate", "VM.Config.Disk", "VM.Config.CDROM", "VM.PowerMgmt"]
