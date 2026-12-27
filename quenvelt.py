@@ -4249,7 +4249,7 @@ class Guests:
         ready = [
             Machine(
                 *(guest["vmid"], guest["type"], guest["node"], [], [], None, guest.get("users")),
-                *(guest["mine"], True),
+                *(guest["mine"], None),
             )
             for guest, _ in guests
             if held(guest["mine"], "VM.Config.Disk") and "node" in guest
