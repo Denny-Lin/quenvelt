@@ -3406,7 +3406,7 @@ class Guests(unittest.TestCase):
             ("8.4.1", "running", {}, None), ("8.4.1", "stopped", {}, None),
             ("9.3.1", "running", {}, None), ("9.3.1", "stopped", {}, off),
             ("9.2.30", "running", old, off), ("9.2.30", "stopped", old, off),
-            ("9.2.30", "running", {}, "with pve-container 6.1.21 or later"),
+            ("9.2.30", "running", {}, "with pve-container before 6.1.12 or from 6.1.21 on"),
             ("9.2.30", "stopped", {}, "with pve-container older than 6.1.12"),
         ):
             given = {"version": version, "status": status, **more}
@@ -3752,7 +3752,8 @@ class Guests(unittest.TestCase):
         self.assertNotIn("move", str(self.move(["VM.Allocate", AGENT_RIGHT], pool)))
 
     def test_move_a_guest_into_a_new_pool(self):
-        there = {"inherited": {"/pool": ["Pool.Allocate", AGENT_RIGHT]}}
+        every = ["Pool.Allocate", AGENT_RIGHT]
+        there = {"inherited": {"/pool": every}, "paths": {"/pool": every}}
         found = self.ways(["VM.Allocate"], {"agent": 1}, **there)
         run = "run commands or set a password as root or SYSTEM with the guest agent"
         self.assertEqual(how(found), [f"move it into a new pool and {run}"])
@@ -3761,9 +3762,14 @@ class Guests(unittest.TestCase):
         home = {"guest": {"pool": "home"}}
         found = self.ways(["VM.Allocate"], {"agent": 1}, **there, **home)
         self.assertIn("Pool.Allocate on /pool/home", found[0]["needs"])
-        paths = {"/pool/home": [AGENT_RIGHT]}
-        self.assertEqual(self.ways(["VM.Allocate"], {"agent": 1}, **there, **home, paths=paths), [])
-        there["inherited"]["/pool"].pop(0)
+        at_home = {**there, "paths": {"/pool": every, "/pool/home": [AGENT_RIGHT]}}
+        self.assertEqual(self.ways(["VM.Allocate"], {"agent": 1}, **at_home, **home), [])
+        # An entry on /pool that does not go down leaves what comes from / for a new pool.
+        there["paths"] = {"/pool": ["Pool.Audit"]}
+        want = ["VM.Allocate", "Pool.Allocate on the new pool", f"{AGENT_RIGHT} on the new pool"]
+        self.assertEqual(self.ways(["VM.Allocate"], {"agent": 1}, **there)[0]["needs"], want)
+        every.pop(0)
+        there["paths"] = {"/pool": every}
         self.assertEqual(self.ways(["VM.Allocate"], {"agent": 1}, **there), [])
 
     def test_a_right_that_it_only_has_above_the_pool(self):
@@ -9992,6 +9998,109 @@ class WholeAnswers(unittest.TestCase):
         acl = [entry(self.ME, role, path) for path, role in entries.items()]
         return Cluster(self.ME, acl, roles, pools=pools, **answers).examine()
 
+    def test_a_storage_in_one_of_two_pools(self):
+        """Both fit to what it may do now, but only one of them gives it more after the change."""
+        roles = {"Look": ["Sys.Audit"], "Use": [AUDIT], "Join": ["User.Modify"],
+                 "Own": ["Datastore.Allocate", AUDIT], "See": ["VM.Audit"],
+                 "Has": ["VM.Audit", "VM.Console", "VM.PowerMgmt", "VM.Config.Disk"]}
+        mine = {"/access": "Look", "/access/groups": "Join", "/vms/100": "See", "/vms/101": "Has"}
+        acl = [entry(self.ME, role, path) for path, role in mine.items()]
+        acl += [entry("base", "Use", "/pool/aa"), entry("staff", "Own", "/pool/aa")]
+        config = {f"/nodes/one/lxc/{number}/config": {
+            "rootfs": f"disks:vm-{number}-disk-0,size=8G", "cmode": "shell", "unprivileged": 1}
+            for number in (100, 101)}
+        note = "a pool may take away the rights on storage disks"
+        for two, home in ((0, "aa"), (1, "aa"), (1, "bb")):
+            more = [entry("base", "Use", "/pool/bb")] * two
+            report = Cluster(self.ME, [*acl, *more], roles, {"base": {self.ME}, "staff": set()},
+                             {"aa": [], "bb": [], home: ["/storage/disks"]}, **config, **{
+                "/nodes/one/storage": [{**DISKS, "content": "images,rootdir,backup"}],
+                "/cluster/resources": [guest(100, "lxc"), guest(101, "lxc")]}).examine()
+            self.assertEqual(how(report["guests"][0]["ways"]), [] if two else [
+                'add bob@pve to the group "staff" and attach its disk to guest 101 and '
+                "open it there"])
+            notes = " ".join(report["notes"])
+            self.assertEqual((note in notes, "more backups in storage" in notes), (two, not two))
+
+    def test_a_pool_that_only_a_permission_names(self):
+        """It never existed, or nothing is in it. But a member with its rights shows it."""
+        roles = {"Make": ["VM.Allocate", "VM.Console", "VM.PowerMgmt", "VM.Audit"],
+                 "Save": ["VM.Backup"], "Look": ["Sys.Audit"], "Space": SPACE}
+        entries = {"/pool/lab": "Make", "/vms/150": "Save", "/storage": "Space", "/access": "Look"}
+        for members, only in (([], "if the pool lab is still there"), (["/vms/100"], None),
+                              (["/storage/other"], None)):
+            found = self.look(entries, roles, {"lab": members}, **{
+                "/nodes/one/storage": [BACKUPS, DISKS], "/nodes/one/storage/bk/content?backup": [
+                    backup(150, 1, subtype="lxc")], SAVED: "unprivileged: 1\n",
+                "/cluster/resources": [guest(100, "lxc")] if members == ["/vms/100"] else []})
+            ways = next(one for one in found["guests"] if one["id"] == 150)["ways"]
+            self.assertEqual([(step["how"], step.get("only")) for step in ways], [
+                ("restore its backup as a new guest in the pool lab and open that", only)])
+
+    def test_its_own_disk_is_not_for_itself(self):
+        """After a restore over itself, the disk that it had before is gone."""
+        roles = {"Has": ["VM.Allocate", "VM.Audit", "VM.Config.Disk", "VM.Console",
+                         "VM.PowerMgmt"], "Space": [*SPACE, AUDIT]}
+        found = self.look({"/vms": "Has", "/storage/disks": "Space"}, roles, **{
+            "/version": {"version": "9.0.3"}, "/nodes/one/storage": [
+                {**DISKS, "type": "zfspool"}, BACKUPS],
+            "/nodes/one/storage/disks/content": [
+                {"volid": "disks:subvol-101-disk-0", "vmid": 101, "content": "rootdir"}],
+            "/cluster/resources": [guest(101, "lxc", status="stopped")],
+            "/nodes/one/lxc/101/config": {"rootfs": "disks:subvol-101-disk-0,size=8G",
+                                          "ostype": "debian"}})["guests"][0]["ways"]
+        self.assertEqual(len(found), 1, how(found))
+        self.assertIn("restore its backup over itself with a new root password", found[0]["how"])
+
+    def test_no_move_that_is_of_no_use(self):
+        """The rights of the pool have to do something, or it is better not to move the guest."""
+        roles = {"Has": ["VM.Audit", "VM.Allocate", "VM.Console", "VM.Snapshot.Rollback"],
+                 "Disk": ["Pool.Allocate", "VM.Config.Disk"], "Look": ["Sys.Audit"],
+                 "Run": ["Pool.Allocate", "VM.Config.Options", "VM.PowerMgmt"]}
+        back = "go back to its snapshot old and start it, which loses everything newer, and " \
+               "open its console, which is a root shell"
+        move = "move it into the pool lab and switch its console to a root shell and restart it"
+        for role, sees, want in (("Disk", 0, [back]), ("Disk", 1, [back]), ("Run", 1, [move])):
+            entries = {"/vms": "Has", "/pool/lab": role, "/nodes": "Look"}
+            if sees:
+                entries["/pool"], roles["All"] = "All", ["Pool.Audit"]
+                roles[role].append("Pool.Audit")
+            found = self.look(entries, roles, {"lab": []}, **{
+                "/cluster/resources": [guest(101, "lxc", status="running")],
+                "/nodes/one/lxc/101/config": {"rootfs": "disks:x,size=8G", "parent": "old"},
+                "/nodes/one/lxc/101/snapshot/old/config": {
+                    "rootfs": "disks:x,size=8G", "cmode": "shell"}})["guests"][0]["ways"]
+            self.assertEqual(how(found), want, (role, sees))
+
+    def test_conditions_in_another_order(self):
+        """This is no other condition, so the way that loses data is no better."""
+        roles = {"Has": ["VM.Audit", "VM.Config.Options", "VM.PowerMgmt", AGENT_RIGHT,
+                         "VM.Snapshot.Rollback"], "Look": ["Sys.Audit"]}
+        for lock in ({}, {"lock": "backup"}):
+            found = self.look({"/vms": "Has", "/nodes": "Look"}, roles, **{
+                "/cluster/resources": [{**guest(100, status="running"), **lock}],
+                "/nodes/one/qemu/100/config": {
+                    "agent": 0, "ostype": "l26", "parent": "old", **lock},
+                "/nodes/one/qemu/100/snapshot/old/config": {"agent": 0, "ostype": "l26"},
+            })["guests"][0]["ways"]
+            self.assertEqual(len(found), 1, how(found))
+            self.assertTrue(found[0]["how"].startswith("switch on the guest agent"), found)
+
+    def test_the_order_of_removed_permissions(self):
+        """Without the one on the pool, it has no right any more to remove the other."""
+        roles = {"Look": ["Sys.Audit"], "Run": ["VM.Audit", "VM.Console", "VM.PowerMgmt"],
+                 "Team": ["Pool.Allocate", "Pool.Audit", "VM.Allocate", "VM.Audit"],
+                 "Opt": ["VM.Config.Options"], "See": ["VM.Audit"]}
+        acl = [entry(self.ME, role, path) for path, role in (
+            ("/access", "Look"), ("/vms", "Run"), ("/pool/lab", "Team"), ("/vms/100", "See"))]
+        report = Cluster(self.ME, [*acl, entry("ga", "Opt", "/pool/lab")], roles,
+                         {"ga": {self.ME}}, {"lab": ["/vms/100"]}, **{
+            "/cluster/resources": [guest(100, "lxc", status="running")],
+            "/nodes/one/lxc/100/config": {}}).examine()
+        self.assertEqual(how(report["guests"][0]["ways"]), [
+            "remove the permissions of bob@pve on /vms/100, /pool/lab and switch its console to a "
+            "root shell and restart it"])
+
     def test_packages_that_fit_together(self):
         """Newer versions let it restart the guest, but not change its network, and so on."""
         older, newer = "with a older than {}".format, "with a {} or later".format
@@ -10612,14 +10721,16 @@ class Changes(unittest.TestCase):
                               pools={"lab": [], "x": []}, **given)
             return {step["how"]: step.get("only") for step in found}
 
+        # Nothing shows that there is such a pool. An entry can be for one that never existed.
+        still = "if the pool lab is still there"
         found = ways(entry("bob@pve", "Clone", "/vms/100"))
         self.assertEqual(found, {
-            f"{first}clone it as a new guest in the pool lab and open that": None})
+            f"{first}clone it as a new guest in the pool lab and open that": still})
         # It may be in a pool that it does not see now, also if it sees all pools later.
         moves = f"{first}move it into the pool lab and open its console, which is a root shell"
         for more in ([], [entry("ops", "Pools", "/pool")]):
             self.assertEqual(ways(entry("bob@pve", "Moves", "/vms/100"), *more), {
-                moves: "if it is in no other pool"})
+                moves: f"if it is in no other pool and {still}"})
         self.assertEqual(ways(entry("bob@pve", "Moves", "/vms/100"),
                               entry("bob@pve", "Pools", "/pool")), {moves: None})
 

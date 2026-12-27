@@ -153,6 +153,7 @@ These conditions are common:
 | `if cloud-init is installed in it` | only cloud-init in the guest makes use of the new password or key. A cloud-init drive does not mean that it is installed, and `quenvelt` cannot look into the guest. In Windows, it is Cloudbase-Init |
 | `if it gets into guest 101` | the disk or folder is opened in guest 101, and it is not certain that the account gets into that one. A way into it from the list has to work while it stays in this cluster, or you need a login there |
 | `if it is in no other pool` | the account may not see every pool. If the guest is in another one, a move also takes `Pool.Allocate` there. Restoring it into a pool then leaves it in both, and only the one whose name comes first counts |
+| `if the pool lab is still there` | only a permission names this pool. The account may not see if there is such a pool |
 | `if it knows the name of a backup` | the account can use the backup, but may not list it |
 | `if it has no linked clones` | a template with linked clones cannot be turned back into a guest |
 
