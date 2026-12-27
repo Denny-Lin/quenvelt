@@ -2931,6 +2931,175 @@ class Guests(unittest.TestCase):
         found = self.snapshots(shell, {}, mine=["VM.Clone", "VM.Snapshot"], **asked)[0]
         self.assertEqual(found[0]["only"], "if its storage can copy a snapshot")
 
+    def back(self, now, then, mine, kind="lxc", store="lvmthin", status="running", **more):
+        """The same, but it goes back to a snapshot instead of making a copy."""
+        paths = {"/storage/disks": [AUDIT]} if store else {}
+        given = {"guest": {"status": status}, "paths": paths, "version": "9.3.1", **more}
+        with mock.patch.dict(DISKS, type=store):
+            return self.snapshots(now, then, mine, (), kind, **given)
+
+    def test_go_back_to_a_snapshot(self):
+        """This brings back the settings of that time, which may let it in."""
+        shell, tty = ({"cmode": name, "rootfs": "disks:x-100"} for name in ("shell", "tty"))
+        want = "go back to its snapshot {} and start it, which loses everything newer, and {}"
+        opens = "open its console, which is a root shell"
+        right, other, power = "VM.Snapshot.Rollback", "VM.Snapshot", "VM.PowerMgmt"
+        for mine in ([right], [other], [right, other]):
+            found, unknown = self.back(tty, {"old": shell}, ["VM.Console", *mine])
+            self.assertEqual((how(found), unknown), ([want.format("old", opens)], []))
+            self.assertEqual(found[0]["needs"], [mine[0], "VM.Console"])
+            self.assertNotIn("only", found[0])
+        console = ["VM.Console", right]
+        for then in ({"old": tty}, {}, {"old": {**shell, "snapstate": "prepare"}}):
+            self.assertEqual(self.back(tty, then, console), ([], []))
+        # It does not ask if this cannot help.
+        asked = {self.SNAPS: AssertionError("not needed")}
+        for now, mine in ((tty, ["VM.Console"]), (tty, [right]), (shell, console)):
+            self.back(now, {}, mine, **asked)
+        self.assertEqual(self.back(tty, {}, console, **{
+            self.SNAPS: quenvelt.NoAnswer("x")}), ([], ["its snapshots could not be read (x)"]))
+        broken = {"old": quenvelt.Refused(500, "x")}
+        self.assertIn("its snapshot old could not be read", self.back(tty, broken, console)[1][0])
+        for state in ({"template": 1}, {"template": 1, "status": "stopped"}):
+            self.assertEqual(self.back(tty, {"old": shell}, console, guest=state)[0], [])
+        found = self.back(tty, {"old": shell}, console, guest={"lock": "backup"})[0]
+        self.assertEqual(found[0]["only"], "once it is not locked any more (backup)")
+        # The start takes a right in newer versions, except if the guest runs before as well.
+        old = [("qemu-server", "9.1.12"), ("pve-container", "6.1.14")]
+        old = {"/nodes/one/apt/versions": [
+            {"Package": name, "OldVersion": version, "CurrentState": "Installed"}
+            for name, version in old]}
+        off = "once somebody starts it"
+        for version, status, more, only in (
+            ("8.4.1", "running", {}, None), ("8.4.1", "stopped", {}, None),
+            ("9.3.1", "running", {}, None), ("9.3.1", "stopped", {}, off),
+            ("9.2.30", "running", old, off), ("9.2.30", "stopped", old, off),
+            ("9.2.30", "running", {}, "with pve-container 6.1.21 or later"),
+            ("9.2.30", "stopped", {}, "with pve-container older than 6.1.12"),
+        ):
+            given = {"version": version, "status": status, **more}
+            if more:
+                given["paths"] = {"/storage/disks": [AUDIT], "/nodes/one": ["Sys.Audit"]}
+            found = self.back(tty, {"old": shell}, console, **given)[0]
+            self.assertEqual((how(found), found[0].get("only")),
+                             ([want.format("old", opens)], only), (version, status))
+            found = self.back(tty, {"old": shell}, [*console, power], **given)[0]
+            self.assertEqual(power in found[0]["needs"], only is not None)
+            self.assertNotIn("only", found[0])
+
+    def test_go_back_with_a_virtual_machine(self):
+        disk = {"scsi0": "disks:vm-100-disk-0"}
+        off, on = {"agent": 0, "ostype": "win10", **disk}, {"agent": 1, "ostype": "win10", **disk}
+        right, want = "VM.Snapshot.Rollback", "go back to its snapshot old"
+        runs = "run commands or set a password as root or SYSTEM with the guest agent"
+        found = self.back(off, {"old": on}, [AGENT_RIGHT, right], "qemu")[0]
+        start = f"{want} and start it, which loses everything newer, and"
+        self.assertEqual(how(found), [f"{start} {runs}"])
+        self.assertEqual(found[0]["only"], "if the agent runs in the guest and allows it")
+        found = self.back(off, {"old": on}, ["VM.GuestAgent.FileRead", right], "qemu")[0]
+        self.assertTrue(found[0]["reads"])
+        # What the agent says now does not count for that time.
+        late = {"/nodes/one/qemu/100/agent/info": quenvelt.Refused(500, "agent is not running")}
+        found = self.back(on, {"old": on}, [AGENT_RIGHT, right], "qemu", **late)[0]
+        self.assertEqual([step["only"].startswith("once") for step in found], [True, False])
+        # With its memory, it goes on from there and does not start.
+        linux, saved = {**off, "ostype": "l26"}, {"vmstate": "disks:vm-100-state-old"}
+        for ram in ({}, saved):
+            found = self.back(off, {"old": {**linux, **ram}}, ["VM.Console", right], "qemu")[0]
+            begin = f"{want}, which" if ram else f"{want} and start it, which"
+            keys = "press Ctrl+Alt+Del on its console and " if ram else ""
+            self.assertEqual(how(found), [f"{begin} loses everything newer, and {keys}start a root "
+                                          "shell from its boot menu"])
+            self.assertEqual("Ctrl+Alt+Del" in found[0]["only"], bool(ram))
+            for version, power, count in (("8.4.1", [], 1), ("9.3.1", [], 0),
+                                          ("9.3.1", ["VM.PowerMgmt"], 1)):
+                found = self.back(off, {"old": {**on, **ram}}, [AGENT_RIGHT, right, *power],
+                                  "qemu", status="stopped", version=version)[0]
+                sure = [step for step in found if "once" not in step["only"]]
+                self.assertEqual(len(sure), count, (ram, version, power))
+                for step in sure:
+                    self.assertEqual("VM.PowerMgmt" in step["needs"], bool(power))
+        # Nobody knows if the server has the version that asks for a right to start it.
+        for version in ("9.1.0", "9.2.1"):
+            found = self.back(off, {"old": {**on, **saved}}, [AGENT_RIGHT, right], "qemu",
+                              status="stopped", version=version)[0]
+            self.assertTrue(found[0]["only"].startswith("with qemu-server older than 9.2.16 and"))
+        # Cloud-init, which the guest does not have any more
+        drive = {**linux, "ide2": "disks:vm-100-cloudinit,media=cdrom"}
+        mine = ["VM.Config.Cloudinit", "VM.PowerMgmt", right]
+        found = self.back(linux, {"old": drive}, mine, "qemu")[0]
+        self.assertEqual(found[0]["how"], f"{want} and start it, which loses everything newer, and "
+                                          "set a new password or SSH key with cloud-init and "
+                                          "restart it")
+
+    def test_go_back_further(self):
+        """Some storages only go back to the newest snapshot."""
+        shell, tty = ({"cmode": name, "rootfs": "disks:x-100"} for name in ("shell", "tty"))
+        then, right = {"first": shell, "second": tty}, "VM.Snapshot.Rollback"
+        doubt = "if its storage can go back to a snapshot that is not the newest"
+        for version, store, only in (
+            ("9.3.1", "lvmthin", None), ("9.3.1", "rbd", None), ("9.3.1", "btrfs", None),
+            ("9.3.1", "zfspool", False), ("9.3.1", "zfs", False), ("9.3.1", "lvm", False),
+            ("8.4.1", "zfspool", False), ("8.4.1", "nfs", None), ("9.3.1", "nfs", doubt),
+            ("9.3.1", "other", doubt), ("9.3.1", None, doubt),
+        ):
+            found = self.back(tty, then, ["VM.Console", right], store=store, version=version)[0]
+            self.assertEqual([step.get("only") for step in found],
+                             [] if only is False else [only], (version, store))
+            self.assertEqual(len(self.back(tty, {"old": shell}, ["VM.Console", right], store=store,
+                                           version=version)[0]), 1)
+            # Who may delete the newer ones does so.
+            found = self.back(tty, then, ["VM.Console", "VM.Snapshot"], store=store,
+                              version=version)[0]
+            first = "delete its snapshots after first, go back to this one"
+            self.assertEqual(found[0]["how"].startswith(first), only is not None)
+            self.assertNotIn("only", found[0])
+            self.assertEqual(found[0]["needs"], ["VM.Snapshot", "VM.Console"])
+
+    def test_restart_it_with_a_snapshot(self):
+        """Older versions stop and start a guest for this without another right."""
+        shell, tty = ({"cmode": name, "rootfs": "disks:x-100"} for name in ("shell", "tty"))
+        mine = ["VM.Console", "VM.Config.Options", "VM.Snapshot"]
+        switch = "switch its console to a root shell"
+        for version, status, only in (
+            ("8.4.1", "running", None), ("8.4.1", "stopped", None),
+            ("9.3.1", "running", quenvelt.LATER), ("9.3.1", "stopped", "once somebody starts it"),
+            ("9.2.1", "running", "with pve-container older than 6.1.12"),
+        ):
+            found = self.back(tty, {}, mine, version=version, status=status)[0]
+            self.assertEqual(found[-1].get("only"), only)
+            if not only:
+                self.assertEqual(found[-1], {"how": f"{switch} and restart it with a snapshot",
+                                             "needs": mine})
+            found = self.back(shell, {}, mine[::2], version=version, status="stopped")[0]
+            self.assertEqual(found[-1]["how"], "open its console, which is a root shell" if
+                             version == "9.3.1" else
+                             "start it with a snapshot and open its console, which is a root shell")
+        # A virtual machine that runs can always start again, but only with the settings of now.
+        now = {"agent": 0, "ostype": "l26", "scsi0": "disks:vm-100-disk-0"}
+        for version in ("8.4.1", "9.3.1"):
+            found = self.back(now, {}, ["VM.Console", "VM.Snapshot"], "qemu", version=version)[0]
+            self.assertEqual(how(found)[-1],
+                             "restart it with a snapshot and start a root shell from its boot menu")
+            self.assertEqual(found[-1]["needs"], ["VM.Console", "VM.Snapshot"])
+            self.assertEqual(found[-1]["only"], quenvelt.has_open_menu(now))
+            mine = [AGENT_RIGHT, "VM.Config.Options", "VM.Snapshot"]
+            found = self.back(now, {}, mine, "qemu", version=version)[0]
+            self.assertEqual(quenvelt.LATER in found[-1]["only"], version == "9.3.1")
+        # Not every storage has snapshots.
+        for store, volume, only in (
+            ("lvmthin", "disks:vm-100-disk-0", None), ("dir", "disks:100/x.raw", False),
+            ("dir", "disks:100/x.qcow2", None), ("lvm", "disks:vm-100-disk-0", False),
+            ("lvm", "disks:vm-100-disk-0.qcow2", None), ("iscsi", "disks:0.0.1.x", False),
+            ("other", "disks:x", quenvelt.TAKES_SNAPSHOTS), ("btrfs", "disks:100/x.raw", None),
+            ("dir", "/dev/sdb", False), (None, "disks:x", quenvelt.TAKES_SNAPSHOTS),
+        ):
+            config = {**now, "scsi0": f"{volume},size=8G", "ide2": "none,media=cdrom"}
+            found = self.back(config, {}, ["VM.Console", "VM.Snapshot"], "qemu", store=store)[0]
+            self.assertEqual("with a snapshot" in str(found), only is not False, (store, volume))
+            if only:
+                self.assertIn(only, found[-1]["only"])
+
     def test_a_copy_has_to_be_opened(self):
         """Reading files is not enough, and disks for one kind do not hold the other."""
         on, new = {"agent": 1}, ["VM.Allocate", "VM.PowerMgmt", "VM.GuestAgent.FileRead"]
@@ -3247,7 +3416,10 @@ class Guests(unittest.TestCase):
             "VM.Allocate, VM.PowerMgmt, VM.Config.Network, VM.Console on guest 100",
         )
         paths["/vms/300"] = ["VM.Console", "VM.PowerMgmt"]  # then nobody needs the copy
-        self.assertEqual(len(self.examine(paths, {}, **given)["guests"][1]["ways"]), 1)
+        found = self.examine(paths, {}, **given)["guests"][1]["ways"]
+        # A backup does not say what this guest is now.
+        self.assertTrue(found[0]["only"].startswith("if it is a virtual machine and no template"))
+        self.assertEqual([step["how"].split()[0] for step in found], ["restart", "restore"])
         del paths["/vms/300"]
         paths["/vms/100"] = ["VM.Backup", *mine[1:]]
         found = self.examine(paths, {}, **given)["guests"][1]["ways"]
@@ -3423,9 +3595,30 @@ class Guests(unittest.TestCase):
                 "/nodes/one/storage": [BACKUPS, DISKS], **old, SAVED: "cmode: shell\n", **more,
             }), "bob@pve")
             found = report["guests"][0]["ways"]
-            self.assertEqual(how(found), [want])
-            self.assertEqual(found[0].get("only"),
-                             "if the guest is on node one" if count > 1 else None)
+            self.assertEqual(how(found)[-1], want)
+            still = "if it is still a container and not protected"
+            self.assertEqual(found[-1]["only"],
+                             still + " and if the guest is on node one" * (count > 1))
+
+    def test_a_guest_that_only_a_backup_knows(self):
+        """There can be another one with this number now, and maybe of the other kind."""
+        kinds = {"qemu": "agent: 1\nostype: l26\n", "lxc": "cmode: shell\nunprivileged: 1\n"}
+        mine = ["VM.Config.Options", "VM.Console", AGENT_RIGHT]
+        for power in ([], ["VM.PowerMgmt"]):
+            seen = []
+            for kind, saved in kinds.items():
+                item = backup(100, 1, subtype=kind, volid=f"bk:backup/vzdump-{kind}-100-x.tar")
+                answers = {
+                    "/cluster/resources": [], "/nodes/one/storage": [BACKUPS], SAVED: saved,
+                    "/nodes/one/storage/bk/content?backup": [item]}
+                rights = {"/vms/100": [*mine, *power], "/storage/bk": WHOLE_STORAGE}
+                report = quenvelt.examine(Fake(rights, answers=answers), "bob@pve")
+                found = report["guests"][0]["ways"]
+                self.assertTrue(all(step["only"].startswith("if it is a ") for step in found))
+                self.assertIn("if it is a container and no template", str(found))
+                self.assertIn("if it is a virtual machine that runs", str(found))
+                seen.append(found)
+            self.assertEqual(*seen)
 
     def test_a_scheduled_backup(self):
         """The job runs as root, so nobody asks for a right on the guest."""
@@ -5141,9 +5334,12 @@ class Roots(unittest.TestCase):
         self.assertIn("change settings of the whole cluster", self.text)
         found = self.monitor("VM.Monitor", "VM.PowerMgmt")
         self.assertEqual(found[0]["needs"], ["Sys.Modify on /", "VM.Monitor on guest 100"])
-        # It does not know where a guest is that the server does not list.
-        self.assertEqual(self.control({"/": ["Sys.Modify"], "/vms/300": ["VM.Monitor"]}, "8.4.1"),
-                         [])
+        # It does not know what a guest is that the server does not list.
+        rights = {"/": ["Sys.Modify"], "/vms/300": ["VM.Monitor"]}
+        found = self.control(rights, "8.4.1")
+        self.assertEqual(how(found), [want + "guest 300"])
+        self.assertEqual(found[0]["only"], "if it is a virtual machine that runs")
+        self.assertEqual(self.control(rights, "9.3.1"), [])
         # Whoever hands out rights on it can take this one as well.
         self.assertIn(f"{ADMIN} on guest 100", self.monitor(ADMIN)[0]["needs"])
         # A new one needs no disk.
@@ -5183,10 +5379,15 @@ class Roots(unittest.TestCase):
             hidden = {"/cluster/resources": [], "/cluster/nextid": refused, **given}
             found = self.control(rights, "8.4.1", new=new, **hidden)
             self.assertEqual(len(found), 1)
-            self.assertEqual(found[0].get("only"), None if power else "if it runs")
+            only = f"if it is a virtual machine {'and no template' if power else 'that runs'}"
+            self.assertEqual(found[0]["only"], only)
             hidden.update({"/nodes": [{"node": "one"}, {"node": "two"}], "/nodes/two/storage": []})
-            found = self.control(rights, "8.4.1", new=new, **hidden)
-            self.assertIn("if the guest is on node one", found[0]["only"])
+            for version, more in (("8.4.1", ""), ("9.3.1", " and if this node has version 8")):
+                hidden["/nodes/two/version"] = {"version": version}
+                found = self.control(rights, "8.4.1", new=new, **hidden)
+                self.assertEqual(found[0]["only"], only + more)
+                want = "run commands as root on the node of guest 100 with the monitor of guest 100"
+                self.assertEqual(how(found), [want])
 
     def test_a_number_that_is_free(self):
         """Somebody may only create guests with a few numbers."""
@@ -5204,7 +5405,7 @@ class Roots(unittest.TestCase):
         self.assertEqual(ask([ADMIN])[0]["needs"][1], f"{ADMIN} on the new guest 300")
         # The number is taken. With VM.Audit, the server would list the guest.
         taken = quenvelt.Refused(400, "x", "VM 300 already exists")
-        self.assertEqual(ask(free=taken), [])
+        self.assertEqual(how(ask(free=taken)), [want.replace("a new guest", "guest 300")])
         self.assertEqual(how(ask([*new, "VM.Audit"])), [want])
         self.assertNotIn("new guest", str(ask(["VM.Audit", *new], number=100, free=taken)))
         # The rights on all of them are enough.
@@ -5401,6 +5602,17 @@ class Roots(unittest.TestCase):
             self.assertEqual(how(found), [want.format(f"guest 100{size}, restart it")])
             self.assertEqual("if its settings have the size of its memory" in found[0]["only"],
                              only)
+
+    def test_a_folder_and_an_old_backup_with_the_same_number(self):
+        """The guest that has the number now counts, and not one that is gone."""
+        old = backup(100, 1, subtype="lxc", volid="bk:backup/vzdump-lxc-100-x.tar")
+        given = {"stores": [BACKUPS], "/nodes/one/storage/bk/content?backup": [old],
+                 SAVED: "cmode: tty\nunprivileged: 1\n", "rights": {"/storage/bk": WHOLE_STORAGE}}
+        mine = ["VM.Config.Disk", "VM.PowerMgmt", "VM.Config.Cloudinit"]
+        config = {"ostype": "l26", "ide2": "x:vm-100-cloudinit,media=cdrom", "memory": 2048}
+        for hotplug, count in (("disk", 1), ("disk,memory", 0)):
+            found = self.folder(*mine, config={**config, "hotplug": hotplug}, **given)
+            self.assertEqual([step.get("only") for step in found], [None] * count)
 
     def test_a_folder_and_hotplug_of_memory(self):
         """No version starts a virtual machine with both."""
