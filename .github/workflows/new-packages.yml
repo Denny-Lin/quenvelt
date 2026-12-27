@@ -13,8 +13,13 @@ jobs:
   look:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    continue-on-error: true # this sends no mail, so look at the summary of the run
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - run: python3 .github/new_packages.py
+      - run: |
+          set -o pipefail
+          python3 .github/new_packages.py | tee news.txt
+      - if: always()
+        run: (echo '```'; cat news.txt; echo '```') >> "$GITHUB_STEP_SUMMARY"

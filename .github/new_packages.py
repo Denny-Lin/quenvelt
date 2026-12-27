@@ -1,7 +1,7 @@
 """Shows what is new in the packages of Proxmox VE since the versions in packages.json.
 
-It fails if a change may touch permissions, so that GitHub sends a mail. Then compare the changes
-with the rules in quenvelt.py, correct them, and put the new versions into packages.json.
+It ends with an error if a change may touch permissions. Then compare the changes with the rules in
+quenvelt.py, correct them, and put the new versions into packages.json.
 """
 
 import gzip

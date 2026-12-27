@@ -1,7 +1,5 @@
 # quenvelt
 
-[![Test](https://github.com/Denny-Lin/quenvelt/actions/workflows/test.yml/badge.svg)](https://github.com/Denny-Lin/quenvelt/actions/workflows/test.yml)
-
 **Show how far one Proxmox VE account or API token can reach.** For Proxmox VE 8 and 9.
 
 Proxmox shows which privileges an account has, but not what they add up to. `quenvelt` logs in with
