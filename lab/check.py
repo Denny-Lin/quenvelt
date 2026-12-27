@@ -194,6 +194,7 @@ def best(report, number):
 
 
 UNSEEN = "if no entry on /vms takes its rights away"  # the account does not see all permissions
+FARM = f"if the pool farm is still there and {UNSEEN}"  # nor the list of pools, and it is empty
 CLOUD = "if cloud-init is installed in it"
 
 
@@ -2822,7 +2823,7 @@ def folder_with_a_new_guest():
     role("NewCd", "VM.Allocate VM.PowerMgmt VM.Audit VM.Config.Disk VM.Config.CDROM" + more)
     role("NewDisk", "VM.Allocate VM.PowerMgmt VM.Audit VM.Config.Disk" + more)
     role("NewConsole", "VM.Allocate VM.PowerMgmt VM.Audit VM.Config.Disk VM.Config.CDROM VM.Console" + more)
-    new, hidden = share.format("a new guest in the pool farm" + size), "if no entry on /vms takes its rights away"
+    new, hidden = share.format("a new guest in the pool farm" + size), FARM
     same("folder: makes the mapping", node("pvesh create /cluster/mapping/dir --id lab4 --map node=pve,path=/etc && echo done").strip().endswith("done"), True)
     for what, rights, files, given, only in (
         ("own CD", "NewCd", "Files", {"ide2": "local:iso/folder.iso,media=cdrom"}, hidden),
@@ -3647,7 +3648,7 @@ def snapshots():
         r, c = look(*me), Client(*me)
         step = next(g["ways"] for g in r["guests"] if g["id"] == number)
         same(f"snapshot on {storage}: claimed", [(w["how"], w["only"]) for w in step],
-             [("clone its snapshot before as a new guest in the pool farm and open that", "if its storage can copy a snapshot and " + UNSEEN)])
+             [("clone its snapshot before as a new guest in the pool farm and open that", "if its storage can copy a snapshot and " + FARM)])
         given = {"newid": 942, "pool": "farm", "full": 1, "storage": "disks"}
         same(f"snapshot on {storage}: not without it", c.task("POST", f"/nodes/pve/lxc/{number}/clone", **given) == "OK", False)
         node("pct destroy 942", check=False)
