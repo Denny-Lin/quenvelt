@@ -181,6 +181,9 @@ POOL_LEVELS = 3  # a pool can be in another one, up to this
 OLDER = 5  # how many older backups of a guest it reads in every storage, to find a better way
 OLDER_IN_ALL = 500  # and how many of all guests
 ENCRYPTED = "if its disk is not encrypted"
+LOSES = "which loses everything newer"  # of a guest that goes back to an old snapshot
+CLOUD_INIT = "if cloud-init is installed in it"  # which its drive does not say
+CLOUDBASE = "if Cloudbase-Init is installed in it"  # the same for Windows
 SMALL = 4 << 20  # the settings of the firmware need no larger disk than this
 FIRMWARE = "if it is not just for the settings of the firmware"
 UNREAD = "if its settings, which could not be read, neither prevent it nor need another right"
@@ -214,8 +217,10 @@ Machine = collections.namedtuple(
     defaults=[False, ("", (), None, False), "", None, {}],
 )
 DISKS_OF = {"lxc": ("rootdir", "ct-vol"), "qemu": ("images", "vm-vol")}  # see storages_for
+UNSURE_NODES = 9  # it looks if one of them is enough if no more of them hide their version
 TWICE = re.compile(  # a condition that a later one says more precisely
-    r"^if (node \S+|the server) runs Proxmox VE 9 and (?=.*\bif \1 runs Proxmox VE 9\.)"
+    r"^if (node \S+|the server) runs Proxmox VE 9 and (?=.*\bif \1 runs Proxmox VE 9\.)|"
+    r"^if (?:(?:and |or )?node \S+ )+runs? Proxmox VE 8 and (?=.*\bif this node has version 8)"
 )
 # What a way has only for the program: if it leads into a copy, this copy as a machine, the settings
 # that the guest has afterwards, None if nobody knows them, if it is only there for the disks of
@@ -2206,7 +2211,7 @@ class Nodes:
         self.api, self.rights = api, rights
         self.names, self.silent, self.off = [], {}, set()
         self.unsure = {}  # the nodes that did not say their version, and why
-        self.guessed = "9"  # the version that it takes for them
+        self.old = set()  # those that it takes for version 8, and the others for version 9
         self.used = set()  # those of them that somebody asked for
         for node in sorted(api.get("/nodes"), key=lambda node: node["node"]):
             self.names.append(node["node"])
@@ -2256,9 +2261,10 @@ class Nodes:
         if node in self.releases:
             return self.releases[node]
         self.used.add(node)
-        found = Release(self.guessed)
+        guess = "8" if node in self.old else "9"
+        found = Release(guess)
         if node is None:
-            found = Release(self.guessed, lambda: packages_of(self, self.asked), self.packages)
+            found = Release(guess, lambda: packages_of(self, self.asked), self.packages)
         found.known = False
         return found
 
@@ -2267,36 +2273,68 @@ class Nodes:
 
         If a node does not say its version, some of them may only work with 8 or only with 9.
         """
-        self.used = set()
-        ways = find()
-        if not self.used:
-            return ways
-        names = [f"node {node}" if node else "the server" for node in sorted(self.used, key=str)]
-        only = f"if {' and '.join(names)} run{'s' if len(names) == 1 else ''} Proxmox VE "
-        self.guessed = "8"
-        others = find()
-        self.guessed = "9"
-        return [
-            step if step in both else {**step, "only": also(only + version, step.get("only"))}
-            for version, found, both in (("9", ways, others), ("8", others, ways))
-            for step in found
-            if version == "9" or step not in both
-        ]
 
+        def ways(old):
+            """What it finds if only these nodes have version 8."""
+            if old not in tried:
+                self.old = old
+                tried[old] = find()
+                self.old = set()
+            return tried[old]
+
+        self.used, tried = set(), {}
+        new = ways(frozenset())
+        old = ways(frozenset({None, *self.names})) if self.used else new
+        if new == old:
+            return new
+        used = sorted(self.used, key=str)
+        every = frozenset(used)
+        tried[every] = old
+
+        def names_for(step, version):
+            """The nodes that need this version for this way, in words."""
+
+            def works(nodes):
+                """Is it also there if only these nodes have this version?"""
+                return step in ways(frozenset(nodes) if version == "8" else every - {*nodes})
+
+            def needed(nodes):
+                """Those of them without which it is not there. It tries half of them at once."""
+                if works(every - {*nodes}):
+                    return []
+                half = len(nodes) // 2
+                return needed(nodes[:half]) + needed(nodes[half:]) if half else nodes
+
+            nodes, word = needed(used), " and "
+            if not nodes and len(used) <= UNSURE_NODES and all(works([node]) for node in used):
+                word = " or "
+            nodes = nodes if nodes and works(nodes) else used
+            names = word.join(f"node {node}" if node else "the server" for node in nodes)
+            return f"{names} run{'' if ' and ' in names else 's'}"
+
+        found = []
+        for version, steps, others in (("9", new, old), ("8", old, new)):
+            for step in steps:
+                if step not in others:
+                    only = f"if {names_for(step, version)} Proxmox VE {version}"
+                    found.append({**step, "only": also(only, step.get("only"))})
+                elif version == "9":
+                    found.append(step)
+        return found
 
     def each(self, node, find):
         """What find returns for this node, with None. If the node does not say its version, this
         is what it returns for 9 and for 8, with each of them.
         """
-        used, guessed = set(self.used), self.guessed
+        used, old = set(self.used), self.old
         self.release(node)
         if node in self.releases:
             return [(None, find())]
         found = []
         for version in ("9", "8"):
-            self.guessed = version
+            self.old = old | {node} if version == "8" else old - {node}
             found.append((version, find()))
-        self.used, self.guessed = used, guessed
+        self.used, self.old = used, old
         return found
 
 
@@ -2669,13 +2707,12 @@ def vm_ways(rights, config, cd, version, instead=None, image=None):
     how = "set a new password or SSH key with cloud-init" + (f" and {again}" if again else "")
     if "user=" in str((config or {}).get("cicustom", "")):  # the node takes only this file then
         how = f"delete its setting cicustom, {how}"
-    adds_drive = None
+    adds_drive, installed = None, CLOUDBASE if system.startswith("w") else CLOUD_INIT
     if {"VM.Config.Cloudinit", "VM.Config.CDROM"} <= rights and re.match("l|other", system):
         needs = ["VM.Config.Cloudinit", "VM.Config.CDROM", *power]
-        only = also("if cloud-init is installed in it", later)
-        adds_drive = way(f"add a cloud-init drive, {how}", *needs, only=only)
+        adds_drive = way(f"add a cloud-init drive, {how}", *needs, only=also(installed, later))
     if has_drive or (config is None and not adds_drive):
-        drive = None if has_drive else "if it has a cloud-init drive"
+        drive = installed if has_drive else also("if it has a cloud-init drive", installed)
         if "VM.Config.Cloudinit" in rights:
             ways.append(way(how, "VM.Config.Cloudinit", *power, only=also(drive, later)))
         elif "VM.Config.Network" in rights and not version.has(CLOUD_INIT_HAS_ITS_OWN_RIGHT):
@@ -3863,12 +3900,13 @@ class Guests:
             any_one |= FOLDERS
         return True if types(volumes if None in newer else again) <= any_one else None
 
-    def rollback_ways(self, guest, config, mine, direct, every=False):
+    def rollback_ways(self, guest, config, mine, direct, every=False, used=()):
         """Go back to a snapshot, which brings back the settings of that time.
 
         The server can start the guest after it. Older versions do not ask for the right to do so,
         and newer ones only if it does not run before. So a new snapshot can also restart a guest.
-        With every, this returns not only the best way, see restored_machines.
+        With every, this returns not only the best way, see restored_machines. If some are equally
+        good, it takes one with a condition that is not in used, which has those of other ways.
         """
         # Known gap: only partly confirmed on real servers yet.
         rights = [name for name in ("VM.Snapshot.Rollback", "VM.Snapshot") if name in mine]
@@ -3888,7 +3926,7 @@ class Guests:
             known = version.before(asks)
         elif not free:
             known = "once somebody starts it"
-        ways, locked, lost = [], lock_of(guest), "which loses everything newer"
+        ways, locked = [], lock_of(guest)
 
         def busy(settings):
             """The condition if it may not start with these, as another guest has a device."""
@@ -3948,10 +3986,10 @@ class Guests:
                         continue
                     else:
                         only = also(only, version.before(again))
-                first = f"{first}, {lost},"
+                first = f"{first}, {LOSES},"
             else:
                 needs, only = [*needs, *start], also(only, known)
-                first = f"{first} and start it, {lost},"
+                first = f"{first} and start it, {LOSES},"
             for step in direct(saved, None, False):
                 how, more = step["how"], step.get("only", "")
                 if LATER in more:
@@ -3964,7 +4002,8 @@ class Guests:
                 ways.append(way(f"{first} and {how}", *wants, only=only_if, then=saved, **reads))
             if is_sure(ways) and not every:
                 break
-        return ways if every else best(ways)
+        others = sorted(ways, key=lambda step: step.get("only") in used)
+        return ways if every else best(others)
 
     def off(self, guest):
         """The condition for a guest whose node is off, or None."""
@@ -4022,8 +4061,10 @@ class Guests:
             found = []
             for candidate in self.candidates(guest, source, config):
                 found += self.copies_once(guest, candidate, targets, places, replace, every)
-                if any("only" not in step for step in found) and not every:
-                    return best(found)  # nothing can be better, so it reads no older backups
+                if not every and min(map(rank, found), default=(4, 0)) <= (0, int(kind == "qemu")):
+                    # Nothing can be better, so it reads no older backups. Into the copy of a
+                    # virtual machine, every way has a condition.
+                    return best(found)
             copies += found
         return copies if every else best(copies)
 
@@ -4776,12 +4817,16 @@ class Guests:
 
         restores = [source for source in sources if source.restored]
         def go_back():
-            # This loses data, so it is only worth it if nothing else is as good.
+            # With an old one, this is only worth it if nothing else is as good.
             if not direct(MOST_OPEN[kind], None, False):
                 return []
-            found = self.rollback_ways(guest, config, mine, direct)
+            known = {step.get("only") for step in ways}
+            found = self.rollback_ways(guest, config, mine, direct, used=known)
             if min(map(rank, ways), default=(4, 0)) <= (0, int(kind == "qemu")):
-                found = [step if is_sure([step]) else {**step, "spare": True} for step in found]
+                found = [
+                    step if is_sure([step]) or LOSES not in step["how"] else {**step, "spare": True}
+                    for step in found
+                ]
             return found
 
         tries, spare = [go_back], []
@@ -5941,7 +5986,7 @@ class Guests:
                 node = f"node {old[0]}"
                 if len(self.nodes.names) > 1:
                     node = f"the node of guest {number}"
-                    some = len(old) < len(self.nodes.names)
+                    some = len(old) < len(self.nodes.names) or self.nodes.unsure
                     only = also(only, "if this node has version 8" if some else None)
             how, needs, known = text.format(node, f"guest {number}"), [whole], None
             if move:
@@ -6895,7 +6940,10 @@ def show(report):
             only = f" ({step['only']})" if step.get("only") else ""
             lines.append(f"{indent}- {step['how']}{only}")
             if step["needs"]:
-                lines.append(f"{indent}    with {', '.join(step['needs'])}")
+                *own, last = step["needs"]
+                if own and re.search(r" on [\w ]*guest\b", last) and " on " not in "".join(own):
+                    own[-1] += " on it"  # else it looks as if these were on the other guest too
+                lines.append(f"{indent}    with {', '.join([*own, last])}")
 
     def names(which):
         return ", ".join("some that it may not list" if name == "*" else name for name in which)

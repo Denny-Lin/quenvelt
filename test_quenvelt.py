@@ -29,6 +29,7 @@ import quenvelt
 ADMIN = "Permissions.Modify"
 REALMS = "/access/realm"
 AGENT_RIGHT = "VM.GuestAgent.Unrestricted"
+CLOUD = "if cloud-init is installed in it"
 USER_ROLE = ["User.Modify", "Realm.AllocateUser", "Group.Allocate"]
 OLD = (8, 4, 1)
 
@@ -1147,17 +1148,23 @@ class Guests(unittest.TestCase):
                 self.assertEqual("/nodes/one/vzdump/extractconfig" in asked,
                                  reads or kind == "pbs", (more, kind))
 
-    def test_a_sure_way_next_to_an_easier_one(self):
-        """The easier one can have a condition, so this one stays."""
+    def test_a_restart_with_a_snapshot_next_to_an_easier_way(self):
+        """Each of them can work where the other one does not, so both stay."""
         drive = {"ostype": "l26", "ide2": "disks:vm-100-cloudinit,media=cdrom", "agent": 1}
         node, mine = "/nodes/one/qemu/100", ["VM.Config.Cloudinit", "VM.Snapshot", AGENT_RIGHT]
         snapshots = {f"{node}/snapshot": [{"name": "old", "snaptime": 5}],
                      f"{node}/snapshot/old/config": drive}
         rollback = [*mine, "VM.Snapshot.Rollback"]
         found = self.ways(rollback, drive, version="8.4.1", stores=[DISKS], **snapshots)
+        reset = "set a new password or SSH key with cloud-init"
+        self.assertEqual([(step["how"], step["only"]) for step in found[1:]], [
+            (reset, f"{CLOUD} and {quenvelt.LATER}"),
+            (f"{reset} and restart it with a snapshot", CLOUD)])
         self.assertIn("run commands", found[0]["how"])
-        self.assertIn("only", found[0])
-        self.assertTrue([step for step in found if "only" not in step])
+        # To go back to an old one is not worth it, as everything newer is lost.
+        found = self.ways(["VM.Snapshot.Rollback", AGENT_RIGHT, "VM.Config.Cloudinit"], drive,
+                          version="8.4.1", stores=[DISKS], **snapshots)
+        self.assertEqual(len(found), 2)
 
     def test_agent_that_says_what_it_allows(self):
         """The server lets the account ask the agent, so the program does."""
@@ -1429,18 +1436,22 @@ class Guests(unittest.TestCase):
         found = self.ways(["VM.Config.Cloudinit"], config)
         self.assertEqual(how(found), ["set a new password or SSH key with cloud-init"])
         self.assertEqual(found[0]["needs"], ["VM.Config.Cloudinit"])
-        self.assertEqual(found[0]["only"], "after its next restart")
+        self.assertEqual(found[0]["only"], f"{CLOUD} and after its next restart")
         stopped = {"guest": {"status": "stopped"}}
         found = self.ways(["VM.Config.Cloudinit"], config, **stopped)
-        self.assertEqual(found[0]["only"], "once somebody starts it")
+        self.assertEqual(found[0]["only"], f"{CLOUD} and once somebody starts it")
         found = self.ways(["VM.Config.Network"], config, version="9.2.28", **stopped)
         self.assertEqual(
-            found[0]["only"], "with qemu-server older than 9.2.11 and once somebody starts it"
+            found[0]["only"],
+            f"{CLOUD} and with qemu-server older than 9.2.11 and once somebody starts it",
         )
         self.assertEqual(self.ways(["VM.Config.Cloudinit", power], {"name": "cloudinit"}), [])
         old = self.ways(["VM.Config.Network", power], config, version="8.4.1")
-        self.assertNotIn("only", old[0])
+        self.assertEqual(old[0]["only"], CLOUD)  # the drive alone does not mean that it is used
         self.assertEqual(old[0]["needs"], ["VM.Config.Network", power])
+        for system, only in (("win11", "if Cloudbase-Init is installed in it"), ("l26", CLOUD)):
+            found = self.ways(["VM.Config.Cloudinit", power], {**config, "ostype": system})
+            self.assertEqual([step["only"] for step in found], [only])
         self.assertEqual(self.ways([power], config, version="8.4.1"), [])
         cd = {"ide2": "local:iso/x.iso,media=cdrom"}
         self.assertEqual(self.ways(["VM.Config.Cloudinit", power], cd), [])
@@ -1498,7 +1509,7 @@ class Guests(unittest.TestCase):
         want = "set a new password or SSH key with cloud-init and restart it"
         self.assertEqual(how(found), [want])
         self.assertEqual(found[0]["only"],
-                         f"{kind}if it has a cloud-init drive and {quenvelt.UNREAD}")
+                         f"{kind}if it has a cloud-init drive and {CLOUD} and {quenvelt.UNREAD}")
         found = ways("VM.Config.Cloudinit", "VM.Config.CDROM", power)
         self.assertEqual(how(found), ["add a cloud-init drive, " + want])
         self.assertEqual(found[0]["only"],
@@ -1506,7 +1517,7 @@ class Guests(unittest.TestCase):
         self.assertEqual(ways("VM.Config.Network", power), [])
         found = ways("VM.Config.Network", power, version="8.4.1")
         self.assertEqual(found[0]["only"],
-                         f"{kind}if it has a cloud-init drive and {quenvelt.UNREAD}")
+                         f"{kind}if it has a cloud-init drive and {CLOUD} and {quenvelt.UNREAD}")
 
     def test_other_cd(self):
         privs = ["VM.Config.CDROM", "VM.PowerMgmt", "VM.Console"]
@@ -2194,7 +2205,7 @@ class Guests(unittest.TestCase):
         found = self.copy(["VM.Backup"], drive, "qemu", new=["VM.Allocate", "VM.Config.Cloudinit"],
                           version="8.4.1")
         self.assertEqual(found[0]["needs"][-1], "VM.Allocate, VM.Config.Cloudinit on a new guest")
-        self.assertNotIn("only", found[0])
+        self.assertEqual(found[0]["only"], CLOUD)
 
     def test_restore_a_container_over_itself(self):
         privs = ["VM.Backup", "VM.PowerMgmt", "VM.Console"]
@@ -2300,10 +2311,10 @@ class Guests(unittest.TestCase):
                      "restore its backup as a new guest and open that")
         job = "back it up with a scheduled job, restore it as a new guest and open that"
         for mine, right, items, saved, want, only in (
-            (["VM.Backup"], SPACE, [], lost, make, keeps),
-            ([], WHOLE_STORAGE, [item], lost, old, f"{reads} and {quenvelt.SAME}"),
-            ([], WHOLE_STORAGE, [item], text, old, None),  # this one it has read
-            (["VM.Backup"], SPACE, [item], text, old, None),
+            (["VM.Backup"], SPACE, [], lost, make, f"{keeps} and {CLOUD}"),
+            ([], WHOLE_STORAGE, [item], lost, old, f"{reads} and {quenvelt.SAME} and {CLOUD}"),
+            ([], WHOLE_STORAGE, [item], text, old, CLOUD),  # this one it has read
+            (["VM.Backup"], SPACE, [item], text, old, CLOUD),
         ):
             for store in (vault, BACKUPS):
                 listed = items if store is vault else [backup(100, 1) for _ in items]
@@ -2317,13 +2328,13 @@ class Guests(unittest.TestCase):
         # The node that makes the backup asks for no right on the guest.
         whole = {"/storage/bk": WHOLE_STORAGE, "/": ["Sys.Modify"]}
         found = self.copy([], drive, "qemu", paths=whole, new=new, stores=[vault, DISKS])
-        self.assertEqual((how(found), found[0]["only"]), ([job], keeps))
+        self.assertEqual((how(found), found[0]["only"]), ([job], f"{keeps} and {CLOUD}"))
         # A storage of the node needs no such condition, whatever its name is.
         for name in ("a", "z"):
             paths = {f"/storage/{each}": SPACE for each in (name, "bk", "disks")}
             stores = [vault, {**BACKUPS, "storage": name}, DISKS]
             found = self.copy(["VM.Backup"], drive, "qemu", paths=paths, new=new, stores=stores)
-            self.assertEqual((how(found), found[0].get("only")), ([make], None))
+            self.assertEqual((how(found), found[0]["only"]), ([make], CLOUD))
             self.assertIn(f"on /storage/{name}", str(found[0]["needs"]))
             privs = ["VM.Backup", "VM.PowerMgmt", "VM.Console"]
             found = self.copy(privs, {}, paths=paths, stores=stores)
@@ -2350,13 +2361,13 @@ class Guests(unittest.TestCase):
             for config in ({}, drive):
                 found = self.copy([], config, "qemu", **given, **{bk: [item], SAVED: text})
                 self.assertEqual(how(found), want[:count])
-                self.assertTrue(all("only" not in step for step in found))
+                self.assertEqual([step["only"] for step in found], [CLOUD] * count)
         # If it cannot read the backup, it goes by the settings of today, and says so.
         for error in (quenvelt.Refused(403, "no"), quenvelt.Refused(596, "timed out")):
             answers = {bk: [item], SAVED: error}
             self.assertEqual(self.copy([], {}, "qemu", **given, **answers), [])
             found = self.copy([], drive, "qemu", **given, **answers)
-            self.assertEqual((how(found), found[0]["only"]), (want, quenvelt.SAME))
+            self.assertEqual((how(found), found[0]["only"]), (want, f"{quenvelt.SAME} and {CLOUD}"))
         # A new backup has the settings of today, so it comes first.
         answers = {bk: [item], SAVED: plain}
         both = {**given, "paths": {"/storage/bk": [*SPACE, *WHOLE_STORAGE]}}
@@ -2531,12 +2542,13 @@ class Guests(unittest.TestCase):
         self.assertEqual(
             how(found), ["back it up, restore it with template=0 as a new guest and open that"]
         )
-        self.assertEqual(found[0]["only"], "with qemu-server 9.2.25 or later")
+        self.assertEqual(found[0]["only"], f"with qemu-server 9.2.25 or later and {CLOUD}")
         self.assertEqual(self.copy(["VM.Backup"], disk, "qemu", version="8.4.1", **given), [])
         given["new"].append("VM.Config.Options")
-        self.assertNotIn("only", self.copy(["VM.Backup"], disk, "qemu", **given)[0])
+        self.assertEqual(self.copy(["VM.Backup"], disk, "qemu", **given)[0]["only"], CLOUD)
         every = {**given, "new": [ADMIN]}
-        self.assertNotIn("only", self.copy(["VM.Backup"], disk, "qemu", **every)[0])
+        found = self.copy(["VM.Backup"], disk, "qemu", **every)
+        self.assertNotIn("9.2.25", found[0]["only"])
         found = self.copy(["VM.Backup"], disk, "qemu", version="8.4.1", **given)
         self.assertIn("VM.Config.Options", found[0]["needs"][-1])
         # The backup of a container always becomes a template again.
@@ -3702,9 +3714,9 @@ class Guests(unittest.TestCase):
         reset = "set a new password or SSH key with cloud-init"
         pool = ["Pool.Allocate", "Pool.Audit", "VM.Config.Cloudinit"]
         for own, there, how_to, only in (
-            ([], ["VM.PowerMgmt"], f"resume it, {reset} and restart it", None),
-            (["VM.PowerMgmt"], [], f"resume it, {reset} and restart it", None),
-            ([], [], reset, f"{waits}as it is suspended and {quenvelt.LATER}"),
+            ([], ["VM.PowerMgmt"], f"resume it, {reset} and restart it", CLOUD),
+            (["VM.PowerMgmt"], [], f"resume it, {reset} and restart it", CLOUD),
+            ([], [], reset, f"{waits}as it is suspended and {CLOUD} and {quenvelt.LATER}"),
         ):
             found = self.move(["VM.Allocate", *own], [*pool, *there], {**config, **off}, guest=off,
                               inherited={"/pool": ["Pool.Audit"]})
@@ -3820,11 +3832,12 @@ class Guests(unittest.TestCase):
         folder = {"mp0": "/srv,mp=/srv"}
         self.assertEqual(len(self.copy(["VM.Backup"], folder, new=[ADMIN])), 1)
 
-    def test_the_way_without_a_condition_opens_the_copy(self):
-        config = {"agent": 1, "ide2": "disks:vm-100-cloudinit,media=cdrom"}
-        new = ["VM.Allocate", "VM.PowerMgmt", AGENT_RIGHT, "VM.Config.Cloudinit"]
+    def test_the_way_with_the_fewest_conditions_opens_the_copy(self):
+        config = {"agent": 0, "ide2": "disks:vm-100-cloudinit,media=cdrom"}
+        new = ["VM.Allocate", "VM.PowerMgmt", "VM.Config.Cloudinit"]
         for rights in (new, [ADMIN]):
-            self.assertNotIn("only", self.copy(["VM.Clone"], config, "qemu", new=rights)[0])
+            found = self.copy(["VM.Clone"], config, "qemu", new=rights)
+            self.assertEqual(quenvelt.rank(found[0]), (0, 1))
 
     def test_first_storage_with_the_right(self):
         stores = (BACKUPS, {**DISKS, "storage": "a"}, DISKS)
@@ -4332,11 +4345,13 @@ class Guests(unittest.TestCase):
         self.assertIn((SAVED, {"volume": backup(300, 300)["volid"]}), fake.asked)
         both = [backup(300, 9), backup(300, 12), backup(300, 10)]
         fake.answers["/nodes/one/storage/bk/content?backup"] = both
-        fake.asked.clear()
-        quenvelt.examine(fake, "bob@pve")
-        # It gets in only under a condition, so an older one may be better.
-        self.assertEqual([more["volume"] for url, more in fake.asked if url == SAVED],
-                         [both[n]["volid"] for n in (1, 2, 0)])
+        # An older one is only read if it may be better.
+        for text, read in ((plain, (1,)), (plain + "serial0: socket\nvga: serial0\n", (1, 2, 0))):
+            fake.answers[SAVED] = text
+            fake.asked.clear()
+            quenvelt.examine(fake, "bob@pve")
+            self.assertEqual([more["volume"] for url, more in fake.asked if url == SAVED],
+                             [both[n]["volid"] for n in read])
 
     def test_ways_that_only_the_settings_of_a_deleted_guest_show(self):
         """They are read although nothing is found without them."""
@@ -4353,7 +4368,7 @@ class Guests(unittest.TestCase):
             self.assertEqual(found["status"], "deleted")
             want = "restore its backup as a new guest and open that"
             self.assertEqual(how(found["ways"]), [want])
-            self.assertNotIn("only", found["ways"][0])
+            self.assertEqual(found["ways"][0].get("only"), CLOUD if "cloudinit" in text else None)
 
     def test_every_right_on_a_guest_that_is_gone(self):
         """There is nothing left that it could give itself a right on."""
@@ -6294,18 +6309,92 @@ class Versions(unittest.TestCase):
                 more["/nodes/two/version"] = error
                 found = self.examine(rights, entry, more=more)["guests"][0]["ways"]
                 self.assertEqual([step["only"] for step in found], [
-                    "if node two runs Proxmox VE 9 and with qemu-server older than 9.2.11",
-                    "if node two runs Proxmox VE 8",
+                    f"if node two runs Proxmox VE 9 and {CLOUD} and with qemu-server older than "
+                    "9.2.11",
+                    f"if node two runs Proxmox VE 8 and {CLOUD}",
                 ])
-        # What works with both needs no condition.
+        # What works with both needs no condition for the version.
         rights["/vms/2"].append("VM.Config.Cloudinit")
-        self.assertNotIn("only", self.examine(rights, more=more)["guests"][0]["ways"][0])
+        self.assertEqual(self.examine(rights, more=more)["guests"][0]["ways"][0]["only"], CLOUD)
         # A node that does not answer at all is not asked for anything else.
         more["/nodes/two/version"] = quenvelt.NoAnswer("timed out")
         found = self.examine(rights, more=more)["guests"][0]
         self.assertEqual(found["ways"][0]["only"],
-                         f"if it has a cloud-init drive and {quenvelt.UNREAD}")
+                         f"if it has a cloud-init drive and {CLOUD} and {quenvelt.UNREAD}")
         self.assertTrue(found["unknown"][0].startswith(quenvelt.UNSEEN))
+
+    def test_which_of_the_nodes_it_matters_for(self):
+        """Other nodes that do not say their version have nothing to do with a way."""
+        old, unknown = "if node one runs Proxmox VE 8", quenvelt.Refused(500, "x")
+        three = [{"node": name} for name in ("gate", "one", "two")]
+        empty = {f"/nodes/{name}/{end}": [] for name in ("gate", "one", "two")
+                 for end in ("storage", "network")}
+        root = {"/": ["Sys.Modify"]}
+
+        def monitor(rights, gate, one, two, listed=(guest(100, node="one"),)):
+            report = self.examine({**root, **rights}, "9.3.1", more={
+                "/nodes": three, **empty, "/cluster/resources": list(listed),
+                **{f"/nodes/{name}/version": {"version": version} if version else unknown
+                   for name, version in (("gate", gate), ("one", one), ("two", two))}})
+            return [step for step in report["full_control"] if "with the monitor of" in step["how"]]
+
+        mine = {"/vms/100": ["VM.Audit", "VM.Monitor"]}
+        for gate, two in (("9.3.1", None), ("9.3.1", "9.3.1"), ("9.3.1", "8.4.21"), (None, None)):
+            found = monitor(mine, gate, None, two)
+            self.assertEqual([step.get("only") for step in found], [old], (gate, two))
+        self.assertEqual([step.get("only") for step in monitor(mine, None, "8.4.21", None)], [None])
+        self.assertEqual(monitor(mine, None, "9.3.1", None), [])
+        # It can be on any of them.
+        hidden = {"/vms/100": ["VM.Monitor"]}
+        for gate, two in (("9.3.1", None), (None, None), ("9.3.1", "8.4.21")):
+            found = monitor(hidden, gate, None, two, ())
+            self.assertEqual([step["only"] for step in found], [
+                "if it is a virtual machine that runs and if this node has version 8"])
+            self.assertIn("on the node of guest 100", found[0]["how"])
+
+    def test_a_way_that_one_of_the_nodes_is_enough_for(self):
+        nodes = quenvelt.Nodes(Fake({}, answers={
+            "/nodes": [{"node": "a"}, {"node": "b"}, {"node": "c"}],
+            **{f"/nodes/{name}/version": quenvelt.Refused(500, "x") for name in "abc"}}))
+
+        def found(works):
+            def find():
+                return [quenvelt.way("x")] * works(*(nodes.release(name) < (9,) for name in "abc"))
+
+            return [step.get("only") for step in nodes.either(find)]
+
+        for works, only in (
+            (lambda a, b, c: a or b or c, "if node a or node b or node c runs Proxmox VE 8"),
+            (lambda a, b, c: a and b, "if node a and node b run Proxmox VE 8"),
+            (lambda a, b, c: b, "if node b runs Proxmox VE 8"),
+            (lambda a, b, c: not c, "if node c runs Proxmox VE 9"),
+            (lambda a, b, c: not (a or b), "if node a and node b run Proxmox VE 9"),
+            (lambda a, b, c: a and (b or c), "if node a and node b and node c run Proxmox VE 8"),
+            (lambda a, b, c: True, None),
+        ):
+            self.assertEqual(found(works), [only])
+        self.assertEqual(nodes.old, set())
+        # With more of them, it does not look if one of them is enough.
+        with mock.patch.object(quenvelt, "UNSURE_NODES", 2):
+            self.assertEqual(found(lambda a, b, c: a or b or c),
+                             ["if node a and node b and node c run Proxmox VE 8"])
+
+    def test_many_nodes_that_do_not_say_their_version(self):
+        """It tries many of them at once, or this would take too long."""
+        names = [f"n{number:03}" for number in range(100)]
+        nodes = quenvelt.Nodes(Fake({}, answers={
+            "/nodes": [{"node": name} for name in names],
+            **{f"/nodes/{name}/version": quenvelt.Refused(403, "x") for name in names}}))
+        tries = []
+
+        def find():
+            old = {name for name in names if nodes.release(name) < (9,)}
+            tries.append(old)
+            return [quenvelt.way("x")] * ({"n007", "n093"} <= old) + [quenvelt.way("y")]
+
+        self.assertEqual([(step["how"], step.get("only")) for step in nodes.either(find)], [
+            ("y", None), ("x", "if node n007 and node n093 run Proxmox VE 8")])
+        self.assertLess(len(tries), 35)
 
     def test_the_packages_of_a_single_node(self):
         """The rights are those on its real name, also if this is the node that it asks."""
@@ -6316,7 +6405,7 @@ class Versions(unittest.TestCase):
                 "/nodes/one/apt/versions": listed, "/nodes/localhost/apt/versions": listed}
         for place, sure in (("one", True), ("localhost", False), ("two", False)):
             found = self.examine({**rights, f"/nodes/{place}": ["Sys.Audit"]}, "9.2.20", more=more)
-            self.assertEqual("only" not in found["guests"][0]["ways"][0], sure, place)
+            self.assertEqual(found["guests"][0]["ways"][0]["only"] == CLOUD, sure, place)
 
     def test_another_node_that_may_be_older(self):
         """Nobody can say yes or no if a node does not tell the version of its package."""
@@ -6623,8 +6712,10 @@ class Waiting(unittest.TestCase):
             # What it takes a restart for may be gone by then.
             now, waits = {"ide2": "disks:vm-100-cloudinit,media=cdrom"}, "if no waiting change of "
             for status, mine, known in (
-                ("running", ["VM.PowerMgmt"], None), ("running", [], "after its next restart"),
-                ("stopped", ["VM.PowerMgmt"], None), ("stopped", [], "once somebody starts it"),
+                ("running", ["VM.PowerMgmt"], CLOUD),
+                ("running", [], f"{CLOUD} and after its next restart"),
+                ("stopped", ["VM.PowerMgmt"], CLOUD),
+                ("stopped", [], f"{CLOUD} and once somebody starts it"),
             ):
                 for answer in (error, []):
                     fake = Fake({"/vms/100": ["VM.Audit", "VM.Config.Cloudinit", *mine]}, answers={
@@ -6939,17 +7030,17 @@ class Roots(unittest.TestCase):
 
     def test_a_folder_on_a_node_of_an_unknown_version(self):
         """Version 8.4 can do it as well, so the condition is not version 9."""
-        want = "if node one runs Proxmox VE 8.4 or later"
+        want, inside = "if node one runs Proxmox VE 8.4 or later", "if it gets into guest 100"
         config = {"ostype": "l26", "ide2": "x:vm-100-cloudinit,media=cdrom", "memory": 2048,
                   "numa": 1}
         mine = ["VM.Config.Disk", "VM.PowerMgmt", "VM.Config.Cloudinit"]
         for lost in (quenvelt.Refused(403, "no"), quenvelt.Refused(500, "broken"), {}):
             found = self.folder(*mine, config=config, **{
                 "/version": {}, "/nodes/one/version": lost})
-            self.assertEqual([step["only"] for step in found], [want], lost)
+            self.assertEqual([step["only"] for step in found], [f"{want} and {inside}"], lost)
         for version, count in (("8.3.9", 0), ("8.4.0", 1), ("9.3.1", 1)):
             found = self.folder(*mine, config=config, version=version)
-            self.assertEqual([step.get("only") for step in found], [None] * count, version)
+            self.assertEqual([step["only"] for step in found], [inside] * count, version)
 
     def test_a_restart_for_a_folder_applies_what_waits(self):
         """The way into a guest that works now may not work any more after its restart."""
@@ -7065,7 +7156,8 @@ class Roots(unittest.TestCase):
         config = {"ostype": "l26", "ide2": "x:vm-100-cloudinit,media=cdrom", "memory": 2048}
         for hotplug, count in (("disk", 1), ("disk,memory", 0)):
             found = self.folder(*mine, config={**config, "hotplug": hotplug}, **given)
-            self.assertEqual([step.get("only") for step in found], [None] * count)
+            self.assertEqual([step["only"] for step in found],
+                             ["if it gets into guest 100"] * count)
 
     def test_a_folder_and_hotplug_of_memory(self):
         """No version starts a virtual machine with both."""
@@ -7339,6 +7431,8 @@ class OlderBackups(unittest.TestCase):
         return quenvelt.examine(self.fake, "bob@pve")["guests"]
 
     LISTED = "/nodes/one/storage/bk/content?backup"
+    # Its boot menu may have a password, and it may not be on this port.
+    SERIAL = "ostype: l26\nserial0: socket\nvga: serial0\n"
 
     def test_an_older_one_helps(self):
         on, off = "agent: 1\n", "agent: 0\n"
@@ -7397,14 +7491,18 @@ class OlderBackups(unittest.TestCase):
 
     def test_how_many_it_reads(self):
         items = {self.LISTED: [backup(100, day) for day in range(1, 21)]}
-        texts = {item["volid"]: "agent: 0\n" for item in items[self.LISTED]}
+        texts = {item["volid"]: "ostype: win11\nagent: 0\n" for item in items[self.LISTED]}
         found = self.examine(items, texts)[0]
         self.assertEqual((len(self.read), found["ways"]), (6, []))
         self.assertEqual(found["unknown"], ["14 older backups of it in storage bk were not read"])
-        # A way with a condition is not enough, since an older one may need none.
-        texts[backup(100, 20)["volid"]] = "agent: 1\n"
-        found = self.examine(items, texts)[0]
-        self.assertEqual((len(self.read), len(found["ways"]), len(found["unknown"])), (6, 1, 1))
+        # Every way into a virtual machine has a condition. So one is enough, but not two.
+        for text, mine, read in (("agent: 1\n", self.MINE, 1),
+                                 (self.SERIAL, [*self.MINE[:2], "VM.Console"], 6)):
+            texts[backup(100, 20)["volid"]] = text
+            with mock.patch.object(self, "MINE", mine):
+                found = self.examine(items, texts)[0]
+            self.assertEqual((len(self.read), len(found["ways"]), len(found["unknown"])),
+                             (read, 1, int(read > 1)))
         # If the storage is too slow, it does not wait for it again.
         found = self.examine(items, dict.fromkeys(texts, quenvelt.Refused(596, "slow")))[0]
         self.assertEqual(len(self.read), 1)
@@ -7428,8 +7526,9 @@ class OlderBackups(unittest.TestCase):
                     other = {**item, "volid": name}
                     nodes[f"/nodes/{good}/storage/bk/content?backup"] = [other]
                     nodes[f"/nodes/{slow}/storage/bk/content?backup"] = [item]
-                    texts = {(slow, item["volid"]): error, (good, name): "agent: 1\n"}
-                    found = self.examine({}, texts, **nodes)[0]
+                    texts = {(slow, item["volid"]): error, (good, name): self.SERIAL}
+                    with mock.patch.object(self, "MINE", [*self.MINE, "VM.Console"]):
+                        found = self.examine({}, texts, **nodes)[0]
                     self.assertEqual(len(found["ways"]), 1)
                     self.assertEqual(found["unknown"], [quenvelt.BACKUP_UNREAD])
                     self.assertEqual(len(self.read), 2)
@@ -7442,15 +7541,15 @@ class OlderBackups(unittest.TestCase):
         self.assertEqual(len(self.read), 1)
 
     def test_a_better_one(self):
-        """The newest one opens only under a condition, and an older one without any."""
+        """The newest one opens only under two conditions, and an older one under one."""
         new, old = backup(100, 3), backup(100, 1)
         mine = ["VM.Allocate", "VM.PowerMgmt", "VM.Console", "VM.Config.Cloudinit"]
-        texts = {new["volid"]: "ostype: l26\n",
+        texts = {new["volid"]: self.SERIAL,
                  old["volid"]: "ide2: disks:vm-100-cloudinit,media=cdrom\n"}
         with mock.patch.object(self, "MINE", mine):
             found = self.examine({self.LISTED: [old, new]}, texts)[0]["ways"]
         self.assertIn(old["volid"], found[0]["how"])
-        self.assertNotIn("only", found[0])
+        self.assertEqual(found[0]["only"], CLOUD)
 
     def test_only_what_it_reads_counts(self):
         """For many guests the newest one is enough, so there is a lot left for the others."""
@@ -7600,7 +7699,7 @@ class Mapped(unittest.TestCase):
                 told = [wait.format(want) in step.get("only", "") for step in found]
                 self.assertEqual(set(told), {bool(want and count)}, (own, others, status, node))
                 if not (want and count):
-                    self.assertNotIn("only", found[0])
+                    self.assertEqual(found[0]["only"], CLOUD)
 
     def test_a_part_of_a_device_that_is_one_of_its_own(self):
         """With the newer driver of NVIDIA, two guests cannot have the same one."""
@@ -7628,7 +7727,8 @@ class Mapped(unittest.TestCase):
                     "hostpci0": own, "ide2": "disks:vm-100-cloudinit,media=cdrom"},
                 "/nodes/one/qemu/101/config": {"hostpci0": other} if other else {}})
             found = quenvelt.examine(fake, "bob@pve")["guests"][0]["ways"]
-            self.assertEqual([step.get("only") for step in found], [want], (own, other, places))
+            self.assertEqual([step["only"] for step in found], [quenvelt.also(CLOUD, want)],
+                             (own, other, places))
             asked = [url for url, _ in fake.asked if url == pci]
             self.assertLessEqual(len(asked), int(bool(other)), (own, other))
 
@@ -7698,7 +7798,7 @@ class Mapped(unittest.TestCase):
                 **{f"/nodes/one/qemu/{101 + n}/config": {"hostpci0": other}
                    for n, other in enumerate(others)}})
             found = quenvelt.examine(fake, "bob@pve")["guests"][0]["ways"]
-            self.assertEqual([step.get("only") for step in found], [want], others)
+            self.assertEqual([step["only"] for step in found], [quenvelt.also(CLOUD, want)], others)
 
     def test_a_device_that_waits_for_a_restart(self):
         """A restart needs what the settings ask for then. What it has now, nobody else has."""
@@ -7723,7 +7823,9 @@ class Mapped(unittest.TestCase):
                     *({"key": name, "value": value} for name, value in drive.items()), *waits],
                 "/nodes/one/qemu/101/config": {"hostpci0": x}})
             found = quenvelt.examine(fake, "bob@pve")["guests"][0]["ways"]
-            self.assertEqual([step.get("only") for step in found], [want], (status, now, later))
+            self.assertEqual({*found[0]["only"].split(" and ")}, {CLOUD, *filter(None, [want])},
+                             (status, now, later))
+            self.assertEqual(len(found), 1)
 
     def test_a_device_for_every_way_that_starts_the_guest(self):
         """A snapshot, a template, the monitor and a folder of the node need it as well."""

@@ -20,7 +20,7 @@ Guests it can take over: 4 of 5
         with VM.GuestAgent.FileWrite
     - read any file with the guest agent
         with VM.GuestAgent.FileRead
-    - set a new password or SSH key with cloud-init and restart it
+    - set a new password or SSH key with cloud-init and restart it (if cloud-init is installed in it)
         with VM.Config.Cloudinit, VM.PowerMgmt
     - start it from another CD and open its disk (if its disk is not encrypted and one of the CD images starts a system)
         with VM.Config.CDROM, VM.PowerMgmt, VM.Console, Datastore.Audit on /storage/local
@@ -142,6 +142,7 @@ These conditions are common:
 |---|---|
 | `if its settings, which could not be read, neither prevent it nor need another right` | the account may not read the settings of this guest, for example because it has no `VM.Audit` on it. Ask an administrator for them |
 | `if no waiting change of it prevents it` | the changes that wait for its next restart could not be read |
+| `if cloud-init is installed in it` | only cloud-init in the guest makes use of the new password or key. A cloud-init drive does not mean that it is installed, and `quenvelt` cannot look into the guest. In Windows, it is Cloudbase-Init |
 | `if it gets into guest 101` | the disk is opened in guest 101, and `quenvelt` found no certain way into that one. You need a login there |
 | `if it knows the name of a backup` | the account can use the backup, but may not list it |
 | `if it has no linked clones` | a template with linked clones cannot be turned back into a guest |
@@ -152,6 +153,9 @@ These words can also be in the answer:
 |---|---|
 | `(name not visible)` | the server does not list this guest for the account, or its node is off and the server does not know the name |
 | `(deleted)` | the guest is gone, but a backup or disk of it is left |
+| `open that`, `open it there` | get into the new guest or the other guest with one of the ways in [ways.md](ways.md#guests). The privileges at the end of the line show which one |
+| `a CD image that opens the disk by itself` | the account has no console for this, so the image has to do its work without any input |
+| `a new pool with a name before lab` | the name of the new pool has to come before `lab` in the order of the characters, where capital letters come before small ones |
 | `prune, which leaves the newest backup of every guest` | the account can delete the older backups, but not the newest one |
 | `delete those without a guest number in their name` | backups that somebody has renamed, for example. Those of a deleted guest still have its number |
 | `1 protected, but it can remove the protection` | one of the backups in the number above is protected |
@@ -168,19 +172,26 @@ These words can also be in the answer:
 A line can have several steps, such as `take bob@pve out of the group "guests" and run commands
 ...`. The account does them in this order, and the privileges below are for all of them.
 
-A privilege without a path is one on the guest itself. If the line ends with another guest, only the
-privileges after the last path are on that one. In `VM.Clone, Datastore.AllocateSpace on
-/storage/disks, VM.Allocate, VM.PowerMgmt, VM.Console on a new guest`, `VM.Clone` is on the guest
-itself, and the last three are on the new guest. `on it in the pool lab` means the guest itself once
-it is in that pool. A privilege right before that can be one that it only takes before the move. In
-the JSON output, all that it takes after the move is one entry in `needs`. `Pool.Allocate` is always
-on the pool: with `on a new guest in a new pool`, the account makes this pool first. A privilege such
-as `VM.Config.Disk on /pool/lab` counts for a guest once the account has moved it into this pool.
+Where the account has these privileges:
+
+- A privilege without a path is one on the guest itself.
+- If the line ends with another guest, such as `on guest 101` or `on a new guest`, the privileges
+  after the last path or after `on it` are on that one. In `VM.Clone, Datastore.AllocateSpace on
+  /storage/disks, VM.Allocate, VM.PowerMgmt, VM.Console on a new guest`, `VM.Clone` is on the guest
+  itself, and the last three are on the new guest.
+- `on it in the pool lab` means the guest itself once it is in that pool. A privilege right before
+  that can be one that it only takes before the move. In the JSON output, all that it takes after
+  the move is one entry in `needs`.
+- `Pool.Allocate` is always on the pool. With `on a new guest in a new pool`, the account makes this
+  pool first.
+- A privilege such as `VM.Config.Disk on /pool/lab` counts for a guest once the account has moved it
+  into this pool.
 
 Be careful if you use a way in a test. Some restart a guest. Some delete data, such as everything
 that is newer than a snapshot or backup, or another guest. Some change the password of a real user,
-or the login of a whole realm. Read the whole line, and expect a stop or restart wherever it speaks
-of a start or lists `VM.PowerMgmt`.
+or the login of a whole realm. Read the whole line. Expect that the guest stops or restarts wherever
+the line speaks of a start or of going back to a snapshot, or lists `VM.PowerMgmt` for the guest
+itself.
 
 ## JSON
 
