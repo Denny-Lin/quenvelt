@@ -128,6 +128,10 @@ VOLUME = rf"{DRIVE}|(efidisk|tpmstate|mp|unused)\d+|rootfs|vmstate"
 COPIES_SNAPSHOTS = "if its storage can copy a snapshot"
 TAKES_SNAPSHOTS = "if its storage can take snapshots"
 NOTHING_IN_THE_WAY = "if no newer snapshot of its disks is in the way"
+# A node logs in to a Proxmox Backup Server with a user or token of that server, which may not do
+# everything there. That it lists a backup does not mean that it can read it.
+SERVER_KEEPS = "if the backup server lets the node make backups"
+SERVER_READS = "if the backup server lets the node read it"
 KNOWS_BACKUP = "if it knows the name of a backup"
 KNOWS_OTHER = "if it knows the name of another backup"
 KNOWS_POOL = "if it knows the name of a pool"
@@ -180,11 +184,11 @@ Source = collections.namedtuple(
 Place = collections.namedtuple("Place", "words name rights needs known stop during")
 # A guest that opens the disks of others: the privileges on it, what else it takes to get in, a
 # condition, for a container see users_of, all privileges on it, the settings if it is a new guest
-# or if the way into it changed them, if it did so, and see plug.
+# or if the way into it changed them, if it did so, see plug, and this way.
 Machine = collections.namedtuple(
     "Machine",
-    "name kind node rights more only users mine config changed plug",
-    defaults=[False, ("", (), None)],
+    "name kind node rights more only users mine config changed plug how",
+    defaults=[False, ("", (), None), ""],
 )
 # What a way has only for the program: if it leads into a copy, this copy as a machine, and the
 # settings that the guest has afterwards, None if nobody knows them.
@@ -2103,6 +2107,11 @@ def storage_for(storages, node, *content):
     return next((right for _, right in storages_for(storages, node, *content)), None)
 
 
+def on_server(storage, only):
+    """This condition if the backups in a storage are on a Proxmox Backup Server, or None."""
+    return only if storage["type"] == "pbs" else None
+
+
 def reads_and_brings(name, storage):
     """The right to use the images in a storage, and that to upload one, or None for each."""
     mine, path = storage["rights"], f"/storage/{name}"
@@ -3052,7 +3061,8 @@ class Guests:
             for storage, right in storages_for(self.storages, node, "backup"):
                 direct.append(storage)
                 nodes = storage["nodes"] if storage["shared"] else {node}
-                yield Source("back it up, restore it", ["VM.Backup", right], locked, nodes, True)
+                only = also(locked, on_server(storage, SERVER_KEEPS)) or None
+                yield Source("back it up, restore it", ["VM.Backup", right], only, nodes, True)
         if status != "deleted" and "Sys.Modify" in self.rights.ask("/"):
             # The jobs run as root, and nobody asks for a right on the guest.
             for name, storage in sorted(self.storages.items()):
@@ -3062,7 +3072,8 @@ class Guests:
                 nodes = storage["nodes"] if storage["shared"] else storage["nodes"] & {node}
                 if whole and "backup" in storage["content"] and node in storage["nodes"]:
                     how = "back it up with a scheduled job, restore it"
-                    yield Source(how, ["Sys.Modify on /", whole], locked, nodes, True)
+                    only = also(locked, on_server(storage, SERVER_KEEPS)) or None
+                    yield Source(how, ["Sys.Modify on /", whole], only, nodes, True)
         for name, storage in sorted(self.storages.items()):
             # It gets to see only the backups that it may also restore.
             nodes = {item["node"] for item in self.backups_of(guest, storage)}
@@ -3433,7 +3444,8 @@ class Guests:
                 how = source.how if item is items[0] else f"{source.how} {item['volid']}"
                 yield source._replace(how=how, nodes=nodes), saved, is_on(saved.get("template"))
         if unread:
-            only = source.only if config is None else also(source.only, SAME)
+            only = also(source.only, on_server(storage, SERVER_READS)) or None
+            only = only if config is None else also(only, SAME)
             yield source._replace(nodes=unread, only=only), config, guest.get("template")
         if len(items) > read:
             more = len(items) - read
@@ -3622,10 +3634,12 @@ class Guests:
         disk = storage_for(self.storages, node, "rootdir", "ct-vol")
         if disk is None or not right or "VM.PowerMgmt" not in mine:
             return []
-        backup = storage_for(self.storages, node, "backup") if right == "VM.Backup" else None
+        backups = storages_for(self.storages, node, "backup") if right == "VM.Backup" else ()
+        backups = [(right, on_server(storage, SERVER_KEEPS)) for storage, right in backups]
         lost = list(left_out(config))
-        if backup:
-            source = Source("back it up and restore it", [backup], None, {node}, True)
+        if backups:
+            backup, only = min(backups, key=lambda entry: entry[1] is not None)
+            source = Source("back it up and restore it", [backup], only, {node}, True)
             chosen = [(source, config, None)]
         else:
             lost.insert(0, "everything newer than the backup")
@@ -3759,6 +3773,9 @@ class Guests:
         sees = any(source.storage and node in source.nodes for source in sources)
         # Nobody asks for a right on the backup of the same guest.
         name = KNOWS_OTHER if sees else KNOWS_BACKUP
+        kept = [each for each in self.storages.values() if "backup" in each["content"]]
+        if kept and all(each["type"] == "pbs" for each in kept):
+            name = also(name, SERVER_READS)
         for source in [*sources, Source(RESTORE, [], name, {node}, True)]:
             yield source._replace(only=also(source.only, there), nodes=source.nodes & {node})
 
@@ -4186,7 +4203,7 @@ class Guests:
             self.older += older
             try:
                 text = self.nodes.get(key[0], "/vzdump/extractconfig", volume=key[1])
-                self.read[key] = settings_of(text)
+                self.read[key], item["opened"] = settings_of(text), True
             except (Refused, NoAnswer) as error:
                 if too_late(error):
                     self.slow.add(place)
@@ -4331,8 +4348,7 @@ class Guests:
             known = self.rights.unsure(f"/vms/{owner}", f"guest {owner}") if other else None
         return needs, nodes, known
 
-    @staticmethod
-    def plug(guest, config, step):
+    def plug(self, guest, config, step):
         """What it takes until this guest sees a new disk: the words, the rights, a condition.
 
         One that runs only sees it at once with hotplug, which can be off.
@@ -4348,13 +4364,38 @@ class Guests:
             return "", (), None
         if "Permissions.Modify" in step["needs"]:  # it gives itself all others
             return ", restart that guest", (), None
-        if "VM.PowerMgmt" in mine:
-            return ", restart that guest", ["VM.PowerMgmt"], None
-        if config is None:
-            return "", (), f"if guest {number} sees a new disk while it runs"
-        if "VM.Config.HWType" in mine and not {"cpu", "memory"} & {*parts}:
+        if config is not None and "VM.Config.HWType" in mine and not {"cpu", "memory"} & {*parts}:
             return " with hotplug=disk", ["VM.Config.HWType"], None
-        return "", (), f"once somebody restarts guest {number}"
+        back = only = None
+        if "then" not in step:
+            back, only = self.stays_open(guest, config, step["how"])
+        first = f", withdraw the waiting change of {back} there" if back else ""
+        if "VM.PowerMgmt" in mine:
+            return f"{first}, restart that guest", ["VM.PowerMgmt"], only
+        wait = f"once somebody restarts guest {number}"
+        if config is None:
+            wait = f"if guest {number} sees a new disk while it runs"
+        return first, (), also(only, wait)
+
+    def stays_open(self, guest, config, how):
+        """What it takes so that this way into a guest still works after a restart, which applies
+        the changes that wait for it: the changes to withdraw, and a condition.
+        """
+        only = NOTHING_WAITS.format(f"guest {guest['vmid']}")
+        later = config and self.later(guest, config)
+        if config is None or self.unread(guest):
+            return None, only
+
+        def works(settings):
+            found = self.direct_ways(guest, guest["mine"], settings, None, "agent" in guest)
+            return any(how.endswith(step["how"]) for step in found)
+
+        if later == config or works(later):
+            return None, None
+        for mixed, back in withdrawn(config, later):
+            if works(mixed):  # the right to change its disks is enough for that
+                return " and ".join(back), None
+        return None, only
 
     def takes(self, kind, disk):
         """Can a guest of this kind use this disk?"""
@@ -4392,7 +4433,7 @@ class Guests:
                     Machine(
                         *(f"guest {number}", guest["type"], guest["node"], rights, more, only),
                         *(users, guest["mine"], then, "then" in step),
-                        self.plug(guest, configs.get(number), step),
+                        self.plug(guest, configs.get(number), step), step["how"],
                     )
                 )
         return sorted(machines, key=lambda one: rank({"only": also(one.only, one.plug[2])}))
@@ -4919,7 +4960,10 @@ class Guests:
             yield from self.older_copies("qemu", self.nodes.names)
 
         for machine in every():
-            if machine.kind != "qemu" or self.release(machine.node) < SHARED_FOLDERS:
+            version, new = self.release(machine.node), None
+            if machine.node not in self.nodes.releases:  # nobody knows how new it is
+                new = f"if node {machine.node} runs Proxmox VE 8.4 or later"
+            if machine.kind != "qemu" or version < SHARED_FOLDERS and not new:
                 continue
             guest, starts, power, later = numbers.get(machine.name), "", [], None
             if guest:
@@ -4931,13 +4975,18 @@ class Guests:
                 now = configs.get(guest["vmid"])
                 config = now and self.later(guest, now)
                 machine = machine._replace(config=config)
+                known = "restart" in machine.how or "Permissions.Modify" in machine.rights
                 if self.unread(guest):
                     later = also(NOTHING_WAITS.format(machine.name), later)
+                elif now and not off and not known:
+                    back, only = self.stays_open(guest, now, machine.how)
+                    starts = f", withdraw its waiting change of {back}{starts}" if back else starts
+                    later = also(only, later) or None
             for changes, setting, unless in self.settings_for_folder(machine, guest, configs):
                 step = way(
                     text.format(machine.node, f"{machine.name}{setting}{starts}"),
                     *[*pair, *self.through(machine, *changes, *power)],
-                    only=also(later, unsure, unless, machine.only),
+                    only=also(new, later, unsure, unless, machine.only),
                 )
                 yield step
                 if "only" not in step:  # there is no better one
@@ -5146,8 +5195,7 @@ def deletes(rights, mine, name, storage, seen):
     space = held(mine, "Datastore.AllocateSpace", path)
     single, pruned, orphans, kinds, stays = {}, [], [], {}, {}
     denied = rights.unsure(path, f"storage {name}")
-    if storage["type"] == "pbs":  # the node logs in there with a user or token of that server
-        denied = also(denied, "if the backup server lets the node delete them")
+    denied = also(denied, on_server(storage, "if the backup server lets the node delete them"))
 
     def group_of(item):
         """Pruning keeps one backup of each of these groups, the newest."""
@@ -5217,6 +5265,7 @@ def backup_reach(rights, storages, seen=(), states=()):
                 "storage": name,
                 "type": storage["type"],
                 "seen": len(storage["backups"]),
+                "opened": sum(1 for item in storage["backups"] if item.get("opened")),
                 "deletable": len(deletable),
                 "maybe": len(maybe),
                 "protected": sum(1 for item in deletable + maybe if item.get("protected")),
@@ -5686,8 +5735,14 @@ def show(report):
                     f"    {entry['protected']} protected, but it can remove the protection"
                 )
         if entry["type"] == "pbs" and entry["seen"]:
-            count = f"{entry['seen']} backup{'s' if entry['seen'] > 1 else ''}"
-            lines.append(f"  {entry['storage']}: can read the files inside {count}")
+            # Of the others, it only knows that they are there.
+            sure, more = entry["opened"], entry["seen"] - entry["opened"]
+            for count, only in ((sure, ""), (more, f" ({SERVER_READS})")):
+                if count:
+                    what = f"{count}{' more' if sure and only else ''} backup{'s' * (count > 1)}"
+                    only = only.replace("it)", "them)") if count > 1 else only
+                    line = f"  {entry['storage']}: can read the files inside {what}{only}"
+                    lines.append(line)
         if entry["unknown"]:
             what = " and ".join(entry["unknown"])
             lines.append(f"  {entry['storage']}: may have more backups, since {what}")

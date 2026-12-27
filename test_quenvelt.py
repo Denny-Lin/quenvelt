@@ -2019,6 +2019,56 @@ class Guests(unittest.TestCase):
         found = self.copy([*privs, "VM.Config.Network"], lost)
         self.assertEqual([step["only"] for step in found], [quenvelt.UNREAD])
 
+    def test_the_backup_server_has_permissions_of_its_own(self):
+        """That the node may list a backup there does not mean that it may read or make one."""
+        drive = {"ide2": "disks:vm-100-cloudinit,media=cdrom"}
+        keeps, reads = quenvelt.SERVER_KEEPS, quenvelt.SERVER_READS
+        vault = {**BACKUPS, "type": "pbs", "shared": 1}
+        item = backup(100, 1, volid="bk:backup/vm/100/2026-12-01T00:00:00Z", subtype="qemu")
+        bk, text = "/nodes/one/storage/bk/content?backup", f"ostype: l26\nide2: {drive['ide2']}\n"
+        new = ["VM.Allocate", "VM.PowerMgmt", "VM.Config.Cloudinit"]
+        lost = quenvelt.Refused(500, "permission check failed")
+        make, old = ("back it up, restore it as a new guest and open that",
+                     "restore its backup as a new guest and open that")
+        job = "back it up with a scheduled job, restore it as a new guest and open that"
+        for mine, right, items, saved, want, only in (
+            (["VM.Backup"], SPACE, [], lost, make, keeps),
+            ([], WHOLE_STORAGE, [item], lost, old, f"{reads} and {quenvelt.SAME}"),
+            ([], WHOLE_STORAGE, [item], text, old, None),  # this one it has read
+            (["VM.Backup"], SPACE, [item], text, old, None),
+        ):
+            for store in (vault, BACKUPS):
+                listed = items if store is vault else [backup(100, 1) for _ in items]
+                found = self.copy(mine, drive, "qemu", paths={"/storage/bk": right}, new=new,
+                                  stores=[store, DISKS], **{bk: listed, SAVED: saved})
+                if store is BACKUPS:
+                    self.assertNotIn("backup server", str(found))
+                    self.assertEqual(len(found), 1)
+                    continue
+                self.assertEqual((how(found), found[0].get("only")), ([want], only))
+        # The node that makes the backup asks for no right on the guest.
+        whole = {"/storage/bk": WHOLE_STORAGE, "/": ["Sys.Modify"]}
+        found = self.copy([], drive, "qemu", paths=whole, new=new, stores=[vault, DISKS])
+        self.assertEqual((how(found), found[0]["only"]), ([job], keeps))
+        # A storage of the node needs no such condition, whatever its name is.
+        for name in ("a", "z"):
+            paths = {f"/storage/{each}": SPACE for each in (name, "bk", "disks")}
+            stores = [vault, {**BACKUPS, "storage": name}, DISKS]
+            found = self.copy(["VM.Backup"], drive, "qemu", paths=paths, new=new, stores=stores)
+            self.assertEqual((how(found), found[0].get("only")), ([make], None))
+            self.assertIn(f"on /storage/{name}", str(found[0]["needs"]))
+            privs = ["VM.Backup", "VM.PowerMgmt", "VM.Console"]
+            found = self.copy(privs, {}, paths=paths, stores=stores)
+            self.assertEqual(found[0].get("only"), None)
+            self.assertIn(f"on /storage/{name}", str(found[0]["needs"]))
+        paths = {"/storage/bk": SPACE, "/storage/disks": SPACE}
+        found = self.copy(privs, {}, paths=paths, stores=[vault, DISKS])
+        self.assertIn("back it up and restore it over itself", found[0]["how"])
+        self.assertEqual(found[0]["only"], keeps)
+        # It knows the name of a backup, but not if the node can read it.
+        found = self.copy(["VM.Allocate", *privs[1:]], {}, paths=paths, stores=[vault, DISKS])
+        self.assertEqual(found[0]["only"], f"{quenvelt.KNOWS_BACKUP} and {reads}")
+
     def test_an_older_backup_has_settings_of_its_own(self):
         """Somebody may have changed the guest since then."""
         drive = {"ide2": "disks:vm-100-cloudinit,media=cdrom"}
@@ -4773,7 +4823,7 @@ Backups it can delete: at least 3 of 7, and maybe 1 more
     1 protected, but it can remove the protection
   a: may have more backups, since it snows
   b: 0 and maybe 1 more
-  b: can read the files inside 2 backups
+  b: can read the files inside 2 backups (if the backup server lets the node read them)
 
 Note: something"""
 
@@ -5693,6 +5743,47 @@ class Roots(unittest.TestCase):
         self.assertEqual(self.folder("VM.Config.Disk", "VM.PowerMgmt", "VM.GuestAgent.FileRead"),
                          [])
 
+    def test_a_folder_on_a_node_of_an_unknown_version(self):
+        """Version 8.4 can do it as well, so the condition is not version 9."""
+        want = "if node one runs Proxmox VE 8.4 or later"
+        config = {"ostype": "l26", "ide2": "x:vm-100-cloudinit,media=cdrom", "memory": 2048,
+                  "numa": 1}
+        mine = ["VM.Config.Disk", "VM.PowerMgmt", "VM.Config.Cloudinit"]
+        for lost in (quenvelt.Refused(403, "no"), quenvelt.Refused(500, "broken"), {}):
+            found = self.folder(*mine, config=config, **{
+                "/version": {}, "/nodes/one/version": lost})
+            self.assertEqual([step["only"] for step in found], [want], lost)
+        for version, count in (("8.3.9", 0), ("8.4.0", 1), ("9.3.1", 1)):
+            found = self.folder(*mine, config=config, version=version)
+            self.assertEqual([step.get("only") for step in found], [None] * count, version)
+
+    def test_a_restart_for_a_folder_applies_what_waits(self):
+        """The way into a guest that works now may not work any more after its restart."""
+        commands = {"result": {"supported_commands": [{"name": "guest-exec", "enabled": 1}]}}
+        now = {"agent": 1, "ostype": "l26", "memory": 2048}
+        back, late = "withdraw its waiting change of agent, ", "if no waiting change of guest 100"
+        for version, agent in (("8.4.1", "VM.Monitor"), ("9.3.1", AGENT_RIGHT)):
+            for power in (True, False):
+                mine = ["VM.Config.Disk", agent, *["VM.PowerMgmt"] * power]
+                for waits, words, only in (
+                    ({}, "", ""), ({"description": "x"}, "", ""), ({"agent": 0}, back, ""),
+                    (None, "", f"{late} prevents it"),
+                ):
+                    pending = quenvelt.Refused(500, "broken")
+                    if waits is not None:
+                        listed = {name: {"key": name, "value": now[name]} for name in now}
+                        for name, value in waits.items():
+                            listed.setdefault(name, {"key": name})["pending"] = value
+                        pending = list(listed.values())
+                    found = self.folder(*mine, version=version, config=now, **{
+                        "/nodes/one/qemu/100/pending": pending,
+                        "/nodes/one/qemu/100/agent/info": commands})
+                    case = version, power, waits
+                    self.assertIn(f"with guest 100, {words}restart it and", found[0]["how"], case)
+                    wait = "" if power else quenvelt.LATER
+                    want = " and ".join(filter(None, (only, wait)))
+                    self.assertEqual(found[0].get("only", ""), want, case)
+
     def test_a_folder_needs_a_size_of_the_memory(self):
         """Older versions take it from the settings, where it can be missing."""
         want = "share a folder of node one, such as /etc, with {} and change it as root in there"
@@ -6295,8 +6386,9 @@ class Disks(unittest.TestCase):
                 ("0", (), "", None, wait), (0, (), "", None, wait),
                 ("network,usb", (), "", None, wait), ("0", (power,), again, power, ""),
                 ("0", (card,), " with hotplug=disk", card, ""),
-                ("0", (power, card), again, power, ""), ("network", (card,), " with hotplug=disk",
-                                                         card, ""),
+                # With both, nothing has to restart.
+                ("0", (power, card), " with hotplug=disk", card, ""),
+                ("network", (card,), " with hotplug=disk", card, ""),
                 # The server only changes these two at the next start.
                 ("cpu", (card,), "", None, wait), ("network,memory", (card,), "", None, wait),
             ):
@@ -6329,6 +6421,47 @@ class Disks(unittest.TestCase):
         found = self.ways(on=(disk, AGENT_RIGHT), **{there: {"agent": 1, "hotplug": "0"}, **more},
                           rights={"/vms/102": ["VM.Audit", disk, AGENT_RIGHT]})
         self.assertEqual(how(found), ["attach its disk read-only to guest 102 and open it there"])
+
+    def test_a_restart_for_a_new_disk_applies_what_waits(self):
+        """The way into a guest that works now may not work any more after its restart."""
+        disk, power, card = "VM.Config.Disk", "VM.PowerMgmt", "VM.Config.HWType"
+        base = "/nodes/one/qemu/101"
+        commands = {"result": {"supported_commands": [{"name": "guest-exec", "enabled": 1}]}}
+        late = "if no waiting change of guest 101 prevents it"
+        wait, back = "once somebody restarts guest 101", ", withdraw the waiting change of {} there"
+        again, now = ", restart that guest", {"agent": 1, "hotplug": "0", "ostype": "l26"}
+
+        def way_in(on, waits, config=now):
+            pending = waits
+            if isinstance(waits, dict):
+                listed = {name: {"key": name, "value": value} for name, value in now.items()}
+                for name, value in waits.items():
+                    listed.setdefault(name, {"key": name}).update(
+                        {"delete": 1} if value is None else {"pending": value})
+                pending = list(listed.values())
+            found = self.ways("VM.PowerMgmt", on=(disk, AGENT_RIGHT, "VM.Monitor", *on), **{
+                f"{base}/config": config, f"{base}/pending": pending,
+                f"{base}/agent/info": commands})
+            start, end = "stop it, attach its disk to guest 101", " and open it there"
+            self.assertTrue(found[0]["how"].startswith(start), found)
+            self.assertTrue(found[0]["how"].endswith(end), found)
+            only = found[0].get("only", "").removeprefix(quenvelt.ENCRYPTED)
+            return found[0]["how"][len(start): -len(end)], only.removeprefix(" and ")
+
+        lost = quenvelt.Refused(500, "broken")
+        for on, waits, words, only in (
+            ((power,), {}, again, ""), ((power,), {"description": "x"}, again, ""),
+            ((power,), {"agent": 0}, back.format("agent") + again, ""),
+            ((power,), {"agent": None, "description": "x"}, back.format("agent") + again, ""),
+            ((power,), lost, again, late),
+            ((), {}, "", wait), ((), {"agent": 0}, back.format("agent"), wait),
+            ((), lost, "", f"{late} and {wait}"),
+            # Without a restart, it does not matter.
+            ((card,), {"agent": 0}, " with hotplug=disk", ""), ((card,), lost, " with hotplug=disk",
+                                                                ""),
+        ):
+            self.assertEqual(way_in(on, waits), (words, only), (on, waits))
+        self.assertEqual(way_in((power,), {}, lost), (again, late))
 
     def test_attach_it_to_a_guest_that_it_controls(self):
         want = "attach its disk to guest 101 and open it there"
@@ -9546,16 +9679,25 @@ class Report(unittest.TestCase):
             "backups": [
                 {"storage": "a", "type": "dir", "seen": 5, "deletable": 3, "protected": 1,
                  "guests": [100, 101], "ways": ways, "unknown": ["it snows"]},
-                {"storage": "b", "type": "pbs", "seen": 2, "deletable": 0, "maybe": 1,
+                {"storage": "b", "type": "pbs", "seen": 2, "opened": 0, "deletable": 0, "maybe": 1,
                  "protected": 0, "guests": [], "ways": [], "unknown": []},
-                {"storage": "c", "type": "pbs", "seen": 0, "deletable": 0, "protected": 0,
-                 "guests": [], "ways": [], "unknown": []},
+                {"storage": "c", "type": "pbs", "seen": 0, "opened": 0, "deletable": 0,
+                 "protected": 0, "guests": [], "ways": [], "unknown": []},
             ],
             "notes": ["something"],
         }
         self.assertEqual(quenvelt.show(report), WHOLE)
-        report["backups"][1]["seen"] = 1
-        self.assertIn("read the files inside 1 backup\n", quenvelt.show(report))
+        reads, server = "can read the files inside", "if the backup server lets the node read"
+        for seen, opened, lines in (
+            (1, 0, [f"{reads} 1 backup ({server} it)"]), (1, 1, [f"{reads} 1 backup"]),
+            (3, 3, [f"{reads} 3 backups"]),
+            (3, 2, [f"{reads} 2 backups", f"{reads} 1 more backup ({server} it)"]),
+            (3, 1, [f"{reads} 1 backup", f"{reads} 2 more backups ({server} them)"]),
+        ):
+            report["backups"][1].update(seen=seen, opened=opened)
+            text = quenvelt.show(report).split("\n")
+            self.assertEqual([line for line in text if reads in line],
+                             [f"  b: {line}" for line in lines])
         report["full_control"] = [quenvelt.way("this is root@pam")]
         text = quenvelt.show(report)
         self.assertIn("Full control of Proxmox: YES\n  - this is root@pam\n", text)

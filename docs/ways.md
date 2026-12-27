@@ -1,0 +1,114 @@
+# The ways quenvelt looks for
+
+## Full control
+
+| Way | Privileges |
+|---|---|
+| give itself any role | `Permissions.Modify` on `/` |
+| put every right into its own role | `Sys.Modify` on `/access`, and a role on `/` that is not a built-in one |
+| join or fill a group that can do everything | `User.Modify` on the group, and `Realm.AllocateUser` on a realm of the type `pve` to create a user for it |
+| make a group or user again that is gone, but whose permissions are still there | the same, and `Group.Allocate` on `/access/groups` for a group |
+| log in as a user who can do everything, with a new password | `User.Modify` on a group of the user or on `/access/groups`, and `Realm.AllocateUser` on the realm, which has to be of the type `pve`. This is also enough to remove or replace a second factor. Not with a token |
+| the same, with a login server of its own | `Realm.Allocate` on `/access/realm`, for users of LDAP, Active Directory and OpenID Connect |
+| log in as a new user in an existing group, with an OpenID Connect provider of its own | `Realm.Allocate` on `/access/realm`, if the name of the group has the form `name-realm`. Since Proxmox VE 8.4 |
+| make an API token for `root@pam` or another user | `User.Modify`, on Proxmox VE 8, and on 9 before libpve-access-control 9.2.1. Later versions only allow a limited token, which has no rights until the account gives it some |
+| run commands on the node with the monitor of a virtual machine | `Sys.Modify` on `/` and `VM.Monitor`, only on Proxmox VE 8 |
+| share a folder of the node, such as `/etc`, with a virtual machine | `Mapping.Modify` and `Mapping.Use` on `/mapping/dir`, `VM.Config.Disk`, and a way into the virtual machine, which can be a new one or a clone. Since Proxmox VE 8.4 |
+
+An account needs `Sys.Audit` on `/access` to see what groups and other users may do. Without it,
+the answer has the names of the groups and users that it can take over, and you have to look up
+what they may do.
+
+## Guests
+
+| Way | Privileges |
+|---|---|
+| give itself every right on the guest | `Permissions.Modify` on it or on `/vms` |
+| run commands, set a password, write or read files with the guest agent | `VM.GuestAgent.*`, on Proxmox VE 8 `VM.Monitor`. `quenvelt` asks the agent which commands it allows |
+| set a new password or SSH key with cloud-init | `VM.Config.Cloudinit`, and `VM.Config.CDROM` if there is no cloud-init drive |
+| start a virtual machine from another CD, or from a CD or disk image of its own | `VM.Config.CDROM` or `VM.Config.Disk`, and a right on a storage with images |
+| get a root shell from the boot menu of a virtual machine | `VM.Console` and `VM.PowerMgmt` |
+| turn the console of a container into a root shell | `VM.Console` and `VM.Config.Options` |
+| give a container another start command | `VM.Config.Options`, since pve-container 6.0.15 |
+| restore a container over itself with a new root password | `VM.Backup` or `VM.Allocate`, since pve-container 6.1.16 |
+| restore a guest over itself, for the old settings in the backup | `VM.Backup` or `VM.Allocate`. Proxmox VE 8 also starts it then, without `VM.PowerMgmt` |
+| go back to a snapshot, for the old settings in it | `VM.Snapshot.Rollback` or `VM.Snapshot`. Proxmox VE 8 also starts it then, without `VM.PowerMgmt` |
+| take back a change that waits for the next restart, such as the one that switches the guest agent off | any `VM.Config.*` for a virtual machine, and the right for that setting for a container |
+| restart it without `VM.PowerMgmt` | `VM.Backup` and space for a backup, `VM.Snapshot`, or `VM.Migrate` for a container in a cluster |
+| copy it and open the copy: clone, also to another node, snapshot, backup, or a backup job of the cluster | `VM.Clone` or `VM.Backup` on the guest, `Datastore.Allocate` on the storage with its backups, or `Sys.Modify` on `/` for a job. And `VM.Allocate` where the copy goes: a pool, a free number, or another guest that the copy replaces |
+| attach its disk to another guest and open it there, or copy it into that one. This can also be a new guest or a clone | `Datastore.Allocate` on the storage, or `VM.Config.Disk` on both guests, or `VM.Clone` for a copy |
+| move it into a pool where the account may do more, or restore it over itself in there | `VM.Allocate` on the guest, and `Pool.Allocate`. For the restore, `VM.Backup` or `VM.Allocate` |
+| remove a permission with which it has less than without it | `VM.Allocate` on the guest, or `Pool.Allocate`, `Datastore.Allocate` or `SDN.Allocate` on a pool, storage or network |
+| migrate it to a Proxmox VE that you control | `VM.Migrate`, on a new Proxmox VE 9 also `VM.Audit` and `VM.Config.Disk` |
+| turn a template back into a guest | `VM.Config.Options`, for virtual machines from qemu-server 9.2.25 on `VM.Allocate`. In most storages the disks of a template are read-only, and it also has to move them, with `VM.Config.Disk` and space in a storage |
+| read the memory of a virtual machine, or reset it and type into its boot menu | `Sys.Audit` or `Sys.Modify` on it, and `Sys.Modify` on `/`, on Proxmox VE 9 |
+
+Most of them need more than this table says, such as `VM.PowerMgmt` for a restart, space for a
+copy, or `SDN.Use` for its network. The answer has the full list for every guest.
+
+`quenvelt` also looks at the settings that wait for the next restart, and at the last six backups
+in every storage and the last six snapshots of a guest, as these can have other settings than the
+guest has now. Of the older ones, it reads about 500 in total, and says so if there are more. In a
+cluster, it goes by the version of each node. In a path, `not-listed` stands for a zone that the
+account may not list.
+
+A guest that it can only read from, such as with an agent that gives out files or a disk that
+another guest is using, is in a list of its own and does not count as taken over. Mount such a disk
+read-only, because two systems that write to one disk destroy it.
+
+## Backups
+
+| Way | Privileges |
+|---|---|
+| delete a backup | `VM.Backup` on the guest and `Datastore.AllocateSpace` on the storage |
+| delete all but the newest backup of every guest, and those that belong to no guest | `Datastore.Allocate` on the storage. A file that somebody renamed stays, unless it belongs to no guest |
+
+Both also allow it to remove the protection of a protected backup, and to read single files out
+of the backups in a Proxmox Backup Server storage. That server has permissions of its own for the
+node. So deleting a backup there and making one always has a condition, and so has reading one, unless
+`quenvelt` could read its settings.
+
+## Rights that come later
+
+An account that may change users, groups or roles can become stronger step by step. It can join a
+group, leave or delete one that holds it back, log in as somebody else, or give rights to another
+account. `quenvelt` works out what it may do after each of these changes, without making any, and
+adds what it can take over then. This needs `Sys.Audit` on `/access`. It tries up to about 4,000
+changes and says so if there are more.
+
+## Tested with
+
+Many of the ways in the tables were carried out on test nodes with Proxmox VE 8.4.21 and 9.3.1, but
+not all of them. The current version has not been through a complete run yet.
+
+What a single node cannot show has only been tested without a server and follows the source code of
+Proxmox VE: a cluster, a clone to another node, disks on Ceph, and networks of a zone that nobody
+has applied yet.
+
+It knows the rules of these versions. Where a rule changed in between, it goes by the version of
+the package on the node, or names it in a condition. A later release can change more of them, so
+trust a `no` less there.
+
+## What it does not tell you
+
+- Whether the disk of a guest is encrypted, a CD image starts a system, or a password is enough to
+  log in there. These are the conditions in brackets.
+- Everything that can be done with a disk, a snapshot, a role or a login realm. There are known gaps,
+  so the real reach of an account can be larger than the answer says.
+- Holes in old versions of Proxmox VE. It only looks at permissions and settings.
+- What follows from the rights under `What else it can do`, from the network that a guest starts
+  from, and from USB and PCI devices of the node.
+- What it cannot see. Without `Sys.Audit` on `/access`, an account does not know every pool or
+  every `NoAccess`, and after a change of groups or roles it may see more guests and storages than
+  now. The answer has a condition or a note where this matters. It asks for single VLANs of a
+  network card only up to 500, and has a condition for more.
+- An ordinary bridge such as `vmbr0` can have the same name as a network in a zone that the
+  account may not list. `quenvelt` takes it for the bridge.
+- A guest that a backup starts again after you pressed a key in its boot menu.
+- What several accounts can do together. It looks at one at a time, also after a step that gives it
+  another account.
+- Snapshots that something else than Proxmox VE made on ZFS, such as sanoid. The server does not
+  list them, but they can keep it from going back to one of its own.
+
+It does not list every way. If one is sure, it may leave out others, and of the ways to a copy of a
+guest it names the best one. So after you took away a privilege, run it again.
