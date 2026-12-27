@@ -3666,7 +3666,7 @@ def kinds_of_disks():
                "two=$(losetup -f --show /srv/kinds-2.img); vgcreate labthick $two && pvesm add lvm thick --vgname labthick --content rootdir,images"
                + (" --snapshot-as-volume-chain 1" if NINE else "") + "; "
                "modprobe zfs; zpool create -f labzfs /srv/kinds-3.img && pvesm add zfspool tank --pool labzfs --content rootdir,images --sparse 1; "
-               "which mkfs.btrfs && mkfs.btrfs -f /srv/kinds-4.img && mkdir -p /mnt/tree && mount -o loop /srv/kinds-4.img /mnt/tree && "
+               "which mkfs.btrfs || apt-get install -qy btrfs-progs 2>&1 | tail -2; mkfs.btrfs -f /srv/kinds-4.img && mkdir -p /mnt/tree && mount -o loop /srv/kinds-4.img /mnt/tree && "
                "pvesm add btrfs tree --path /mnt/tree --is_mountpoint 1 --content rootdir,images; pvesm status 2>&1", check=False))
     root_ = Client(*ROOT)
     stores = {s["storage"]: {**s, "content": set(s["content"].split(","))} for s in root_("GET", "/nodes/pve/storage")[1]}
