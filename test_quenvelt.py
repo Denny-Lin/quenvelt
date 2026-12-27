@@ -3690,6 +3690,23 @@ class Guests(unittest.TestCase):
         paths = {"/pool/lab": pool, **more.pop("paths", {})}
         return self.ways(privs, config or {"agent": 1}, kind, paths, **more)
 
+    def test_move_a_guest_that_is_suspended(self):
+        """It can resume it with a right that it only has in the pool."""
+        config = {"ostype": "l26", "ide2": "disks:vm-100-cloudinit,media=cdrom"}
+        off, waits = {"status": "stopped", "lock": "suspended"}, "once somebody resumes it, "
+        reset = "set a new password or SSH key with cloud-init"
+        pool = ["Pool.Allocate", "Pool.Audit", "VM.Config.Cloudinit"]
+        for own, there, how_to, only in (
+            ([], ["VM.PowerMgmt"], f"resume it, {reset} and restart it", None),
+            (["VM.PowerMgmt"], [], f"resume it, {reset} and restart it", None),
+            ([], [], reset, f"{waits}as it is suspended and {quenvelt.LATER}"),
+        ):
+            found = self.move(["VM.Allocate", *own], [*pool, *there], {**config, **off}, guest=off,
+                              inherited={"/pool": ["Pool.Audit"]})
+            self.assertEqual([(step["how"], step.get("only")) for step in found],
+                             [(f"move it into the pool lab and {how_to}", only)])
+            self.assertEqual("VM.PowerMgmt on /pool/lab" in found[0]["needs"], bool(there))
+
     def test_move_a_guest_into_a_pool(self):
         pool = ["Pool.Allocate", "Pool.Audit", AGENT_RIGHT]
         found = self.move(["VM.Allocate"], pool)
@@ -11484,7 +11501,7 @@ class Details(unittest.TestCase):
     def test_a_lock_counts_once(self):
         locked = guest(200, "lxc", status="stopped", lock="backup")
         step = {"how": "x", "needs": ["VM.PowerMgmt"], "only": quenvelt.lock_of(locked)}
-        self.assertEqual(quenvelt.unlocked(locked, dict(step)), step)
+        self.assertEqual(quenvelt.unlocked(locked, dict(step), set()), step)
 
     def test_a_pool_that_is_not_the_first(self):
         """Two pools that give nothing do not end the search."""

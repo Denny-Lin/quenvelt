@@ -2563,12 +2563,14 @@ def resumes(config):
     return bool(config and (config.get("lock") == "suspended" or "vmstate" in config))
 
 
-def unlocked(guest, step):
-    """A way into a guest itself, with the condition for a guest that is locked."""
+def unlocked(guest, step, mine):
+    """A way into a guest itself, with the condition for a guest that is locked. mine are the
+    rights on it, which can be others than now if the way moves it first.
+    """
     known = lock_of(guest) and lock_of(guest) in step.get("only", "")
     if known or not any(blocked(guest, need) for need in step["needs"]):
         return step
-    if guest["lock"] == "suspended" and "VM.PowerMgmt" in guest.get("mine", ()):
+    if guest["lock"] == "suspended" and "VM.PowerMgmt" in mine:
         needs = [*step["needs"], *({"VM.PowerMgmt"} - {*step["needs"]})]
         return {**step, "how": f"resume it, {step['how']}", "needs": needs}
     return {**step, "only": also(step.get("only"), lock_of(guest))}
@@ -4617,7 +4619,7 @@ class Guests:
                     step["needs"].append("VM.PowerMgmt")
                 if busy:
                     step["only"] = also(step.get("only"), busy)
-            ways += [unlocked(guest, step) for step in found]
+            ways += [unlocked(guest, step, mine) for step in found]
             self.wait_for_node(guest, ways)
         # What the backup says, if it cannot see the guest
         saved = config if guest["visible"] else guest.get("saved")
