@@ -4908,6 +4908,33 @@ class Waiting(unittest.TestCase):
         self.assertEqual(how(found), ["set a new password or SSH key with cloud-init and "
                                       "restart it"])
 
+    def test_withdraw_a_change(self):
+        """This takes any right to change the settings of a virtual machine, not that one."""
+        mine, on = [AGENT_RIGHT, "VM.PowerMgmt", "VM.Config.CPU"], {"agent": 1, "cores": 1}
+        want = "withdraw its waiting change of {}, " + self.AGENT_WAYS
+        for changes in ({"agent": 0}, {"agent": None}, {"agent": 0, "cores": 2}):
+            found = self.ways(mine, on, changes, status="stopped")
+            self.assertEqual(how(found), [want.format("agent")])
+            self.assertEqual(found[0]["needs"], [AGENT_RIGHT, "VM.Config.CPU", "VM.PowerMgmt"])
+            self.assertEqual(self.ways(mine[:2], on, changes, status="stopped"), [])
+        # It works now, or without that.
+        self.assertEqual(how(self.ways(mine, on, {"agent": 0})), [self.AGENT_WAYS])
+        for changes in ({"cores": 2}, {"agent": "1,type=isa"}):
+            found = self.ways(mine, on, changes, status="stopped")
+            self.assertEqual(how(found), [self.AGENT_WAYS])
+        # Another system comes with the next start.
+        mine = ["VM.Console", "VM.PowerMgmt", "VM.Config.CPU"]
+        now, later = {"ostype": "l26"}, {"ostype": "win11"}
+        shell = "restart it and start a root shell from its boot menu"
+        self.assertEqual(how(self.ways(mine, now, later)),
+                         [f"withdraw its waiting change of ostype, {shell}"])
+        self.assertEqual(how(self.ways(mine, later, now)), [shell])
+        self.assertEqual(self.ways(mine[:2], now, later), [])
+        # Not in a container, where it takes the same right as the change
+        found = self.ways(["VM.Console", "VM.Config.CPU"], {"cmode": "shell"}, {"cmode": "tty"},
+                          "lxc", status="stopped")
+        self.assertEqual(found, [])
+
     def test_console_of_a_container(self):
         shell = "open its console, which is a root shell"
         for changes, power, want in (
@@ -5309,12 +5336,15 @@ class Roots(unittest.TestCase):
             found = self.folder("VM.Config.Disk", "VM.PowerMgmt", "VM.Monitor", version="8.4.1",
                                 config={**config, **extra})
             self.assertEqual(how(found), [want.format("guest 100, restart it")] * count)
-        # It starts with the changes that wait until then.
+        # It starts with the changes that wait until then. Any right to change settings is enough
+        # to withdraw one of these.
         mine = ["VM.Config.Disk", "VM.PowerMgmt", "VM.Monitor"]
-        for now, waits, count in (
-            ({}, {"memory": 512}, 1), ({"memory": 512}, {"memory": None}, 0),
-            ({}, {"numa": 1}, 1), ({"numa": 1}, {"numa": 0}, 0), ({"numa": 1}, {"numa": None}, 0),
-            ({"numa": 1, "memory": 512}, {"memory": None}, 1), ({"numa": 1}, {"cores": 2}, 1),
+        for now, waits, back in (
+            ({}, {"memory": 512}, ""), ({"memory": 512}, {"memory": None}, "memory"),
+            ({}, {"numa": 1}, ""), ({"numa": 1}, {"numa": 0}, "numa"), ({}, {"cores": 2}, None),
+            ({"numa": 1}, {"numa": None, "cores": 2}, "numa"),
+            ({"numa": 1, "memory": 512}, {"memory": None}, ""), ({"numa": 1}, {"cores": 2}, ""),
+            ({"numa": 1, "memory": 512}, {"memory": None, "numa": 0}, "memory"),
         ):
             now = {**config, **now}
             keys = sorted({*now, *waits})
@@ -5324,7 +5354,10 @@ class Roots(unittest.TestCase):
             for status in ("running", "stopped"):
                 found = self.folder(*mine, version="8.4.1", config=now, status=status,
                                     **{"/nodes/one/qemu/100/pending": listed})
-                self.assertEqual(len(found), count, (now, waits, status))
+                starts = "restart it" if status == "running" else "start it"
+                words = f" with revert={back}" if back else ""
+                self.assertEqual(how(found), [] if back is None else [
+                    want.format(f"guest 100{words}, {starts}")], (now, waits, status))
         # The same for a new guest, which has no settings yet
         cds, new = {**BACKUPS, "storage": "cds", "content": "iso"}, [
             "VM.Allocate", "VM.Config.Disk", "VM.Config.CDROM", "VM.PowerMgmt"]

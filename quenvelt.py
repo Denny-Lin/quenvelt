@@ -2293,12 +2293,29 @@ def with_answer(ways, commands):
     return known
 
 
-def after_restart(direct, config, read_later, runs, power):
+def withdrawn(config, later):
+    """The settings after the next start without some changes that wait, and which these are.
+
+    For a virtual machine, this takes any right to change settings, whatever the change is. But
+    drives, networks and devices need more, and who has that can also set them again.
+    """
+    own = rf"{VOLUME}|(net|serial|parallel|usb|hostpci|rng|virtiofs)\d+|tags"
+    names = [
+        name
+        for name in sorted({*config, *later})
+        if config.get(name) != later.get(name) and not re.fullmatch(own, name)
+    ]
+    for back in [[name] for name in names] + [names] * (len(names) > 1):
+        mixed = {name: value for name, value in later.items() if name not in back}
+        yield {**mixed, **{name: config[name] for name in back if name in config}}, back
+
+
+def after_restart(direct, config, read_later, runs, power, sets=None):
     """The ways into a guest that may have settings which wait for its next start.
 
     direct returns the ways for some settings, and read_later the settings after the next start.
     It is not asked if the account surely gets in now without a restart. power is what the
-    account needs to restart the guest.
+    account needs to restart the guest, and sets the one to withdraw a change that waits.
     """
     needs, again, able = power
 
@@ -2310,10 +2327,20 @@ def after_restart(direct, config, read_later, runs, power):
     if runs and now == every and any(rank(step) == (0, 0) for step in now):
         return every
     later = read_later()
-    if not runs or later == config:
+    if later == config:
         return direct(later)
+    steps = direct(later)
+    for mixed, back in withdrawn(config, later) if sets else ():
+        for step in direct(mixed):
+            if rank(step) < min(map(rank, steps), default=(4, 0)) and (waits(step) or not runs):
+                how = f"withdraw its waiting change of {' and '.join(back)}, {step['how']}"
+                able = any(need.startswith("VM.Config.") for need in step["needs"])
+                needed = [*step["needs"], *([] if able else [sets])]
+                steps.append({**step, "how": how, "needs": needed})
+    if not runs:
+        return steps
     ways, known = list(now), {step["how"] for step in now}
-    for step in direct(later):
+    for step in steps:
         if waits(step) or "Ctrl+Alt+Del" in step["how"]:
             ways += [step] if step["how"] not in known else []
         elif step["how"] not in known and again:
@@ -3569,10 +3596,10 @@ class Guests:
                 only_looks = all(name.endswith(".Audit") for name in mine)
                 return config if config is None or only_looks else self.later(guest, config)
 
-            stopped = guest.get("status") == "stopped"
-            found = after_restart(
-                direct, config, read_later, not stopped, restart(mine, backup, other)
-            )
+            stopped, power = guest.get("status") == "stopped", restart(mine, backup, other)
+            sets = min((right for right in mine if right.startswith("VM.Config.")), default=None)
+            sets = sets if kind == "qemu" else None
+            found = after_restart(direct, config, read_later, not stopped, power, sets)
             if kind == "lxc" and not found:
                 found = self.overwrite_ways(guest, config, mine)
             for step in found if guest.get("status") == "stopped" else ():
@@ -4409,20 +4436,25 @@ class Guests:
                 off, right = guest.get("status") == "stopped", held(machine.mine, "VM.PowerMgmt")
                 starts, power = f", {'' if off else 're'}start it", [right] if right else []
                 later = None if right else "once somebody starts it" if off else LATER
-                if not self.release(machine.node).has(SHARES_WITHOUT_SIZE):
-                    config = configs.get(guest["vmid"])
-                    sized = has_size(config and self.later(guest, config))
-                    machine = machine._replace(sized=sized)
-            for size, setting, since in self.sizes(machine):
+            for size, setting, since in self.sizes(machine, guest, configs):
                 yield way(
                     text.format(machine.node, f"{machine.name}{setting}{starts}"),
                     *[*pair, *self.through(machine, *size, *power)],
                     only=also(later, unsure, since, machine.only),
                 )
 
-    def sizes(self, machine):
+    def sizes(self, machine, guest, configs):
         """How this one can start with a folder: privileges, a setting for it, a condition."""
         version = self.release(machine.node)
+        if guest and not version.has(SHARES_WITHOUT_SIZE):
+            now = configs.get(guest["vmid"])
+            later = now and self.later(guest, now)
+            machine = machine._replace(sized=has_size(later))
+            if has_size(now) and not machine.sized:
+                # Who may change its disks may also withdraw the change that waits.
+                back = next(back for some, back in withdrawn(now, later) if has_size(some))
+                yield [], f" with revert={','.join(back)}", None
+                return
         if machine.sized or version.has(SHARES_WITHOUT_SIZE):
             yield [], "", None
             return
