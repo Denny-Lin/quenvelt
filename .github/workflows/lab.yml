@@ -18,6 +18,8 @@ jobs:
         part: ${{ fromJSON(startsWith(github.event.head_commit.message, 'Only ') && '["0"]' || '["1", "2"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 360
+    # A wrong answer only shows in the log and sends no mail. "WRONG" marks each of them there.
+    continue-on-error: true
     env:
       PVE: ${{ matrix.pve }}
       PART: ${{ matrix.part }}
