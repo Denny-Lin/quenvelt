@@ -13,6 +13,7 @@ import itertools
 import json
 import os
 import random
+import re
 import shutil
 import ssl
 import subprocess
@@ -1632,6 +1633,55 @@ class Guests(unittest.TestCase):
         self.assertLess(self.asked, 9)
         self.assertEqual(only(joins, gives, entry("ops", "NoAccess", net + "/9"), groups=ops,
                               own=()), {})
+
+    def test_a_network_from_a_pool(self):
+        """A pool can hold a network, one of its VLANs, or the network with all of them."""
+        net = "/sdn/zones/green/web"
+        roles = {"Clone": ["VM.Audit", "VM.Clone"], "New": self.NEW, "Disks": SPACE,
+                 "Use": ["SDN.Use", "SDN.Audit", "Pool.Audit"], "Sees": ["Sys.Audit"],
+                 "Members": ["User.Modify"], "Pools": ["Pool.Audit"]}
+        acl = [entry("bob@pve", role, path) for role, path in (
+            ("New", "/vms"), ("Clone", "/vms/100"), ("Disks", "/storage/disks"),
+            ("Sees", "/access"))]
+        first = 'add bob@pve to the group "ops" and '
+
+        def only(card, members, *more, who="bob@pve", groups=None):
+            """The conditions of the ways to clone it, if a pool with this gives the right."""
+            fake = Cluster("bob@pve", [*acl, entry(who, "Use", "/pool/nets"), *more], roles,
+                           groups, {"nets": members}, **{
+                "/version": {"version": "9.3.1"}, "/nodes/one/storage": [DISKS],
+                "/nodes/one/network": [{"iface": "web", "type": "vnet", "zone": "green"}],
+                "/cluster/sdn/vnets": [{"vnet": "web", "zone": "green"}],
+                "/cluster/sdn/vnets?running": [{"vnet": "web", "zone": "green"}],
+                "/cluster/resources": [guest(100, "lxc", status="stopped")],
+                "/nodes/one/lxc/100/config": {
+                    "cmode": "shell", "net0": f"name=eth0,bridge=web{card}"}})
+            ways = fake.examine()["guests"][0]["ways"]
+            return {step["how"].partition("clone")[0]: step.get("only") for step in ways}
+
+        yes, no = {"": None}, {}
+        for card, members, want in (
+            ("", [net], yes), ("", [f"{net}/*"], yes), ("", [f"{net}/5"], no),
+            ("", ["/sdn/zones/blue/web"], {"": "if the network web is still there"}),
+            (",tag=5", [net], no), (",tag=5", [f"{net}/5"], yes), (",tag=5", [f"{net}/*"], yes),
+            (",tag=5", [f"{net}/6"], no), (",tag=5", [f"{net}/50"], no),
+            (",tag=5,trunks=6-7", [f"{net}/5", f"{net}/6"], no),
+            (",tag=5,trunks=6-7", [f"{net}/5", f"{net}/6", f"{net}/7"], yes),
+            (",tag=1,trunks=2-4094", [f"{net}/*"], yes),
+            (",tag=1,trunks=2-4094", [net], no),
+        ):
+            with self.subTest(card=card, members=members):
+                self.assertEqual(only(card, members), want)
+                # The same if it gets this right only after a change.
+                joins = entry("bob@pve", "Members", "/access/groups")
+                audit = entry("bob@pve", "Pools", "/pool")
+                found = only(card, members, joins, audit, who="ops", groups={"ops": set()})
+                self.assertEqual(list(found), [first] if want else [])
+        # A permission of its own that takes the right away beats the pool, and so on.
+        away = entry("bob@pve", "NoAccess", f"{net}/9")
+        self.assertEqual(only(",tag=9", [f"{net}/*"], away), no)
+        self.assertEqual(only(",tag=1,trunks=2-4094", [f"{net}/*"], away), no)
+        self.assertEqual(only(",tag=8", [f"{net}/*"], away), yes)
 
     def test_kind_of_a_backup(self):
         for want, item in (
@@ -6319,12 +6369,18 @@ class Cluster(Fake):
             found = found if new is None else new
         return {"NoAccess": 0} if "NoAccess" in found else found
 
+    @staticmethod
+    def is_in(path, members):
+        """A member such as /sdn/zones/z/net/* has the network and all of its VLANs."""
+        net = path.rpartition("/")[0] if re.fullmatch(r"/sdn/zones(/[^/]+){2}/\d+", path) else path
+        return path in members or (path.startswith("/sdn/") and f"{net}/*" in members)
+
     def rights_of(self, who, path):
         if who == "root@pam":
             return dict.fromkeys(self.BUILT_IN["Administrator"], 1)
         roles, more = self.roles_of(who, path), {}
         for name, members in self.pools.items():
-            if path in members:
+            if self.is_in(path, members):
                 more.update(dict.fromkeys(self.roles_of(who, f"/pool/{name}"), 0))
         roles = roles if "NoAccess" in roles else {**more, **roles}
         privs = {}
@@ -6341,12 +6397,21 @@ class Cluster(Fake):
     def on(self, path):
         return self.rights_of(self.user, path)
 
+    def shows(self, url, params, entry):
+        if not url.endswith("/network"):
+            return super().shows(url, params, entry)
+        path = f"/sdn/zones/{entry.get('zone', 'localnetwork')}/{entry['iface']}"
+        named = {e["path"] for e in self.acl}.union(*self.pools.values())
+        paths = [path, *(name for name in named if name.startswith(f"{path}/"))]
+        return any(self.on(name).keys() & {"SDN.Audit", "SDN.Use"} for name in paths)
+
     def get(self, url, **params):
         if url == "/access/permissions":
             paths = [params["path"]] if "path" in params else {
                 "/", "/access", "/access/groups", "/nodes", "/pool", "/sdn", "/storage", "/vms",
                 *(parent for e in self.acl for parent in self.parents(e["path"])),
-                *(member for some in self.pools.values() for member in some)}
+                *(path for some in self.pools.values() for member in some
+                  for path in {member, member.removesuffix("/*")})}
             found = {path: self.rights_of(params.get("userid", self.user), path) for path in paths}
             return {path: privs for path, privs in found.items() if privs}
         if url == "/pools":
@@ -6355,8 +6420,10 @@ class Cluster(Fake):
                 return [{"poolid": name} for name in sees]
             if params["poolid"] not in sees or isinstance(self.answers.get(url), Exception):
                 raise quenvelt.Refused(403, "Permission check failed")
-            kinds = {"vms": ("vmid", "qemu"), "storage": ("storage", "storage")}
-            members = [path[1:].split("/") for path in self.pools[params["poolid"]]]
+            kinds = {"vms": ("vmid", "qemu"), "storage": ("storage", "storage"),
+                     "sdn": ("network", "network")}
+            members = [path[1:].split("/", 1) for path in self.pools[params["poolid"]]]
+            members = [(kind, name.replace("zones/", "vnet/")) for kind, name in members]
             return [{"poolid": params["poolid"], "members": [
                 {"type": kinds[kind][1], kinds[kind][0]: name} for kind, name in members]}]
         if url == "/cluster/resources":
