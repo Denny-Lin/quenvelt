@@ -10101,6 +10101,26 @@ class WholeAnswers(unittest.TestCase):
             "remove the permissions of bob@pve on /vms/100, /pool/lab and switch its console to a "
             "root shell and restart it"])
 
+    def test_whose_privileges_these_are(self):
+        """In the text, a place counts for all before it. So the guest itself needs one as well."""
+        roles = {"See": ["VM.Audit"], "Join": ["User.Modify"], "Look": ["Sys.Audit"],
+                 "Own": ["VM.Audit", "VM.Config.Disk", AGENT_RIGHT],
+                 "Power": ["VM.Audit", "VM.PowerMgmt"]}
+        acl = [entry(self.ME, "Look", "/access"), entry(self.ME, "Join", "/access/groups"),
+               entry(self.ME, "See", "/vms"), entry("ops", "Own", "/vms/101"),
+               entry("ops", "Power", "/vms/100")]
+        for members, first in ((set(), "User.Modify on /access/groups, "), ({self.ME}, "")):
+            report = Cluster(self.ME, acl, roles, {"ops": members}, **{
+                "/nodes/one/storage": [{**DISKS, "type": "lvmthin"}],
+                "/cluster/resources": [guest(100, status="running"), guest(101)],
+                "/nodes/one/qemu/100/config": {"ostype": "l26", "scsi0": "disks:vm-101-disk-7"},
+                "/nodes/one/qemu/101/config": {"agent": 1, "ostype": "l26"}}).examine()
+            self.assertIn(f"with {first}VM.PowerMgmt on it, VM.Config.Disk, {AGENT_RIGHT} on "
+                          "guest 101\n", quenvelt.show(report))
+        ways = [{"how": "x", "needs": ["VM.Clone", "Pool.Allocate", "VM.Console on a new guest"]}]
+        self.assertIn("with VM.Clone, Pool.Allocate, VM.Console on a new guest\n",
+                      quenvelt.show({**report, "full_control": ways}))
+
     def test_packages_that_fit_together(self):
         """Newer versions let it restart the guest, but not change its network, and so on."""
         older, newer = "with a older than {}".format, "with a {} or later".format

@@ -94,15 +94,14 @@ Exit code: 0 done, whatever it found, 1 error, 2 wrong usage, 130 stopped with C
   knows of nothing else that is needed. It does not try it.
 - **`Without it:`** comes after certain full control. The account has all guests and backups then.
   Only a Proxmox Backup Server has permissions of its own, so it may not let the node read or delete
-  the backups there. The lists below show what it could do without that, with the rights that it has
-  now. If you take the full control away, some of these can go too, as they can come from the same
-  role. The lists are not complete:
-  ways that take another step first, such as joining a group, are missing, or only some of them are
-  there. To see what is left, take the full control away and run it again.
+  the backups there. The lists below show the other ways, with the rights that the account has now.
+  Some of these rights can come from the same role as the full control. Ways that take another step
+  first, such as joining a group, are missing or not complete. To see what is really left, take the
+  full control away and run it again.
 - The line that starts with **`with`** below a way lists the privileges that this way needs. If the
   way logs in as another account, the privileges of your account come first, then those of the other
-  account. One privilege can be missing in the line: `Sys.Modify` on `/access`, if your account does
-  not have it, but the group or user that it takes over.
+  account. `Sys.Modify` on `/access` can be missing in the line. This happens if only the group or
+  user that your account takes over has it.
 - **Conditions** are in brackets after a way. `if` is something that `quenvelt` could not find out,
   or that you have to do, such as connecting to another node. `with`, in brackets, is the package
   version that is needed. `once` and `after` are things that have not happened yet, such as somebody
@@ -117,9 +116,11 @@ Exit code: 0 done, whatever it found, 1 error, 2 wrong usage, 130 stopped with C
   `/vms`. They also count for guest 100, unless `/vms/100` has a permission (an entry) for the
   account or one of its groups. `quenvelt` cannot see that. An administrator can look it up under
   Datacenter, Permissions. The same text with `/storage/nightly` is about a storage.
-- **`if no pool takes these rights away`**: the guest, storage or network must not be in a pool
-  where the account has the role `NoAccess`. Other texts that end with `rights away` mean the same:
-  look at the place that they name. `if it is not in the pool dark` is one of these as well.
+- **`if no pool takes these rights away`**: the account must not have the role `NoAccess` on the
+  pool that the guest, storage or network is in. Other texts that end with `rights away` mean the
+  same for the place that they name, such as `if no entry on /vms takes its rights away`.
+- **`if it is not in the pool dark`**: in that pool, the account would have fewer rights on it, or
+  none. An administrator can look up in which pool it is.
 - **`MAYBE`**: all ways to full control have a condition, or there are only leads, such as a group
   that the account can join without seeing what the group may do.
 - **`Guests it can take over`** counts every guest with at least one way in, even if all its ways
@@ -148,10 +149,11 @@ These conditions are common:
 
 | Text | Meaning |
 |---|---|
-| `if its settings, which could not be read, neither prevent it nor need another right` | the account may not read the settings of this guest, for example because it has no `VM.Audit` on it. Ask an administrator for them |
+| `if its settings, which could not be read, neither prevent it nor need another right` | `quenvelt` could not read the settings of this guest, because the account has no `VM.Audit` on it or the node did not answer. Ask an administrator for them |
 | `if no waiting change of it prevents it` | the changes that wait for its next restart could not be read |
+| `if the agent runs in the guest and allows it`, or `is installed` | the QEMU guest agent has to be there, and its own settings must not block the command. `quenvelt` could not find that out |
 | `if cloud-init is installed in it` | only cloud-init in the guest makes use of the new password or key. A cloud-init drive does not mean that it is installed, and `quenvelt` cannot look into the guest. In Windows, it is Cloudbase-Init |
-| `if it gets into guest 101` | the disk or folder is opened in guest 101, and it is not certain that the account gets into that one. A way into it from the list has to work while it stays in this cluster, or you need a login there |
+| `if it gets into guest 101` | the disk or folder is opened in guest 101. So one of the ways into guest 101 itself has to work, or you need a login there. A way that opens a copy of it, or moves it to another Proxmox VE, does not count |
 | `if it is in no other pool` | the account may not see every pool. If the guest is in another one, a move also takes `Pool.Allocate` there. Restoring it into a pool then leaves it in both, and only the one whose name comes first counts |
 | `if the pool lab is still there` | only a permission names this pool. The account may not see if there is such a pool |
 | `if it knows the name of a backup` | the account can use the backup, but may not list it |
@@ -187,10 +189,11 @@ Where the account has these privileges:
 
 - A privilege without a path is one on the guest itself. For backups, it is one on the guests that
   they are of.
-- If another guest follows, such as `on guest 101` or `on a new guest`, the privileges before it,
-  back to the last path or `on it` or the guest before, are on that one. In `VM.Clone,
+- A place such as `on guest 101` or `on a new guest` counts for all privileges before it, back to
+  the one before that has a place of its own, such as a path or `on it`. In `VM.Clone,
   Datastore.AllocateSpace on /storage/disks, VM.Allocate, VM.PowerMgmt, VM.Console on a new guest`,
-  `VM.Clone` is on the guest itself, and the last three are on the new guest.
+  `VM.Clone` is on the guest itself, and the last three are on the new guest. `on it` is the guest
+  itself. If in doubt, use `--json`, where each entry in `needs` is for one place.
 - `on it in the pool lab` means the guest itself after it was moved into that pool. Privileges just
   before that in the line can be for the time before the move. The JSON output keeps them apart: all
   that is needed after the move is one entry in `needs`.
@@ -202,10 +205,13 @@ Where the account has these privileges:
 Be careful if you use a way in a test. Some restart a guest. Some delete data, such as everything
 that is newer than a snapshot or backup, or another guest. Some change the password of a real user,
 or the login of a whole realm. Some change a group or a permission, or a role, which counts for
-everybody who has it. Write down how it was before, so that you can put it back. Read the whole
-line. Expect that a guest stops or restarts if the line speaks of a start, stop, restart, reset,
-migration, Ctrl+Alt+Del or a snapshot, or lists `VM.PowerMgmt` for it. With `VM.PowerMgmt on guest
-101`, that is guest 101.
+everybody who has it. A move into another pool can change what other accounts may do with the guest.
+Write down the permissions, groups, roles and settings before you change them. You cannot put back
+old passwords, deleted backups, a guest that was overwritten, or data that is newer than a snapshot.
+
+Read the whole line. Expect that a guest stops or restarts if the line speaks of a start, stop,
+restart, reset, migration, Ctrl+Alt+Del or a snapshot, or lists `VM.PowerMgmt` for it. With
+`VM.PowerMgmt on guest 101`, that is guest 101.
 
 ## JSON
 
