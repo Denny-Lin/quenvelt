@@ -796,7 +796,7 @@ class Guests:
         unseen = rights.on("/pool", "not-in-use")
         self.sees_pools = all("Pool.Audit" in mine for mine in [unseen, *self.pools.values()])
         self.new_pool = unseen if "Pool.Allocate" in unseen else None
-        self.other_pool = None if self.new_pool or "Pool.Audit" in unseen else unseen
+        self.other_pool = None if "Pool.Audit" in unseen else unseen
         if self.new_pool:
             needs = ["Pool.Allocate", "VM.Allocate"]
             self.places.append(("a new guest in a new pool", unseen | others, needs, None))

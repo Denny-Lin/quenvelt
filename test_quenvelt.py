@@ -422,9 +422,10 @@ class FullControl(unittest.TestCase):
         ):
             fake = self.seeing(acl=[entry], **limits, **{"/access/groups": groups})
             self.assertEqual(self.check(fake, "bob@pve!t")[0], found)
-        fake = self.seeing(acl=[own, {**own, "roleid": "NoAccess"}], **limits,
-                           **{"/access/groups": groups})
-        self.assertEqual(self.check(fake, "bob@pve!t")[0], [])  # which beats the other role
+        nothing = {**own, "roleid": "NoAccess"}  # which beats the other role
+        for acl in ([own, nothing], [nothing, own]):
+            fake = self.seeing(acl=acl, **limits, **{"/access/groups": groups})
+            self.assertEqual(self.check(fake, "bob@pve!t")[0], [])
 
     def test_a_group_that_the_list_leaves_out(self):
         """With NoAccess on a group, only the permissions show that it exists."""
@@ -1809,6 +1810,15 @@ class Guests(unittest.TestCase):
                               paths={"/storage/disks": SPACE})
             want = [f"restore its backup over itself in {words} and open that"] if words else []
             self.assertEqual(how(found), want)
+        # An old pool can have a name that starts with a digit. Then it has to know one.
+        seen["inherited"]["/pool"].remove("Pool.Audit")
+        for home, words in ((None, "a new pool"), ("7", "a pool with a name before 7")):
+            seen["guest"]["pool"] = home
+            found = self.ways([], config, stores=[DISKS], version="8.4.1", **seen,
+                              paths={"/storage/disks": SPACE})
+            want = [f"restore its backup over itself in {words} and open that"]
+            self.assertEqual(how(found), want)
+            self.assertEqual("the name of a pool" in found[0]["only"], home == "7")
         self.assertEqual(ways(config={**config, "protection": 1}), [])
         self.assertEqual(ways(config={**config, "hostpci0": "0000:01:00.0"}), [])
         self.assertIn("once somebody stops it", ways(status="running")[0]["only"])
