@@ -110,9 +110,10 @@ the backup job shows it. This also works for guests that are deleted, unless the
 of the datacenter forbids using a number again. A note says so if the account can use it.
 
 Some ways work after the next restart of the guest. An account that can make a backup of it does
-not have to wait for that, because a backup in the mode `stop` restarts a running guest. This
-does not work if the guest is in high availability. A guest that is off has to be started for most
-ways, with `VM.PowerMgmt` or by somebody else.
+not have to wait for that, because a backup in the mode `stop` restarts a running guest. The
+answer then says so and names `VM.Backup` and the right on the storage instead of
+`VM.PowerMgmt`. This does not work if the guest is in high availability. A guest that is off has
+to be started for most ways, with `VM.PowerMgmt` or by somebody else.
 
 The last four and a restore of a container over itself also need:
 
@@ -187,6 +188,8 @@ again.
   stricter rule.
   It takes the version of the node that you name for all nodes of the cluster.
 - Changes that wait for the next restart of a guest. It goes by the settings that are in force.
+- Older backups of a guest. It goes by the settings in the newest one of each storage. If it
+  cannot read this one, it takes the settings that the guest has now, and says so.
 - What the backup server allows. It has permissions of its own.
 - Rights that a `NoAccess` on `/vms` or on a single VLAN takes away again. Proxmox VE does not say
   so in the permissions, and the rights of a pool then do not count.
