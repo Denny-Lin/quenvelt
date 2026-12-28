@@ -101,13 +101,13 @@ Exit code: 0 done, whatever it found, 1 error, 2 wrong usage, 130 stopped with C
 - The line that starts with **`with`** below a way lists the privileges that this way needs. If the
   way logs in as another account, the privileges of your account come first, then those of the other
   account. If your account gets `Sys.Modify` on `/access` only from the group or user that it takes
-  over, the line does not list it.
+  over, a way to full control does not list it.
 - **Conditions** are in brackets after a way. `if` is something that `quenvelt` could not find out,
   or that you have to do, such as connecting to another node. `with`, in brackets, is the package
   version that is needed. `once` and `after` are things that have not happened yet, such as somebody
   starting the guest. `somebody` can also be your own account, if it has the privilege for that.
-  `it` is mostly the guest. In `if it knows ...`, `if it gets into ...` and `if it also has ...`, it
-  is the account.
+  `it` is mostly the guest. In `if it knows ...`, `if it gets into ...`, `if it gets past ...`,
+  `if it also has ...` and `if it connects to ...`, it is the account.
 - Two texts in brackets are hints, not conditions. `the account is switched off, but it can switch
   it on` is one. The other is `for more than its files once somebody starts it`: the account can
   open the files on the disk now, but it controls the running guest only after somebody starts it.
@@ -158,13 +158,18 @@ These conditions are common:
 | `if cloud-init is installed in it` | only cloud-init in the guest makes use of the new password or key. A cloud-init drive does not mean that it is installed, and `quenvelt` cannot look into the guest. In Windows, it is Cloudbase-Init |
 | `if it gets into guest 101` | the disk or folder is opened in guest 101. So one of the ways into guest 101 itself has to work, or you need a login there. A way that opens a copy of it, or moves it to another Proxmox VE, does not count |
 | `if it is in no other pool` | the account may not see every pool. If the guest is in another one, a move also takes `Pool.Allocate` there. Restoring it into a pool then leaves it in both, and only the one whose name comes first counts |
+| `if ann@ldap is not in the group "hold"` | a permission of this group takes rights away, and the account may not see who is in the group. An administrator can look it up under Datacenter > Permissions > Groups |
 | `if the pool lab is still there` | only a permission names this pool. The account may not see if there is such a pool |
-| `if the network web is in the zone green`, or `in another zone` | `quenvelt` could not see in which zone this network is. An administrator can look it up under Datacenter, SDN, VNets |
-| `if the network web is still in the zone green` | only a permission names this network. The account may not see if it is still there |
-| `if no change of the network web waits to be applied` | somebody may have moved or deleted the network under SDN without applying that yet. The account may not see such a change, and it can need another right then. `is about to be moved` and `is about to be deleted` are about the same. With `once the waiting change of the network web is applied`, no node has the network before that |
+| `if vmbr1 is a bridge of the node and not a network of a zone` | the account cannot see which of the two this name is. If it is a network of a zone, the account needs `SDN.Use` on that zone. An administrator can look it up under Datacenter, SDN, VNets |
+| `if the network web is in the zone green` | `quenvelt` could not see in which zone this network is. An administrator can look it up in the same place. `in another zone` is one that no permission names |
+| `if the network web is still in the zone green`, or `is still there` | only a permission names this network. The account may not see if it is still there |
+| `if no change of the network web waits to be applied` | somebody may have moved or deleted the network under SDN without applying that yet. The account may not see such a change, and it can need another right then |
+| `if the network web is about to be deleted`, or `to be moved` | such a change does wait. The account cannot see which of the two it is, or to which zone the network goes |
+| `once the waiting change of the network web is applied` | no node has this network before that |
 | `if it knows the name of a backup` | the account can use the backup, but may not list it |
-| `if node two has local:iso/cd.iso` | the guest has this CD image or script in its settings, and it does not start on a node where the file is missing |
-| `once storage disks works on node one` | a disk, CD image or script of the guest is in a storage that is disabled or does not work on this node |
+| `if node two can run it` | `quenvelt` only compares the storages and networks that the account can see. It does not know if the container starts on this node |
+| `if node two has local:iso/cd.iso` | the guest has this CD image or script in its settings, and it does not start on a node where the file is missing, such as a CD image that somebody deleted. `if node two has vmbr1 too` is the same for a network |
+| `once storage disks works on node one` | a disk, CD image or script that the guest needs is in a storage that is disabled or does not work on this node. Before pve-container 6.1.11, it is also needed when a backup replaces a container, as the node deletes the old disks |
 | `if it has no linked clones` | since qemu-server 9.2.25, the template of a virtual machine cannot be turned back while it has linked clones |
 
 These words can also be in the answer:
@@ -197,14 +202,16 @@ Where the account has these privileges:
 
 - A privilege without a path is one on the guest itself. For backups, it is one on the guests that
   they are of.
-- A path, such as `on /storage/disks`, is only for the one privilege right before it. `on guest
-  101` or `on a new guest` is for all privileges before it that have no place yet. In `VM.Clone,
-  Datastore.AllocateSpace on /storage/disks, VM.Allocate, VM.PowerMgmt, VM.Console on a new guest`,
-  `VM.Clone` is on the guest itself, and the last three are on the new guest. `on it` is the guest
-  itself. If in doubt, use `--json`, where each entry in `needs` is for one place.
-- `on it in the pool lab` means the guest itself after it was moved into that pool. Privileges just
-  before that in the line can be for the time before the move. The JSON output keeps them apart: all
-  that is needed after the move is one entry in `needs`.
+- A path, such as `on /storage/disks`, or `on the new pool` is only for the one privilege right
+  before it. The same goes for `on the network web`, if the account may not see in which zone the
+  network is. `on guest 101` or `on a new guest` is for the privileges right before it, back to the
+  last one that has a place. In `VM.Clone, Datastore.AllocateSpace on /storage/disks, VM.Allocate,
+  VM.PowerMgmt, VM.Console on a new guest`, `VM.Clone` is on the guest itself, and the last three
+  are on the new guest. `on it` is the guest itself. If in doubt, use `--json`, where each entry in
+  `needs` is for one place.
+- `on it in the pool lab` means the guest itself after it was moved or restored into that pool.
+  Privileges just before that in the line can be for the time before it. The JSON output keeps them
+  apart: all that is needed after the move or restore is one entry in `needs`.
 - `Pool.Allocate` is always on the pool. With `on a new guest in a new pool`, the account makes this
   pool first.
 - A privilege such as `VM.Config.Disk on /pool/lab` counts for a guest once the account has moved it
