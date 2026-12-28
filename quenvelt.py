@@ -218,7 +218,8 @@ Source = collections.namedtuple(
 )
 # Where a copy can go: the words for it, its name, the rights on it once it is there, what it takes
 # to make it, a condition, if a guest has to be stopped first, and the rights while it is made.
-Place = collections.namedtuple("Place", "words name rights needs known stop during")
+Place = collections.namedtuple("Place", "words name rights needs known stop during number",
+                               defaults=[None])
 # A guest that opens the disks of others: the privileges on it, what else it takes to get in, a
 # condition, for a container see users_of, all privileges on it, the settings if it is a new guest
 # or if the way into it changed them, if it did so, see plug, and this way. number keeps
@@ -3290,7 +3291,7 @@ def without_repeats(places):
 def place_number(place):
     """The fixed number of a destination, if it has one."""
     found = re.fullmatch(r"the new guest (\d+)", place.name)
-    return int(found[1]) if found else None
+    return place.number if place.number is not None else int(found[1]) if found else None
 
 
 def firsts(machines):
@@ -3460,42 +3461,45 @@ class Guests:
         return list(found.values())
 
     def disk_numbers(self, numbers):
-        """Keep useful disk owners as destinations even if a general ACL covers them."""
-        represented = {place_number(place) for place in self.numbers}
-        for number in sorted(numbers - represented - {None}):
+        """Keep useful disk owners as destinations, including creation in a pool."""
+        existing = {place.name for place in self.numbers}
+        for number in sorted(numbers - {None}):
             mine = self.rights.ask(f"/vms/{number}")
-            if number < 100 or not held(mine, "VM.Allocate") or self.refusal(number):
+            if number < 100:
                 continue
+            candidates = []
             name = f"the new guest {number}"
-            self.numbers.append(Place(
-                f"as {name}", name, mine, ["VM.Allocate"], None, False, mine,
-            ))
-            self.made.clear()  # earlier candidates did not include this destination
+            if held(mine, "VM.Allocate") and name not in existing:
+                candidates.append(Place(
+                    f"as {name}", name, mine, ["VM.Allocate"], None, False, mine, number,
+                ))
+            for place in self.places[1:]:
+                match = re.fullmatch(r"a new guest in the pool (.+)", place.name)
+                pool = match[1] if match else None
+                there = self.pools[pool] if pool else self.new_pool or self.other_pool or set()
+                during = mine | there
+                if not all(held(during, need) for need in place.needs):
+                    continue
+                title = place.name.replace("a new guest", name, 1)
+                if title in existing:
+                    continue
+                guest = {"vmid": number, "mine": mine}
+                after = self.rights.in_pool(there, pool, guest)
+                denied = (f"if no entry on /vms/{number} takes its rights away"
+                          if self.rights.world is None and not mine else None)
+                candidates.append(Place(
+                    f"as {title}", title, after, place.needs,
+                    also(place.known, denied) or None, False, during, number,
+                ))
+            if candidates and not self.refusal(number):
+                self.numbers += candidates
+                existing.update(place.name for place in candidates)
+                self.made.clear()  # earlier candidates did not include these destinations
 
     def seconds(self, place, places):
-        """Destinations for a clone, distinct from a restored template's fixed number.
-
-        Keep a second free number with the same ACL, since the template occupies the first one.
-        """
-        single = re.search(r"\bguest (\d+)$", place.name)
-        found = [other for other in places if not single or other.name != place.name]
-        if single:
-            listed = {str(guest["vmid"]) for guest in self.api.get("/cluster/resources", type="vm")}
-            represented = {frozenset(other.rights) for other in places
-                           if re.search(r"\bguest \d+$", other.name)}
-            names = {other.name for other in found}
-            for path in sorted(self.rights.entries):
-                number = path[len("/vms/") :]
-                if not re.fullmatch(r"/vms/\d+", path) or number in {*listed, single[1]}:
-                    continue
-                mine, name = self.rights.ask(path), f"the new guest {number}"
-                if name not in names and frozenset(mine) in represented and not self.refusal(
-                    number
-                ):
-                    found.append(
-                        Place(f"as {name}", name, mine, ["VM.Allocate"], None, False, mine)
-                    )
-        return found
+        """Clone destinations distinct from the restored template's fixed number."""
+        number = place_number(place)
+        return [other for other in places if number is None or place_number(other) != number]
 
     def old_pool(self, name):
         """The condition for a way through this pool, if nobody knows whether it still exists."""
