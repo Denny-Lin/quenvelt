@@ -5544,6 +5544,29 @@ class Guests(unittest.TestCase):
                                      status == "stopped")
                     self.assertNotIn("take out its CD", found[0]["how"])
 
+    def test_a_restore_can_remove_a_missing_cd_before_starting(self):
+        """Creation-time start does not hide the right to start after changing the copy."""
+        config = {"ostype": "l26", "scsi0": "disks:vm-100-disk-0",
+                  "ide2": "cds:iso/recovery.iso,media=cdrom"}
+        target = ["VM.Allocate", "VM.Console", "VM.PowerMgmt", "VM.Config.CDROM"]
+        answers = {"/nodes/one/storage/bk/content?backup": [backup(100, 1)],
+                   SAVED: "\n".join(f"{key}: {value}" for key, value in config.items())}
+        for version in ("8.4.21", "9.3.1"):
+            for missing in (None, *target):
+                with self.subTest(version=version, missing=missing):
+                    found = self.copy([], config, "qemu", version=version,
+                                      new=[r for r in target if r != missing],
+                                      stores=[DISKS, BACKUPS, ISOS],
+                                      paths={"/storage/cds": [AUDIT],
+                                             "/storage/bk": [AUDIT, "Datastore.Allocate"]},
+                                      guest={"status": "stopped"}, **answers)
+                    self.assertEqual(bool(found), missing is None, found)
+                    if found:
+                        self.assertIn("take out its CD", found[0]["how"])
+                        self.assertIn("VM.PowerMgmt", str(found[0]["needs"]))
+                        self.assertIn("VM.Config.CDROM", str(found[0]["needs"]))
+                        self.assertNotIn("cds:iso/recovery.iso", found[0].get("only", ""))
+
     def test_a_copy_cannot_remove_the_cd_that_it_needs(self):
         """The way into the copy must still exist after taking out a missing medium."""
         image = "cds:iso/recovery.iso"

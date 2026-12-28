@@ -107,6 +107,10 @@ clone. If the package version cannot be read, the report states the version it n
   prints a note, or a condition such as `if it knows the name of a backup`.
 - Since qemu-server 9.2.25, old backups of virtual machines in the tar format cannot be restored.
 
+If a copy needs a CD image that is missing, the account can take out its CD before starting it.
+This needs `VM.Config.CDROM` and `VM.PowerMgmt` on the copy, and another way into it without that CD.
+The older right to start during a restore does not replace the right to start after this change.
+
 The account can restore a container template, then clone it and start the clone. This needs one
 free guest number for the restored template and a second for the clone. It needs `VM.Allocate` to restore
 the template and `VM.Clone` on that template to make the clone. At the second number, it needs

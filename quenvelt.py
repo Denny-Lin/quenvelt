@@ -4725,9 +4725,11 @@ class Guests:
                 inside, more, condition = found[:3]
                 lacks, out = [*files, *gone, *unknown], ""
                 if gone or unknown:
-                    if "VM.PowerMgmt" in inside and "VM.Config.CDROM" in place.rights:
-                        inside = list(dict.fromkeys([*inside, "VM.Config.CDROM"]))
-                    if {"VM.Config.CDROM", "Permissions.Modify"} & {*inside}:
+                    # Removing the medium happens after the copy exists. Starting then needs
+                    # its real right, even if a restore could have started in the same step.
+                    removes = [held(place.rights, name)
+                               for name in ("VM.Config.CDROM", "VM.PowerMgmt")]
+                    if all(removes):
                         cleared = {
                             key: "none,media=cdrom" if re.fullmatch(DRIVE, key)
                             and is_cd(value) and volume_in(value) in gone + unknown else value
@@ -4740,8 +4742,7 @@ class Guests:
                         if opened:
                             found = opened
                             inside, more, condition = found[:3]
-                            inside = list(dict.fromkeys([
-                                *inside, held(place.rights, "VM.Config.CDROM")]))
+                            inside = list(dict.fromkeys([*inside, *removes]))
                             kept_config = cleared
                             if replace == "itself":
                                 step_then["then"] = cleared
