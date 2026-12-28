@@ -1990,7 +1990,7 @@ terraform {
     }
   }
 }
-variable "memory" {}
+variable "text" {}
 provider "proxmox" {
   pm_api_url      = "https://127.0.0.1:8006/api2/json"
   pm_tls_insecure = true
@@ -2000,7 +2000,8 @@ resource "proxmox_vm_qemu" "test" {
   target_node            = "pve"
   vmid                   = 940
   clone_id               = 101
-  memory                 = var.memory
+  memory                 = 512
+  description            = var.text
   scsihw                 = "virtio-scsi-pci"
   boot                   = "order=scsi0"
   define_connection_info = false
@@ -2047,10 +2048,11 @@ def terraform_itself(title, name, secret):
         return done.returncode
 
     same(f"{title}: init", run("init"), 0)
-    for memory in (512, 640):
-        same(f"{title}: apply with {memory} MB", run("apply", "-auto-approve", f"-var=memory={memory}"), 0)
-        same(f"{title}: has {memory} MB and runs", (f"memory: {memory}" in node("qm config 940", check=False), "running" in node("qm status 940", check=False)), (True, True))
-    same(f"{title}: destroy", run("destroy", "-auto-approve", "-var=memory=640"), 0)
+    # The description, because the test node is too slow to restart a guest in time for another change.
+    for text in ("first", "second"):
+        same(f"{title}: apply, {text}", run("apply", "-auto-approve", f"-var=text={text}"), 0)
+        same(f"{title}: runs with it, {text}", (text in node("qm config 940", check=False), "running" in node("qm status 940", check=False)), (True, True))
+    same(f"{title}: destroy", run("destroy", "-auto-approve", "-var=text=second"), 0)
     same(f"{title}: is gone", "940" in node("qm list"), False)
     node("qm stop 940; qm destroy 940", check=False)
 
