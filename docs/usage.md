@@ -175,6 +175,7 @@ These conditions are common:
 | `once storage disks is for disks of virtual machines again` | the settings of this storage do not allow `Disk image` as content now, or `VM Disk` in newer versions. A virtual machine with a disk there does not start |
 | `once storage disks is for disks of containers again` | the settings of this storage do not allow `Container` as content now, or `Container Volume` in newer versions. A container with a disk there does not start or move to another node. If the disk is a folder, as on ZFS, it still starts |
 | `once node one has the device gpu again` | the virtual machine uses this mapped device or folder. It does not start, because somebody deleted the mapping, or because it has no entry for this node or a wrong one, for example after a change of the hardware |
+| `if the device gpu is free` | another guest that may run uses the same PCI device, or this one has it twice. The virtual machine does not start then |
 | `if it has no linked clones` | since qemu-server 9.2.25, the template of a virtual machine cannot be turned back while it has linked clones |
 
 These words can also be in the answer:

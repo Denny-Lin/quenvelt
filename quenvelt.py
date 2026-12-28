@@ -1156,9 +1156,15 @@ def read_world(api, user, rights):
         for name in groups.keys() - listed
         if not groups[name] and rights.ask(f"{top}/{name}") & {*sees, "Group.Allocate"}
     }
-    if rights.ask(top) & sees:  # so it sees all users
-        owners = {entry["ugid"] for entry in acl if entry["type"] == "user"}
-        gone |= {("user", name) for name in owners - accounts - {"root@pam"}}
+    # So can the members of a group. The server lists all users to those who may see all groups,
+    # and otherwise those in the groups that the account may see.
+    wide = rights.ask(top) & sees
+    named = {entry["ugid"] for entry in acl if entry["type"] == "user" and wide}
+    for name in {entry["ugid"] for entry in acl if entry["type"] == "group"}:
+        if wide or rights.ask(f"{top}/{name}") & sees:
+            named |= groups[name]
+    gone |= {("user", name) for name in named - accounts - {"root@pam"}}
+    if wide:
         unseen = set()
     else:  # these can have members that it does not see
         unseen = {name for name in groups.keys() - listed if ("group", name) not in gone}
@@ -1538,11 +1544,15 @@ def full_control(api, user, rights, version):
             fill.append(own[0])
         return sorted(set(fill))
 
+    grown = {}  # where it only has a right after a change of its own role, and where that one is
+
     def can(path, privilege):
         """The privilege that lets it use this one on a path."""
         there = rights.ask(path)
-        grows = can_grow(there, limited) or gain(me, mine, path)
-        return held(there, privilege, path) or (editor if grows else None)
+        right = held(there, privilege, path)
+        if not right and editor and (can_grow(there, limited) or gain(me, mine, path)):
+            grown[path] = there.lent.get("Sys.Modify", path)
+        return right or (editor if path in grown else None)
 
     top = "/access/groups"
     groups = {
@@ -1588,11 +1598,30 @@ def full_control(api, user, rights, version):
             (right for name, right in editable.items() if account in groups[name]), None
         )
 
+    def path_of(account):
+        """Where it has this right."""
+        some = [f"{top}/{name}" for name in editable if account in groups[name]]
+        return top if everyone else some[0] if some else None
+
+    def filling(how, *paths, roles=()):
+        """The words for this, after it put every right into these roles. If it only has a right
+        on one of the paths after a change of its own role there, that one is a part of them.
+        """
+        roles, unnamed = {*roles}, []
+        for path in dict.fromkeys(grown[path] for path in paths if path in grown):
+            own = sees and gain(me, mine, path)
+            roles.update(own or ())
+            unnamed += [] if own else [path]
+        words = [f"the role {name}" for name in sorted(roles)]
+        words += [f"its own role on {' and on '.join(unnamed)}"] if unnamed else []
+        return f"put every right into {' and '.join(words)} and {how}" if words else how
+
     refused = version.has(FOREIGN_TOKENS_REFUSED)  # does it refuse a token for another user?
     if over("root@pam"):
         if refused is False:
             only = switched_off(accounts.get("root@pam", {}))
-            return [way("make an API token for root@pam", over("root@pam"), only=only)], maybe
+            did = filling("make an API token for root@pam", path_of("root@pam"))
+            return [way(did, over("root@pam"), only=only)], maybe
         if refused is None:
             maybe["tokens"].append("root@pam")
 
@@ -1618,21 +1647,25 @@ def full_control(api, user, rights, version):
             continue
         tries = []
         if over(me):
-            tries.append((f"add {me} to", me, mine | {name}, over(me)))
-            tries.append((f"move {me} from its groups to", me, {name}, over(me)))
+            where = path_of(me)
+            tries.append((f"add {me} to", me, mine | {name}, over(me), where))
+            tries.append((f"move {me} from its groups to", me, {name}, over(me), where))
         if realms:
             realm, right_there = next(iter(realms.items()))
-            tries.append((passwords.create(realm), "", {name}, right_there))
-        for how, account, names, other in tries:
+            where = f"/access/realm/{realm}"
+            tries.append((passwords.create(realm), "", {name}, right_there, where))
+        for how, account, names, other, where in tries:
             fill = gain(account, names)
             if fill is None:
                 continue
             how += f' the group "{name}"'
-            put = f"put every right into the role {' and the role '.join(fill)}"
             if not fill:
                 how += ", which can do everything"
-            else:  # it may lose this right with its old groups, so it uses that first
-                how = f"{put} and {how}" if editor else f"{how} and {put}"
+            elif not editor:
+                how += f" and put every right into the role {' and the role '.join(fill)}"
+            # It may lose this right with its old groups, so it uses that first.
+            there = top if everyone else f"{top}/{name}"
+            how = filling(how, there, where, roles=fill if editor else ())
             needs = [right, other, *([editor] if fill and editor else [])]
             only = f'if the group "{name}" still exists' if name in hidden - mine else None
             ways.append(way(how, *needs, only=only))
@@ -1651,9 +1684,11 @@ def full_control(api, user, rights, version):
             continue
         if refused is False:
             off = switched_off(accounts[name])
-            step = way(f"make an API token for {name}", right, only=off)
+            did = filling(f"make an API token for {name}", path_of(name))
+            step = way(did, right, only=off)
         elif not token and realm in realms:
             how, only = passwords.new(name, switched_off(accounts[name]))
+            how = filling(how, path_of(name), f"/access/realm/{realm}")
             step = way(how, right, realms[realm], only=only)
         elif refused is None:
             step = None
@@ -1751,9 +1786,14 @@ class Climb:
         self.blind = set()  # groups with members that it could become, if it knew them
 
     def is_there(self, name):
-        """The condition for a user that it only knows from a permission, which can stay."""
-        known = [self.accounts, {"root@pam"}, *self.start.world.groups.values()]
-        return None if any(name in some for some in known) else STILL_THERE.format(name)
+        """The condition for a user that it only knows from a permission or as a member of a group,
+        as both can stay. It knows those that it creates, also if they were there before.
+        """
+        start = self.start.world
+        named = name in self.users or any(name in some for some in start.groups.values())
+        made = not named or ("user", name) in start.gone
+        there = made or name in self.accounts or name == "root@pam"
+        return None if there else STILL_THERE.format(name)
 
     def mixes(self, world, names, account=None):
         """Which of these groups an account can be in at once, as far as it matters.
@@ -2076,8 +2116,8 @@ class Climb:
                 yield self.next(state, did, *needs, right, only=only, world=after, who=name,
                                 no_password=False)
 
-        users = self.users - {name for kind, name in world.gone if kind == "user"}
-        strong = users.union(*(world.groups[name] for name in self.strong), {"root@pam"})
+        strong = self.users.union(*(world.groups[name] for name in self.strong), {"root@pam"})
+        strong -= {name for kind, name in world.gone if kind == "user"}
         others = [name for name in self.accounts if name not in strong and name != me]
         others = [name for name in others if over(name) and not switched_off(self.accounts[name])]
         if not passwords:  # it cannot create a user, but maybe put another one into a group
@@ -3954,7 +3994,7 @@ class Guests:
                     unread |= settings is None and other["type"] == "qemu"  # it may have any
         used = [one[:2] for one in used if self.alone(*one, node) is not False]
         held = [self.choices(*one, node) for one in used]
-        for name, mapped, part in devices if used or unread else ():
+        for name, mapped, part in devices if used or unread or len(devices) > 1 else ():
             # A mapped device and another one can be the same.
             choices, alone = self.choices(name, mapped, node), self.alone(name, mapped, part, node)
             if alone is False:
