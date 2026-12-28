@@ -271,12 +271,32 @@ def disk_helper_gap_cases(lab, *, tag=None, first_vmid=835100,
                  bool(private_rights & {"Datastore.Audit", "Datastore.Allocate"}), False)
             if not folder_variant:
                 report = lab.look(actor, secret)
-                entries = next(g["ways"] for g in report["guests"] if g["id"] == victim)
-                attached = [w for w in entries if "attach its disk" in w["how"]
-                            and str(helper) in w["how"]]
-                must(label + ": reports fixed helper attachment", bool(attached), True)
-                must(label + ": reports read-only attachment",
-                     all(w.get("reads") for w in attached), True)
+                guest = next(g for g in report["guests"] if g["id"] == victim)
+                entries = guest["ways"]
+                attached = [w for w in entries if "attach its disk" in w["how"]]
+                if not attached and scope == "pool" and report.get("version", "").startswith("8."):
+                    # all_disks keeps the stronger pool takeover instead of read-only access.
+                    how = (f"restore its backup over itself in the pool {pool}, which deletes "
+                           "everything newer than the backup, and open that")
+                    conditions = {"if it knows the name of a backup", "if it is in no other pool",
+                                  "once somebody stops it", "if it runs Linux, and neither its "
+                                  "boot menu nor its disk has a password"}
+                    selected = entries[0] if len(entries) == 1 else None
+                    only = selected.get("only") if selected else None
+                    valid = (guest.get("type") == "qemu" and guest.get("status") == "running"
+                             and selected and selected["how"] == how and not selected.get("reads")
+                             and isinstance(only, str)
+                             and set(re.split(r" and (?=(?:if|once|after|with) )", only))
+                             == conditions)
+                    must(label + ": reports selected conditional VE8 pool restore",
+                         bool(valid), True)
+                else:
+                    named = all(re.search(rf"\bthe new guest {helper}\b", w["how"])
+                                for w in attached)
+                    must(label + ": reports fixed helper attachment",
+                         bool(attached) and named, True)
+                    must(label + ": reports read-only attachment",
+                         bool(attached) and all(w.get("reads") is True for w in attached), True)
                 must(label + ": no node control claimed", report["full_control"], [])
             clone_params = dict(newid=helper, full=1, storage="disks")
             if scope == "pool":

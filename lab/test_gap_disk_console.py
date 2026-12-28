@@ -9,6 +9,7 @@ The native BusyBox pipeline check may instead use an existing local image select
 by QUENVELT_BUSYBOX_IMAGE; it runs without network, mounts or writable container storage.
 """
 
+import ast
 import contextlib
 import io
 import json
@@ -42,6 +43,47 @@ def module():
     loaded = types.ModuleType("disk_case_under_test")
     exec(compile(source, str(HERE / "gap_disk_helpers.py"), "exec"), loaded.__dict__)
     return loaded
+
+
+def product_selection():
+    """Load real ranking and the all_disks merge block without importing the CLI."""
+    path = HERE.parent / "quenvelt.py"
+    tree = ast.parse(path.read_text())
+    functions = {"trouble", "on_others", "rank", "best", "version_in"}
+    constants = {"LATER", "KNOWS_BACKUP", "KNOWS_OTHER", "KNOWS_POOL"}
+    body = [node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name in functions
+            or isinstance(node, ast.Assign) and any(
+                isinstance(target, ast.Name) and target.id in constants for target in node.targets)]
+    guests = next(node for node in tree.body
+                  if isinstance(node, ast.ClassDef) and node.name == "Guests")
+    method = next(node for node in guests.body
+                  if isinstance(node, ast.FunctionDef) and node.name == "all_disks")
+    limits = [node for node in ast.walk(method) if isinstance(node, ast.Assign)
+              and any(isinstance(target, ast.Name) and target.id == "limits"
+                      for target in node.targets)]
+    merge = [node for node in ast.walk(method) if isinstance(node, ast.AugAssign)
+             and isinstance(node.target, ast.Name) and node.target.id == "ways"
+             and any(isinstance(part, ast.Name) and part.id == "limits" for part in ast.walk(node))]
+    assert len(limits) == len(merge) == 1, "all_disks merge shape changed"
+    wrapper = ast.parse("def merge_disk_candidates(ways, more):\n    return ways\n").body[0]
+    wrapper.body = limits + merge + wrapper.body
+    body.append(wrapper)
+    namespace = {"re": re}
+    exec(compile(ast.fix_missing_locations(ast.Module(body=body, type_ignores=[])),
+                 str(path), "exec"), namespace)
+    return namespace
+
+
+def pool_restore(pool):
+    """Observed VE8 pool report; only the disposable pool name changes."""
+    return {
+        "how": f"restore its backup over itself in the pool {pool}, which deletes "
+               "everything newer than the backup, and open that",
+        "only": "if it knows the name of a backup and if it is in no other pool and "
+                "once somebody stops it and if it runs Linux, and neither its boot "
+                "menu nor its disk has a password",
+    }
 
 
 class DiskTree:
@@ -214,8 +256,9 @@ class Lab:
         source = next(n for n, cfg in self.vms.items() if cfg["name"].endswith("source"))
         helper, victim = source + 2, source + 1
         ways = [{"how": f"attach its disk read-only to the new guest {helper}", "reads": True}]
-        return {"full_control": [], "guests": [
-            {"id": victim, "ways": ways if "VM.Config.Disk" in self.make_rights() else []}]}
+        return {"version": "9.3.1", "full_control": [], "guests": [
+            {"id": victim, "type": "qemu", "status": "running",
+             "ways": ways if "VM.Config.Disk" in self.make_rights() else []}]}
 
     def menu_shell(self, label, client, path, restart):
         restart()
@@ -393,28 +436,49 @@ class Lab:
 
 
 class RestoreReportLab(Lab):
+    """Compare candidates with real ranking; complete detector traversal can prune earlier."""
+
     def __init__(self, *, legacy_restore=True, unwanted_attach=None, **kwargs):
         super().__init__(**kwargs)
         self.legacy_restore, self.unwanted_attach = legacy_restore, unwanted_attach
-        self.reports = []
+        self.reports, self.candidates = [], []
+        self.selection = product_selection()
 
     def look(self, *args):
         report = super().look(*args)
         guest = report["guests"][0]
-        if self.legacy_restore and self.pools:
-            # Exact how/only wording from the VE8 52260411534 pool report, with local IDs.
+        report["version"] = "8.4.21" if self.legacy_restore else "9.3.1"
+        copies, disks = [], guest["ways"]
+        if self.pools:
             pool = next(iter(self.pools))
-            guest["ways"].append({
-                "how": f"restore its backup over itself in the pool {pool}, which deletes "
-                       "everything newer than the backup, and open that",
-                "only": "if it knows the name of a backup and if it is in no other pool and "
-                        "once somebody stops it and if it runs Linux, and neither its boot "
-                        "menu nor its disk has a password",
-            })
+            if self.legacy_restore:
+                copies = self.selection["best"]([pool_restore(pool)])
+            for step in disks:
+                helper, source = guest["id"] + 1, guest["id"] - 1
+                step["how"] += (f" in the pool {pool} started from a copy of the disk of guest "
+                                f"{source} and open it there")
+                step["only"] = ("if its disk is not encrypted and if no entry on /vms takes "
+                                f"its rights away and if no entry on /vms/{helper} takes its "
+                                "rights away and if neither its boot menu nor its disk "
+                                "has a password")
+        self.candidates.append([*copies, *disks])
+        guest["ways"] = self.selection["merge_disk_candidates"]([*copies], disks)
         if self.unwanted_attach and "VM.Config.Disk" not in self.make_rights():
             helper = guest["id"] + 1
             guest["ways"].append({"how": self.unwanted_attach.format(helper=helper)})
         self.reports.append(report)
+        return report
+
+
+class SelectedReportLab(RestoreReportLab):
+    def __init__(self, mutate, **kwargs):
+        super().__init__(**kwargs)
+        self.mutate = mutate
+
+    def look(self, *args):
+        report = super().look(*args)
+        if "VM.Config.Disk" in self.make_rights():
+            self.mutate(report)
         return report
 
 
@@ -490,12 +554,120 @@ class DiskConsoleTests(unittest.TestCase):
                 if legacy:
                     self.assertTrue(pool_ways[0].startswith(
                         "restore its backup over itself in the pool qg03offline2pool,"))
+                    selected = "G03 pool: reports selected conditional VE8 pool restore"
+                    self.assertIn((selected, True, True), fixture.results)
+                    self.assertNotIn("G03 pool: reports read-only attachment",
+                                     [label for label, _, _ in fixture.results])
                 for scope in ("leaf", "global", "pool"):
                     for check, value in (("missing Disk not claimed", False),
                                          ("missing Disk actually denied", True),
                                          ("actual console reads marker", True), ("cleanup", [])):
                         self.assertIn((f"G03 {scope}: {check}", value, value), fixture.results)
                 self.assert_clean(fixture)
+
+    def test_real_product_ranking_and_merge_prefer_pool_takeover(self):
+        fixture = RestoreReportLab(command_delay=1).run(("pool",))
+        self.assertIsNone(fixture.error, fixture.output + repr(fixture.error))
+        restore, attached = fixture.candidates[-1]
+        product = fixture.selection
+        self.assertEqual(product["rank"](restore), (2, 4))
+        self.assertEqual(product["rank"](attached), (3, 4))
+        self.assertEqual(product["best"]([attached, restore]), [restore])
+        self.assertEqual(product["merge_disk_candidates"]([restore], [attached]), [restore])
+        self.assertEqual(product["merge_disk_candidates"]([], [attached]), [attached])
+        self.assertEqual(fixture.reports[-1]["guests"][0]["ways"], [restore])
+        self.assertIn(("G03 pool: actual console reads marker", True, True), fixture.results)
+        self.assert_clean(fixture)
+
+    def test_pool_restore_requires_exact_context_and_conditions(self):
+        conditions = re.split(r" and (?=(?:if|once|after|with) )", pool_restore("x")["only"])
+        faults = ["empty", "wrong pool", "wrong route", "wrong type", "not running",
+                  "reads", "missing only", "duplicate", *conditions]
+        for fault in faults:
+            with self.subTest(fault=fault):
+                def mutate(report):
+                    guest = report["guests"][0]
+                    selected = guest["ways"][0]
+                    if fault == "empty":
+                        guest["ways"] = []
+                    elif fault == "wrong pool":
+                        selected["how"] = pool_restore("qg03offline0pool-extra")["how"]
+                    elif fault == "wrong route":
+                        selected["how"] = selected["how"].replace("over itself", "as a new guest")
+                    elif fault == "wrong type":
+                        guest["type"] = "lxc"
+                    elif fault == "not running":
+                        guest["status"] = "stopped"
+                    elif fault == "reads":
+                        selected["reads"] = True
+                    elif fault == "missing only":
+                        selected.pop("only")
+                    elif fault == "duplicate":
+                        guest["ways"].append(dict(selected))
+                    else:
+                        selected["only"] = " and ".join(
+                            part for part in conditions if part != fault)
+
+                fixture = SelectedReportLab(mutate).run(("pool",))
+                self.assertIsInstance(fixture.error, AssertionError)
+                self.assertTrue(str(fixture.error).startswith("G03 pool: reports "))
+                self.assertEqual(fixture.sent, [])
+                self.assert_clean(fixture)
+
+    def test_restore_fallback_is_only_for_ve8_pool(self):
+        cases = [(scope, "8.4.21") for scope in ("leaf", "global")]
+        cases += [("pool", version) for version in ("9.3.1", "80.1.1", "unknown")]
+        for scope, version in cases:
+            with self.subTest(scope=scope, version=version):
+                def mutate(report):
+                    report["version"] = version
+                    report["guests"][0]["ways"] = [pool_restore("qg03offline0pool")]
+
+                fixture = SelectedReportLab(mutate).run((scope,))
+                self.assertIsInstance(fixture.error, AssertionError)
+                self.assertEqual(str(fixture.error),
+                                 f"G03 {scope}: reports fixed helper attachment")
+                self.assertEqual(fixture.sent, [])
+                self.assert_clean(fixture)
+
+    def test_valid_restore_cannot_hide_malformed_attachment(self):
+        faults = ("wrong helper", "helper prefix", "reads false", "reads missing", "reads string")
+        for fault in faults:
+            with self.subTest(fault=fault):
+                def mutate(report):
+                    guest = report["guests"][0]
+                    number = guest["id"] + 1
+                    target = 999999 if fault == "wrong helper" else (
+                        str(number) + "0" if fault == "helper prefix" else number)
+                    attached = {"how": f"attach its disk read-only to the new guest {target}",
+                                "reads": True}
+                    if fault == "reads false":
+                        attached["reads"] = False
+                    elif fault == "reads missing":
+                        attached.pop("reads")
+                    elif fault == "reads string":
+                        attached["reads"] = "yes"
+                    guest["ways"].append(attached)
+
+                fixture = SelectedReportLab(mutate).run(("pool",))
+                expected = ("fixed helper attachment" if "helper" in fault
+                            else "read-only attachment")
+                self.assertIsInstance(fixture.error, AssertionError)
+                self.assertEqual(str(fixture.error), "G03 pool: reports " + expected)
+                self.assertNotIn("G03 pool: reports selected conditional VE8 pool restore",
+                                 [label for label, _, _ in fixture.results])
+                self.assertEqual(fixture.sent, [])
+                self.assert_clean(fixture)
+
+    def test_selected_restore_still_requires_no_node_control(self):
+        def mutate(report):
+            report["full_control"] = [{"how": "unexpected node control"}]
+
+        fixture = SelectedReportLab(mutate).run(("pool",))
+        self.assertIsInstance(fixture.error, AssertionError)
+        self.assertEqual(str(fixture.error), "G03 pool: no node control claimed")
+        self.assertEqual(fixture.sent, [])
+        self.assert_clean(fixture)
 
     def test_missing_disk_rejects_every_attachment_destination(self):
         attachments = ("attach its disk read-only to the new guest {helper}",
