@@ -5,6 +5,8 @@ sysfs fixtures. A disk appears only after its available bus driver is loaded;
 virtio exposes block/serial while SCSI exposes device/vpd_pg80. Mounts, modules
 and mknod are local shell stand-ins. No PVE, real block device or lab runner is
 used. QUENVELT_DISK_TEST_REF selects an old revision.
+The native BusyBox pipeline check may instead use an existing local image selected
+by QUENVELT_BUSYBOX_IMAGE; it runs without network, mounts or writable container storage.
 """
 
 import contextlib
@@ -14,7 +16,9 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import types
@@ -518,6 +522,45 @@ class DiskConsoleTests(unittest.TestCase):
         done = subprocess.run(["/bin/sh", "-n"], input=command.replace("\r", "\n"),
                               text=True, capture_output=True)
         self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_actual_busybox_reads_original_writer_bytes(self):
+        image = os.environ.get("QUENVELT_BUSYBOX_IMAGE")
+        busybox = shutil.which("busybox")
+        if image:
+            docker = shutil.which("docker")
+            self.assertIsNotNone(docker, "QUENVELT_BUSYBOX_IMAGE needs the local Docker client")
+            self.assertRegex(image, r"^[a-zA-Z0-9][a-zA-Z0-9_./:@-]*$")
+            runner = [docker, "run", "--rm", "-i", "--pull", "never", "--network", "none",
+                      "--read-only",
+                      "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+                      image, "/bin/busybox"]
+        elif busybox:
+            runner = [busybox]
+        else:
+            self.skipTest("needs native BusyBox or QUENVELT_BUSYBOX_IMAGE")
+        fixture = Lab(command_delay=1).run(("leaf",))
+        self.assertIsNone(fixture.error, fixture.output + repr(fixture.error))
+        writer = next(call for call in fixture.calls if call[0:3] == ("root", "python3", "-c")
+                      and "f.seek(1048576)" in call[3])
+        marker = writer[5]
+        pipeline = re.search(r'dd if="\$d" ([^;\r]+)', fixture.sent[0])
+        self.assertIsNotNone(pipeline)
+        read_options, filtering = pipeline[1].split("|", 1)
+        with tempfile.TemporaryDirectory(prefix="g03-busybox-writer-") as directory:
+            path = Path(directory) / "fixture.raw"
+            with path.open("wb") as file:
+                file.truncate(8 * 1024 * 1024)
+            subprocess.run([sys.executable, "-c", writer[3], str(path), marker], check=True)
+            # Keep skip on a seekable file: a pipe may return short reads before the offset.
+            read = subprocess.run(["dd", "if=" + str(path), *shlex.split(read_options)],
+                                  check=True, capture_output=True)
+        self.assertEqual(len(read.stdout), 4096)
+        self.assertEqual(read.stdout[:len(marker)], marker.encode())
+        command = "dd bs=4096 count=1 |" + filtering
+        done = subprocess.run(runner + ["sh", "-c", command], input=read.stdout,
+                              capture_output=True, timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr.decode())
+        self.assertEqual(done.stdout, marker.encode())
 
 
 if __name__ == "__main__":

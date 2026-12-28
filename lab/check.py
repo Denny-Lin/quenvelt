@@ -5034,9 +5034,19 @@ def boot_an_already_attached_cd():
             assert root("PUT", base_path + "/config", delete=",".join(deleted))[0] == 200
         # The Windows hint removes the unrelated Linux disk boot-menu candidate from the report.
         # The cloned disk is still the lab's Alpine fixture; the test boots the separate ISO.
+        # PVE uses strict boot indexes: leave the data disk attached but never boot from it.
         assert root("PUT", base_path + "/config", agent=0, ostype="win11",
                     kvm=0, cpu="qemu64", serial0="socket",
-                    ide2=image + ",media=cdrom", boot="order=ide2;scsi0")[0] == 200
+                    ide2=image + ",media=cdrom", boot="order=ide2")[0] == 200
+        status, prepared = root("GET", base_path + "/config")
+        assert status == 200, (status, prepared)
+        print("    G07 prepared boot: " + json.dumps({
+            key: prepared.get(key) for key in ("boot", "bios", "ide2", "scsi0")}), flush=True)
+        assert prepared.get("boot") == "order=ide2", "attached-CD fixture allows disk fallback"
+        assert prepared.get("bios", "seabios") == "seabios", "fixture needs SeaBIOS strict boot"
+        medium = prepared.get("ide2", "").split(",")
+        assert medium[0] == image and "media=cdrom" in medium, "attached-CD fixture medium changed"
+        assert prepared.get("scsi0") == cfg["scsi0"], "attached-CD fixture data disk changed"
         gap.role("AttachedCd", " ".join(sorted(rights)))
         me = gap.user("attached-cd", (f"/vms/{number}", "AttachedCd"))
         c = Client(*me)
@@ -5072,11 +5082,16 @@ def boot_an_already_attached_cd():
             # Input during the ISO countdown stops automatic boot. Wait passively for login.
             # Keep one connection and send each input once, only after its preceding prompt.
             # The completion line is assembled by printf: an echoed command cannot match it.
-            shown = c.shell(base_path, [
-                ("", 300, r"(?:^|[\r\n])[^\r\n]*login:\s*$"),
-                ("root\n", 180, r"(?:^|[\r\n])[^\r\n]*[~/:][^\r\n]*# ?$"),
-                (commands, 180, rf"(?:^|[\r\n])G07_DONE_{finished}\r?\n"),
-            ], trace="G07 attached CD")
+            try:
+                shown = c.shell(base_path, [
+                    ("", 300, r"(?:^|[\r\n])[^\r\n]*login:\s*$"),
+                    ("root\n", 180, r"(?:^|[\r\n])[^\r\n]*[~/:][^\r\n]*# ?$"),
+                    (commands, 180, rf"(?:^|[\r\n])G07_DONE_{finished}\r?\n"),
+                ], trace="G07 attached CD")
+            except AssertionError as error:
+                raise AssertionError(
+                    "attached-CD live boot failed; inspect the full console for CD loading "
+                    "versus disk root/password prompts: " + str(error)) from error
             shown = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", shown)
             same(label + ": CD system is running",
                  bool(re.search(r"(?:^|[\r\n])/media/[^\s]*/apks[ \t]*[\r\n]", shown)), True)

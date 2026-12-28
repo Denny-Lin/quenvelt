@@ -104,11 +104,59 @@ class Fixture:
         raise AssertionError("this fixture must not open a console")
 
 
+class Firmware:
+    """Choose only boot-indexed devices, then let their kernel select the root filesystem.
+
+    PVE supplies strict=on and reboot-timeout=1000. An unreadable listed device advances
+    to the next one; exhaustion allows a firmware retry. This models a possible failure,
+    not proof of why the live CD was skipped. The attached disk's label is independent
+    of the selected boot device, so a bad CD root=LABEL=/ also selects that disk.
+    """
+
+    CD_CMDLINE = "modules=loop,squashfs,sd-mod,usb-storage quiet"
+    DISK_CMDLINE = "root=LABEL=/ modules=sd-mod,usb-storage,ext4 console=ttyS0,115200n8"
+
+    def __init__(self, config, cd_ready_after=0, cd_available=True, cd_cmdline=CD_CMDLINE):
+        self.config = dict(config)
+        self.cd_ready_after, self.cd_available = cd_ready_after, cd_available
+        self.cd_cmdline = cd_cmdline
+        self.attempts, self.selected, self.cmdline, self.root_type = 0, None, None, None
+        self.labels = {"/": "ext4"} if "scsi0" in config else {}
+
+    def attempt(self):
+        if self.selected is not None:
+            return True
+        self.attempts += 1
+        boot = dict(part.split("=", 1) for part in self.config["boot"].split(","))
+        for slot in boot["order"].split(";"):
+            medium = self.config.get(slot, "").split(",")
+            if "media=cdrom" in medium:
+                if (medium[0] != "local:iso/alpine-virt.iso" or not self.cd_available
+                        or self.attempts <= self.cd_ready_after):
+                    continue
+                cmdline = self.cd_cmdline
+            elif slot == "scsi0" and medium[0]:
+                cmdline = self.DISK_CMDLINE
+            else:
+                continue
+            self.selected, self.cmdline = slot, cmdline
+            roots = [arg[5:] for arg in cmdline.split() if arg.startswith("root=")]
+            root = roots[-1] if roots else None
+            if root is None:
+                self.root_type = "tmpfs"
+            elif root.startswith("LABEL="):
+                self.root_type = self.labels.get(root[6:])
+            else:
+                self.root_type = None
+            return True
+        return False
+
+
 class Console:
     """A serial guest whose boot countdown completes unless terminal input interrupts it."""
     def __init__(self, clock, login_delay=26, command_delay=45, echo_only=False,
                  no_prompt=False, fragment=False, disconnect=False, boot_countdown=0,
-                 no_login=False, prompt_split_delay=0):
+                 no_login=False, prompt_split_delay=0, disk_password=True):
         self.clock, self.login_delay, self.command_delay = clock, login_delay, command_delay
         self.echo_only, self.no_prompt = echo_only, no_prompt
         self.fragment, self.disconnect = fragment, disconnect
@@ -119,6 +167,7 @@ class Console:
         self.closed, self.disconnect_now = 0, False
         self.boot_state, self.interrupted = "detached", False
         self.attached_at = None
+        self.firmware, self.root_type, self.disk_password = None, "tmpfs", disk_password
 
     def schedule(self, delay, event):
         self.order += 1
@@ -145,6 +194,25 @@ class Console:
     def attach(self):
         self.attached_at = self.clock.now
         self.emit(0, "OKstarting serial terminal on interface serial0\r\n")
+        if self.firmware is not None and self.firmware.selected is None:
+            def retry_boot():
+                if self.firmware.attempt():
+                    self.start_boot()
+                else:
+                    self.schedule(1, retry_boot)
+            self.schedule(1, retry_boot)
+        else:
+            self.start_boot()
+
+    def start_boot(self):
+        if self.firmware is not None:
+            self.root_type = self.firmware.root_type
+            self.emit(0, "Command line: " + self.firmware.cmdline + "\r\n")
+            if self.root_type == "ext4":
+                self.emit(0, "EXT4-fs (sda): mounted root filesystem\r\ncloud-init local\r\n")
+            if self.root_type is None:
+                self.emit(0, "Waiting for requested root filesystem\r\n")
+                return
         if self.boot_countdown:
             self.boot_state = "countdown"
             self.emit(0, "Alpine will be booted automatically in "
@@ -172,6 +240,9 @@ class Console:
         if text == "\n":
             self.login_prompt()
         elif text == "root\n":
+            if self.root_type == "ext4" and self.disk_password:
+                self.emit(0, "root\r\nPassword: ")
+                return
             self.login_at = self.clock.now + self.login_delay
             self.emit(0, "root\r\nStarting the login session...\r\n")
             self.emit(self.login_delay, "still waiting for profile\r\n" if self.no_prompt else
@@ -185,7 +256,7 @@ class Console:
             delay = max(0, self.login_at - self.clock.now) + self.command_delay
             marker = re.search(r"'G07_DONE_' '([0-9a-f]+)'", text)
             done = "\r\nG07_DONE_" + marker[1] + "\r\n" if marker else ""
-            self.emit(delay, "\r\nISO_ROOT=tmpfs\r\n/media/cdrom/apks\r\n"
+            self.emit(delay, f"\r\nISO_ROOT={self.root_type}\r\n/media/cdrom/apks\r\n"
                       "root:x:0:0:root:/root:/bin/ash\r\n" + done + "localhost:~# ")
 
 
@@ -237,10 +308,15 @@ class Socket:
 
 
 class CdFixture(Fixture):
-    def __init__(self, **console):
+    def __init__(self, cd_ready_after=0, cd_available=True, cd_cmdline=Firmware.CD_CMDLINE,
+                 readback_change=None, **console):
         super().__init__()
         self.console = Console(self.clock, **console)
         self.rights, self.state = set(), "stopped"
+        self.config = {"scsi0": "disks:vm-1967-disk-0"}
+        self.readback_change = readback_change or {}
+        self.cd_ready_after, self.cd_available = cd_ready_after, cd_available
+        self.cd_cmdline = cd_cmdline
         fixture = self
 
         class Gap:
@@ -278,9 +354,17 @@ class CdFixture(Fixture):
         if method == "GET" and path.endswith("/content"):
             return 200, [{"volid": "local:iso/alpine-virt.iso"}]
         if method == "GET" and path.endswith("/config"):
-            return 200, {"scsi0": "disks:vm-1967-disk-0"}
+            config = dict(self.config)
+            if "boot" in config:
+                config.update(self.readback_change)
+            return 200, config
         if method == "PUT" and path.endswith("/config"):
-            return (200, None) if client.user.startswith("root@") else (403, "permission denied")
+            if not client.user.startswith("root@"):
+                return 403, "permission denied"
+            for key in params.get("delete", "").split(","):
+                self.config.pop(key, None)
+            self.config.update({key: value for key, value in params.items() if key != "delete"})
+            return 200, None
         if method == "POST" and path.endswith("/termproxy"):
             if "VM.Console" not in self.rights:
                 return 403, "permission denied"
@@ -294,6 +378,9 @@ class CdFixture(Fixture):
             if "VM.PowerMgmt" not in self.rights:
                 return "403 permission denied"
             self.state = "running"
+            self.console.firmware = Firmware(self.config, self.cd_ready_after,
+                                              self.cd_available, self.cd_cmdline)
+            self.console.firmware.attempt()
             return "OK"
         if path.endswith("/status/stop"):
             self.state = "stopped"
@@ -429,6 +516,112 @@ class ConsoleAndStateTests(unittest.TestCase):
     def test_fragmented_frames_and_fast_login(self):
         fixture = CdFixture(login_delay=1, command_delay=1, fragment=True)
         self.assert_passed(fixture.run("boot_an_already_attached_cd"))
+
+    def test_temporarily_unreadable_cd_cannot_fall_back_to_the_attached_disk(self):
+        for failures in (1, 3, 12):
+            with self.subTest(unreadable_attempts=failures):
+                fixture = CdFixture(cd_ready_after=failures)
+                self.assert_passed(fixture.run("boot_an_already_attached_cd"))
+                firmware = fixture.console.firmware
+                self.assertEqual(firmware.selected, "ide2")
+                self.assertEqual(firmware.root_type, "tmpfs")
+                self.assertEqual(firmware.attempts, failures + 1)
+                self.assertEqual(fixture.config["scsi0"], "disks:vm-1967-disk-0")
+                self.assertEqual(fixture.console.inputs.count("root\n"), 1)
+                self.assertEqual(len(fixture.console.inputs), 2)
+                self.assertNotIn("Password:", fixture.output)
+                self.assertIn("ISO_ROOT=tmpfs", fixture.output)
+                self.assertIn("G07_DONE_", fixture.output)
+
+    def test_independent_firmware_model_reproduces_disk_fallback_and_label_root(self):
+        config = {"boot": "order=ide2;scsi0", "scsi0": "disks:vm-1967-disk-0",
+                  "ide2": "local:iso/alpine-virt.iso,media=cdrom"}
+        firmware = Firmware(config, cd_ready_after=1)
+        self.assertTrue(firmware.attempt())
+        self.assertEqual(firmware.selected, "scsi0")
+        self.assertIn("root=LABEL=/", firmware.cmdline)
+        self.assertEqual(firmware.root_type, "ext4")
+        # Booting the disk does not spontaneously switch to the CD when it later becomes ready.
+        self.assertTrue(firmware.attempt())
+        self.assertEqual((firmware.selected, firmware.attempts), ("scsi0", 1))
+        only_cd = Firmware({**config, "boot": "order=ide2"}, cd_ready_after=1)
+        self.assertFalse(only_cd.attempt())
+        self.assertTrue(only_cd.attempt())
+        self.assertEqual((only_cd.selected, only_cd.root_type), ("ide2", "tmpfs"))
+
+    def test_permanently_unbootable_cd_times_out_without_disk_login(self):
+        fixture = CdFixture(cd_available=False).run("boot_an_already_attached_cd")
+        self.assertIsInstance(fixture.error, AssertionError)
+        self.assertIn("attached-CD live boot failed", str(fixture.error))
+        self.assertIn("within 300 seconds", str(fixture.error))
+        self.assertIsNone(fixture.console.firmware.selected)
+        self.assertGreater(fixture.console.firmware.attempts, 1)
+        self.assertEqual(fixture.console.inputs, [])
+        self.assertNotIn("Password:", fixture.output)
+        self.assertNotIn("root:x:0:0", fixture.output)
+        self.assertTrue(fixture.cleaned)
+        self.assertEqual(fixture.console.closed, 1)
+
+    def test_cd_with_an_explicit_disk_root_is_not_treated_as_a_live_ram_system(self):
+        fixture = CdFixture(cd_cmdline="root=LABEL=/ modules=ext4")
+        fixture.run("boot_an_already_attached_cd")
+        self.assertIsInstance(fixture.error, AssertionError)
+        self.assertIn("attached-CD live boot failed", str(fixture.error))
+        self.assertEqual(fixture.console.firmware.selected, "ide2")
+        self.assertEqual(fixture.console.root_type, "ext4")
+        self.assertIn("root=LABEL=/", fixture.output)
+        self.assertIn("Password:", fixture.output)
+        self.assertEqual(fixture.console.inputs, ["root\n"])
+        self.assertTrue(fixture.cleaned)
+
+    def test_passwordless_disk_root_still_fails_the_existing_ram_root_assertion(self):
+        fixture = CdFixture(cd_cmdline="root=LABEL=/ modules=ext4", disk_password=False)
+        fixture.run("boot_an_already_attached_cd")
+        self.assertIsNone(fixture.error, fixture.output)
+        self.assertEqual(fixture.wrong,
+                         [("attached CD: all rights: live system has a RAM root", False, True)])
+        self.assertIn("ISO_ROOT=ext4", fixture.output)
+        self.assertIn("G07_DONE_", fixture.output)
+        self.assertTrue(fixture.cleaned)
+
+    def test_unknown_requested_root_does_not_silently_become_ram_root(self):
+        fixture = CdFixture(cd_cmdline="root=LABEL=missing modules=ext4")
+        fixture.run("boot_an_already_attached_cd")
+        self.assertIsInstance(fixture.error, AssertionError)
+        self.assertIsNone(fixture.console.firmware.root_type)
+        self.assertIn("Waiting for requested root filesystem", fixture.output)
+        self.assertEqual(fixture.console.inputs, [])
+        self.assertTrue(fixture.cleaned)
+
+    def test_prepared_cd_order_medium_firmware_and_data_disk_are_checked(self):
+        for change, diagnostic in (
+                ({"boot": "order=ide2;scsi0"}, "allows disk fallback"),
+                ({"ide2": "local:iso/other.iso,media=cdrom"}, "medium changed"),
+                ({"ide2": "local:iso/alpine-virt.iso"}, "medium changed"),
+                ({"bios": "ovmf"}, "SeaBIOS strict boot"),
+                ({"scsi0": "disks:vm-999-disk-0"}, "data disk changed")):
+            with self.subTest(change=change):
+                fixture = CdFixture(readback_change=change)
+                fixture.run("boot_an_already_attached_cd")
+                self.assertIsInstance(fixture.error, AssertionError)
+                self.assertIn(diagnostic, str(fixture.error))
+                self.assertFalse(any(path.endswith("/status/start")
+                                     for _, _, path, _ in fixture.calls))
+                self.assertTrue(fixture.cleaned)
+                self.assertEqual(fixture.console.closed, 0)
+
+    def test_original_actor_rights_negatives_and_cd_ram_disk_evidence_are_preserved(self):
+        fixture = CdFixture().run("boot_an_already_attached_cd")
+        self.assert_passed(fixture)
+        self.assertEqual(len(fixture.results), 11)
+        labels = {label for label, _, _ in fixture.results}
+        self.assertIn("attached CD: without VM.PowerMgmt: start refused", labels)
+        self.assertIn("attached CD: without VM.Console: console refused", labels)
+        self.assertEqual(sum(label.endswith("cannot replace medium") for label in labels), 3)
+        self.assertIn("attached CD: all rights: CD system is running", labels)
+        self.assertIn("attached CD: all rights: live system has a RAM root", labels)
+        self.assertIn("attached CD: all rights: reads its own fixture disk", labels)
+        self.assertEqual(fixture.config["boot"], "order=ide2")
 
     def test_boot_countdown_finishes_before_any_guest_input(self):
         fixture = CdFixture(boot_countdown=8).run("boot_an_already_attached_cd")

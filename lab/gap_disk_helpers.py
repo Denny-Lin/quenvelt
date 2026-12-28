@@ -46,7 +46,7 @@ def _data_disk_command(serial, finished):
         "pair=$(cat \"$chosen/dev\") || exit 78; "
         "mknod \"$d\" b \"${pair%:*}\" \"${pair#*:}\" || exit 78; fi; "
         "test -b \"$d\" || exit 78; "
-        "dd if=\"$d\" bs=4096 skip=256 count=1 | tr -cd '[:print:]'; printf '\\n'; "
+        "dd if=\"$d\" bs=4096 skip=256 count=1 | tr -d '\\000'; printf '\\n'; "
         "); rc=$?; "
         f"printf '\\n%s%s:%s\\n' 'G03_DONE_' '{finished}' \"$rc\"\r"
     )
