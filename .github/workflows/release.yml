@@ -1,0 +1,64 @@
+# Uploads a new version to PyPI, only for a tag like v0.1.0. Neither a failed test nor a failed
+# upload sends a mail, so look at the run. A failed test prevents the upload.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    continue-on-error: true
+    outputs:
+      ready: ${{ steps.check.outputs.ready }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.9"
+      - run: python -m unittest
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.x"
+      - run: python -m unittest
+      - run: python -m pip install build twine
+      - run: python -m build
+      - run: python -m twine check --strict dist/*
+      - name: Install the package and run it
+        run: |
+          python -m pip install dist/*.whl
+          cd "$RUNNER_TEMP"
+          quenvelt --help
+      - name: Check that the tag is the version
+        run: test "v$(python -c 'import importlib.metadata as m; print(m.version("quenvelt"))')" = "$GITHUB_REF_NAME"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+      - id: check
+        run: echo "ready=yes" >> "$GITHUB_OUTPUT"
+
+  publish:
+    if: needs.build.outputs.ready == 'yes'
+    needs: build
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    environment:
+      name: pypi
+      url: https://pypi.org/p/quenvelt
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@v1.14.3

@@ -9,19 +9,18 @@ one account and works out whether it can:
 - take over virtual machines and containers: get in as root or administrator, or open a copy
 - delete backups, including protected ones
 
-> **Work in progress.** It does not find everything yet (see the
+> **First version.** It does not find everything yet (see the
 > [known gaps](https://github.com/Denny-Lin/quenvelt/issues/1), help is welcome), so a `no` does not
-> prove that an account is harmless. The tests on real servers are not finished. Use it only on
-> systems that you own or are allowed to test.
+> prove that an account is harmless. Use it only on systems that you own or are allowed to test.
 
 ## Features
 
-- Covers every guest that the account can see, that its permissions name, or that has a backup it
+- Covers every guest that the account can see or that its permissions name, or that has a backup it
   can see or a disk it can open
-- Explains each way: what to do, which privileges it needs and what else has to be true
+- Explains the ways it finds: what to do, the main privileges and what else has to be true
 - Follows several steps, such as joining a group first
 - Only reads: apart from the login, it sends nothing but GET requests
-- Knows which rules changed between versions, also within 8 and within 9
+- Knows which rules changed between versions until December 2026, also within 8 and within 9
 - One Python file without dependencies, and JSON output
 
 ## Example
@@ -30,7 +29,7 @@ A helpdesk account with two built-in roles, `PVEVMUser` on all guests and `PVEDa
 storages:
 
 ```
-$ python3 quenvelt.py 10.0.0.5 -u support@pve -k
+$ quenvelt 10.0.0.5 -u support@pve -k
 Password of support@pve:
 support@pve on 10.0.0.5 (Proxmox VE 9.3.1)
 
@@ -58,33 +57,33 @@ Backups it can delete: 4 of 5, and maybe 1 more
 ```
 
 This is part of what it printed on a test node with five guests. `100 files` is guest 100 with the
-name `files`, and `nightly` is a storage. See
-[all of it](https://github.com/Denny-Lin/quenvelt/blob/main/docs/usage.md#example).
+name `files`, and `nightly` is a storage. The fourth guest, 101, is left out here: all its ways have
+a condition in brackets. See [all of it](https://github.com/Denny-Lin/quenvelt/blob/main/docs/usage.md#example).
 
 ## Installation
 
 You need Python 3.9 or later.
 
 ```
-git clone https://github.com/Denny-Lin/quenvelt.git
-cd quenvelt
-python3 quenvelt.py --help
+pipx install quenvelt
+quenvelt --help
 ```
 
-To get the command `quenvelt`, run `pipx install .` in this folder.
+Or download the single file [quenvelt.py](https://raw.githubusercontent.com/Denny-Lin/quenvelt/main/quenvelt.py)
+and write `python3 quenvelt.py` instead of `quenvelt`.
 
 ## Usage
 
 With an account (it asks for the password):
 
 ```
-python3 quenvelt.py 10.0.0.5 -u bob@pve
+quenvelt 10.0.0.5 -u bob@pve
 ```
 
 With an API token (it asks for the secret):
 
 ```
-python3 quenvelt.py 10.0.0.5 -u 'bob@pve!backup'
+quenvelt 10.0.0.5 -u 'bob@pve!backup'
 ```
 
 If your computer does not trust the certificate of the node, `quenvelt` stops and shows its
@@ -99,7 +98,7 @@ this value. Use `-k`, which accepts any certificate, only in a test network.
 ## Contributing
 
 Bug reports, results from other Proxmox VE versions and pull requests are welcome, see
-[CONTRIBUTING.md](https://github.com/Denny-Lin/quenvelt/blob/main/CONTRIBUTING.md). Contributors agree to a
+[CONTRIBUTING.md](https://github.com/Denny-Lin/quenvelt/blob/main/CONTRIBUTING.md). Contributors have to agree to a
 [license agreement](https://github.com/Denny-Lin/quenvelt/blob/main/CLA.md) before their first pull request can be merged.
 
 ## License

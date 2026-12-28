@@ -6,7 +6,7 @@ there. On `/pool` or on one pool, it is also true for the guests and storages in
 networks since libpve-access-control 9.2.0.
 
 Most ways need more than the tables say, such as `VM.PowerMgmt` for a restart, space for a copy, or
-`SDN.Use` for a network. The answer has the full list for every way.
+`SDN.Use` for a network. The answer lists these too, with few exceptions.
 
 Where a version matters, `qemu-server` is the package for virtual machines and `pve-container` the
 one for containers. If a row names both, only the one for this kind of guest counts.
@@ -174,7 +174,7 @@ a group that holds that user back, and then log in. Each group deletion still ne
 ## Tested with
 
 Many of the ways in the tables were carried out on test nodes with Proxmox VE 8.4.21 and 9.3.1, but
-not all of them. The current version has not been tested completely on real servers yet.
+not all of them. Version 0.1.0 passed these tests on both.
 
 These parts have only been tested without a server, and follow the source code of Proxmox VE: a
 cluster, a clone to another node, disks on Ceph, and networks of a zone that nobody has applied yet.
@@ -198,7 +198,9 @@ there.
 - What it cannot see. Without `Pool.Audit`, an account does not see every pool. Without `Sys.Audit`
   on `/access`, it does not see who has which permission. Perhaps it does not see every `NoAccess`,
   the role that takes rights away. After a change of groups or roles, perhaps it sees more guests
-  and storages than now. The answer has a condition or a note where this matters.
+  and storages than now. The answer has a condition or a note where this matters. One can be
+  missing after several steps, if a token does not see that its user is in a group which has fewer
+  rights on a guest.
 - Whether a name such as `vmbr0` is an ordinary bridge, or a network in a zone that the account
   cannot list. `quenvelt` usually takes it for the bridge if the node lists one. Otherwise, the way
   has a condition.
@@ -210,6 +212,6 @@ there.
 - Snapshots on ZFS that another program made, such as sanoid. The server does not list them, but a
   newer one can prevent going back to a snapshot that the server lists.
 
-It does not list every way. If one way is certain, it may leave out others. If there are several
-ways to copy a guest, it usually names only the best one. So run it again after you take away a
-privilege.
+It does not list every way. If it finds one way, it may leave out others, such as one that only
+reads. If there are several ways to copy a guest, it usually names only the best one. So run it
+again after you take away a privilege.

@@ -8,7 +8,7 @@ A helpdesk account with two built-in roles, `PVEVMUser` on all guests and `PVEDa
 storages:
 
 ```
-$ python3 quenvelt.py 10.0.0.5 -u support@pve -k
+$ quenvelt 10.0.0.5 -u support@pve -k
 Password of support@pve:
 support@pve on 10.0.0.5 (Proxmox VE 9.3.1)
 
