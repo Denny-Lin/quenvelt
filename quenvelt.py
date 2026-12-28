@@ -90,6 +90,10 @@ CARD_WITHOUT_BRIDGE = {
 }
 NO_TEMPLATE_AGAIN = Rule("qemu-server", "9.2.25", (10,))
 NO_TAR_FILES = Rule("qemu-server", "9.2.25", (10,))  # old backups of virtual machines
+PROTECTED_DISKS_STAY = {
+    "qemu": Rule("qemu-server", "9.2.14", (9, 2, 29)),
+    "lxc": Rule("pve-container", "6.1.16", (9, 2, 31)),
+}
 NO_NEW_DISKS = {"iscsi", "iscsidirect", "nvmeof"}  # storages that only have those of their server
 # Storages where the disk of a template can still be written to. For containers, Proxmox mounts it
 # read-only everywhere, except the folders of ZFS.
@@ -6191,6 +6195,179 @@ class Guests:
         rights = [need for need in rights if need not in placed]
         return [*more, *([f"{', '.join(rights)} on {machine.name}"] if rights else [])]
 
+    def rename_disk(self, disk):
+        """Whether this storage can give this volume another owner, and what remains unknown."""
+        storage = self.storages.get(disk.volume.partition(":")[0], {})
+        kind = storage.get("type")
+        if is_base(disk.volume) or kind in NO_NEW_DISKS | {"pbs", "esxi", "cephfs", "zfs"}:
+            return False, None
+        folder = FOLDER.search(disk.volume)
+        files = {"dir", "nfs", "cifs", "btrfs"}
+        if folder and kind in files | {"lvm", "lvmthin", "rbd"}:
+            return False, None
+        if kind in files:
+            if not re.search(r"\.(raw|qcow2|vmdk)$", disk.volume):
+                return False, None
+        elif kind not in {"lvm", "lvmthin", "zfspool", "rbd"}:
+            return True, "if the storage supports reassigning this volume"
+        chain = kind in files | {"lvm"} and disk.volume.endswith(".qcow2")
+        return True, "if the volume has no external snapshot chain" if chain else None
+
+    def reassign_references(self, guest, disk, config):
+        """Reject known references, retaining a condition for unread snapshots or path aliases."""
+        kind, node, number = guest["type"], guest["node"], guest["vmid"]
+        key = "reassign-snapshots", node, number
+        if key not in self.made:
+            path = f"/{kind}/{number}/snapshot"
+            try:
+                listed = self.nodes.get(node, path)
+                listed = [entry for entry in listed if entry.get("name") != "current"]
+            except (Refused, NoAnswer):
+                self.made[key] = [], True
+            else:
+                saved = list(self.saved_in_snapshots(guest)) if listed else []
+                self.made[key] = saved, len(saved) < len(listed)
+        saved, unread = self.made[key]
+        unread = unread or any(settings is None for _, settings, _ in saved)
+        settings = [s for _, s, _ in saved if s is not None]
+        # QEMU checks other current drive slots too; LXC checks snapshots only.
+        if kind == "qemu":
+            settings.insert(0, {name: value for name, value in config.items() if name != disk.name})
+        alias = False
+        for setting in settings:
+            for name, value in setting.items():
+                slots = rf"{DRIVE}|efidisk0|tpmstate0" if kind == "qemu" else r"rootfs|mp\d+"
+                if not re.fullmatch(slots, name) or is_cd(value):
+                    continue
+                volume = file_of(value) if kind == "qemu" else volume_in(value)
+                if volume == disk.volume:
+                    return False, None
+                # The API resolves absolute paths and storage aliases, which this account
+                # may not read. Different names do not prove different backing files.
+                if kind == "qemu" and volume:
+                    alias |= volume.startswith("/") or volume.partition(":")[0] != disk.volume.partition(":")[0]
+        only = "if no unread snapshot refers to this volume" if unread else None
+        if alias:
+            only = also(only, "if no other disk or snapshot refers to the same file through another path")
+        return True, only
+
+    def reassigned_disk(self, guest, disk, config, machine, owners):
+        """Read a volume by moving it to an existing guest, removing it from its source.
+
+        This is not a copy or control of the source. Moving it back, restoring boot settings,
+        and getting the original guest to run again require a separate sequence of checks.
+        """
+        if (not guest["visible"] or guest.get("template") or guest.get("status") == "deleted"
+                or config is None or volume_in(config.get(disk.name)) != disk.volume):
+            return
+        source_right = held(guest["mine"], "VM.Config.Disk")
+        if not source_right or disk.kind != machine.kind or disk.node != machine.node:
+            return
+        if disk.kind == "lxc" and disk.name == "rootfs":
+            return
+        number = getattr(machine, "number", None)
+        if number is None:
+            named = re.fullmatch(r"guest (\d+)", machine.name)
+            number = int(named[1]) if named else None
+        if number == int(guest["vmid"]):
+            return
+        target, target_config = next(((other, saved) for other, saved, _ in self.guests
+                                      if int(other["vmid"]) == number), (None, None))
+        if (not target or not target["visible"] or target.get("template")
+                or target.get("status") == "deleted" or machine.changed):
+            return
+        if not held(machine.mine, "VM.Config.Disk") or target["node"] != disk.node:
+            return
+        if self.broken([disk.volume], disk.node) or not self.takes(machine.kind, disk):
+            return
+        storage_name = disk.volume.partition(":")[0]
+        space = held(self.rights.ask(f"/storage/{storage_name}"),
+                     "Datastore.AllocateSpace", f"/storage/{storage_name}")
+        if not space:
+            return
+        renames, only = self.rename_disk(disk)
+        if not renames:
+            return
+        version, before, extra, target_extra = self.release(disk.node), "", [], []
+        rule = PROTECTED_DISKS_STAY[disk.kind]
+        if is_on(config.get("protection")):
+            if held(guest["mine"], "VM.Config.Options"):
+                before += "remove its protection, "
+                extra.append(held(guest["mine"], "VM.Config.Options"))
+            elif version.has(rule):
+                return
+            else:
+                only = also(only, version.before(rule))
+        if disk.kind == "lxc":
+            # Older endpoints check this only after rename, when attaching the volume.
+            if target_config is None:
+                only = also(only, f"if {machine.name} is not protected")
+            elif is_on(target_config.get("protection")):
+                if not held(machine.mine, "VM.Config.Options"):
+                    return
+                before += f"remove the protection of {machine.name}, "
+                target_extra.append(held(machine.mine, "VM.Config.Options"))
+        if guest.get("status") != "stopped" and not disk.idle:
+            power = held(guest["mine"], "VM.PowerMgmt")
+            if power:
+                before += "stop it, "
+                extra.append(power)
+                later = self.later(guest, config)
+                if self.unread(guest) or volume_in((later or {}).get(disk.name)) != disk.volume:
+                    only = also(only, "if the same volume is still in this disk slot after stopping it")
+            else:
+                only = also(only, "once somebody stops it with this volume still in its disk slot")
+        refs, known = self.reassign_references(guest, disk, config)
+        if not refs:
+            return
+        source_lock = lock_of({**guest, "lock": config.get("lock", guest.get("lock"))})
+        target_lock = (target_config or {}).get("lock", target.get("lock"))
+        target_lock = f"once {machine.name} is not locked any more ({target_lock})" if target_lock else None
+        only = also(only, known, source_lock, target_lock)
+        storage_kind = self.storages.get(storage_name, {}).get("type")
+        if str(number) in (self.replicated or ()) and storage_kind != "zfspool":
+            if storage_kind in {"dir", "nfs", "cifs", "btrfs", "lvm", "lvmthin", "rbd"}:
+                return
+            only = also(only, "if the storage supports replication of this volume")
+        if self.replicated is None and storage_kind != "zfspool":
+            only = also(only, f"if {machine.name} is not replicated")
+        source_name = re.match(r"[a-z]+", disk.name)[0]
+        bus = "mp" if disk.kind == "lxc" else "scsi" if disk.idle else source_name
+        limit = {"mp": 256, "scsi": 31, "virtio": 16, "sata": 6, "ide": 4}.get(bus)
+        if not limit:
+            return
+        slot = next((f"{bus}{i}" for i in range(limit)
+                     if target_config is None or f"{bus}{i}" not in target_config), None)
+        if slot is None:
+            return
+        if target_config is None:
+            only = also(only, f"if {machine.name} has a free {bus} slot")
+        able, mapped, whose = self.owns(machine, guest, disk)
+        if not able:
+            return
+        attach = ""
+        if disk.kind == "lxc":
+            # Moving to unused drops the old mount options. Then attach the volume, now
+            # owned by the destination, with its own mount path and file-owner mapping.
+            unused = next((f"unused{i}" for i in range(256)
+                           if target_config is None or f"unused{i}" not in target_config), None)
+            if unused is None:
+                return
+            attach = f" as {unused}, attach it there as {slot} at a free mount path"
+        else:
+            attach = f" as {slot}"
+        plugged, asks, until, snapshots = machine.plug
+        if snapshots:
+            only = also(only, "if its disk attachment survives the way into the destination")
+        if disk.kind == "qemu" and bus in {"ide", "sata"} and target.get("status") != "stopped":
+            only = also(only, f"once {machine.name} sees the newly assigned disk")
+        how = (f"{before}reassign its disk {disk.name} to {machine.name}{attach}{mapped}{plugged} "
+               "and open it there, removing the disk from this guest")
+        yield way(how, source_right, *extra, space,
+                  *self.through(machine, *target_extra, *asks), reads=True,
+                  only=also(only, whose, machine.only, until,
+                            ENCRYPTED if disk.kind == "qemu" else None))
+
     def disk_ways(self, guest, disks, machines, config, owners):
         """Open the disks of a guest in another one that it controls, or start them as a new one.
 
@@ -6257,6 +6434,7 @@ class Guests:
 
             def opened_in(machine):
                 """The ways to open the disk in this guest."""
+                yield from self.reassigned_disk(guest, disk, config, machine, owners)
                 able, mapped, whose = self.owns(machine, guest, disk)
                 plugged, asks, until, saved = machine.plug
                 new = {"scsi0": disk.volume}
