@@ -2057,7 +2057,8 @@ def terraform_itself(title, name, secret):
 
 def terraform_guide():
     """The role from the documentation of the Terraform provider, set up with the commands there."""
-    names = TERRAFORM.replace("Pool.Allocate ", "Pool.Allocate Pool.Audit ") if NINE else TERRAFORM
+    # The list for version 8 has no Pool.Audit, but the provider refuses to work without it.
+    names = TERRAFORM.replace("Pool.Allocate ", "Pool.Allocate Pool.Audit ")
     node("pveum user delete terraform-prov@pve; pveum role delete TerraformProv", check=False)
     node(f'pveum role add TerraformProv -privs "{names}"')
     node("pveum user add terraform-prov@pve --password terraform-prov-password")
@@ -2065,8 +2066,8 @@ def terraform_guide():
     t = token("terraform-prov@pve", "mytoken", 0)
     same("guide: full control", full(look(*t)), [OWN_ROLE])
     terraform_itself("terraform before", *t)
-    # Without its rights on /access it can no longer change its role.
-    node("pveum aclmod /access -user terraform-prov@pve -role NoAccess")
+    # With this it can no longer change its role. The provider still has to see its user there, so NoAccess is too little.
+    node("pveum aclmod /access -user terraform-prov@pve -role PVEAuditor")
     r, c = look(*t), Client(*t)
     # Version 8 still needs VM.Monitor in the role, which is another way.
     left = [] if NINE else ["run commands as root on node pve with the monitor of guest 100"]
