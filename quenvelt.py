@@ -6060,8 +6060,9 @@ class Guests:
                 only = f"once guest {number} can fully restart without losing this way in"
             # The current CD is still required for this way in, even if a pending eject
             # removes it. Disk rights alone do not allow withdrawing a CD change.
-            media = {key: value for key, value in config.items()
-                     if re.fullmatch(DRIVE, key) and is_cd(value)} if ATTACHED_CD in step["how"] else {}
+            media = ({key: value for key, value in config.items()
+                      if re.fullmatch(DRIVE, key) and is_cd(value)}
+                     if ATTACHED_CD in step["how"] else {})
             only = also(only, self.without_disks(stopped, later),
                         self.without_files(stopped, later), self.without_files(stopped, media),
                         self.taken(later, guest["node"], f"guest {number}")) or None
@@ -6309,10 +6310,12 @@ class Guests:
                 # The API resolves absolute paths and storage aliases, which this account
                 # may not read. Different names do not prove different backing files.
                 if kind == "qemu" and volume:
-                    alias |= volume.startswith("/") or volume.partition(":")[0] != disk.volume.partition(":")[0]
+                    alias |= (volume.startswith("/")
+                              or volume.partition(":")[0] != disk.volume.partition(":")[0])
         only = "if no unread snapshot refers to this volume" if unread else None
         if alias:
-            only = also(only, "if no other disk or snapshot refers to the same file through another path")
+            only = also(only, "if no other disk or snapshot refers to the same file "
+                        "through another path")
         return True, only
 
     def reassigned_disk(self, guest, disk, config, machine, owners):
@@ -6378,7 +6381,8 @@ class Guests:
                 extra.append(power)
                 later = self.later(guest, config)
                 if self.unread(guest) or volume_in((later or {}).get(disk.name)) != disk.volume:
-                    only = also(only, "if the same volume is still in this disk slot after stopping it")
+                    only = also(only, "if the same volume is still in this disk slot "
+                                "after stopping it")
             else:
                 only = also(only, "once somebody stops it with this volume still in its disk slot")
         refs, known = self.reassign_references(guest, disk, config)
@@ -6386,7 +6390,8 @@ class Guests:
             return
         source_lock = lock_of({**guest, "lock": config.get("lock", guest.get("lock"))})
         target_lock = (target_config or {}).get("lock", target.get("lock"))
-        target_lock = f"once {machine.name} is not locked any more ({target_lock})" if target_lock else None
+        target_lock = (f"once {machine.name} is not locked any more ({target_lock})"
+                       if target_lock else None)
         only = also(only, known, source_lock, target_lock)
         storage_kind = self.storages.get(storage_name, {}).get("type")
         if str(number) in (self.replicated or ()) and storage_kind != "zfspool":

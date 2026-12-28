@@ -12236,17 +12236,21 @@ class Changes(unittest.TestCase):
 
         def look(version="9.3.1", state="on", group=False, realm="corp", right=manages):
             name = f"ann@{realm}"
-            account = {"userid": name, "enable": state != "off", "expire": 1 if state == "expired" else 0}
+            account = {"userid": name, "enable": state != "off",
+                       "expire": 1 if state == "expired" else 0}
             if group:
                 account["groups"] = "ops"
-            acl = [entry("ops" if group else name, "Administrator"), sees, *([right] if right else [])]
-            fake = self.cluster(*acl, who=(), roles=roles, groups={"ops": {name}} if group else {}, **{
+            acl = [entry("ops" if group else name, "Administrator"), sees,
+                   *([right] if right else [])]
+            fake = self.cluster(*acl, who=(), roles=roles,
+                                groups={"ops": {name}} if group else {}, **{
                 "/version": {"version": version}, "/access/domains": domains,
                 "/access/users": [{"userid": "bob@pve"}, *([] if state == "gone" else [account])],
                 "/access/tfa": [{"userid": name, "entries": [{"id": "x"}]}]})
             return fake.examine()["full_control"]
 
-        for version, state, group in itertools.product(("8.4.1", "9.3.1"), ("on", "gone"), (False, True)):
+        for version, state, group in itertools.product(
+                ("8.4.1", "9.3.1"), ("on", "gone"), (False, True)):
             # A group member is still known when its account is not listed, so leave that case to
             # the tests for incomplete user lists; a known missing account uses its own ACL here.
             if group and state == "gone":
@@ -12254,7 +12258,8 @@ class Changes(unittest.TestCase):
             with self.subTest(version=version, state=state, group=group):
                 ways = look(version, state, group)
                 self.assertTrue(ways)
-                self.assertTrue(all("add the realm corp with an OpenID provider" in w["how"] for w in ways))
+                self.assertTrue(all("add the realm corp with an OpenID provider" in w["how"]
+                                    for w in ways))
                 self.assertTrue(all("only" not in w for w in ways))
                 self.assertEqual("let it create ann@corp again" in ways[0]["how"], state == "gone")
         for state in ("off", "expired"):
