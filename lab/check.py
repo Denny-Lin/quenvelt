@@ -1643,7 +1643,8 @@ def other_cd():
     same("other CD: reads the disk of the guest", "root:x:0:0" in shown, True)
     me = user("seat2", ("/vms/101", "Seat"))
     r, c = look(*me), Client(*me)
-    same("other CD without a CD: no claim", ways(r, 101), [MENU])
+    # It cannot put in another one, but the one that is still in there starts a system too.
+    same("other CD without a CD: only the one in it", ways(r, 101), [MENU, "start it from an attached CD and open its disk"])
     same("other CD without a CD: refused", c("PUT", base + "/config", ide2="local:iso/alpine-virt.iso,media=cdrom")[0], 403)
     node("qm stop 101; qm set 101 --delete ide2")
 
