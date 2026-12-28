@@ -30,7 +30,9 @@ The account can also create a virtual machine from another guest's disk, or a co
 If it can get into this new guest and change its disks, it can use it to open other disks.
 With the folder mapping rights above, it can also share a folder of the node with this new guest.
 The answer names the new guest separately. It checks the rights and memory settings that this
-new guest needs.
+new guest needs. A fixed destination keeps its own guest number when opening another disk.
+If that disk belongs to this number, the storage ownership check takes no storage audit right.
+Other destinations are kept as candidates even if they have the same privileges.
 
 Before moving a guest into a pool, the account may be able to prepare its folder and memory
 settings with its current rights. After the move, the new pool may give it the remaining rights.

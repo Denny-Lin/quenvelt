@@ -221,11 +221,12 @@ Source = collections.namedtuple(
 Place = collections.namedtuple("Place", "words name rights needs known stop during")
 # A guest that opens the disks of others: the privileges on it, what else it takes to get in, a
 # condition, for a container see users_of, all privileges on it, the settings if it is a new guest
-# or if the way into it changed them, if it did so, see plug, and this way.
+# or if the way into it changed them, if it did so, see plug, and this way. number keeps
+# its fixed destination separate from the source named in the description.
 Machine = collections.namedtuple(
     "Machine",
-    "name kind node rights more only users mine config changed plug how after placed",
-    defaults=[False, ("", (), None, False), "", None, {}],
+    "name kind node rights more only users mine config changed plug how after placed number",
+    defaults=[False, ("", (), None, False), "", None, {}, None],
 )
 DISKS_OF = {"lxc": ("rootdir", "ct-vol"), "qemu": ("images", "vm-vol")}  # see storages_for
 UNSURE_NODES = 9  # it looks if one of them is enough if no more of them hide their version
@@ -3286,12 +3287,19 @@ def without_repeats(places):
     return list(found.values())
 
 
+def place_number(place):
+    """The fixed number of a destination, if it has one."""
+    found = re.fullmatch(r"the new guest (\d+)", place.name)
+    return int(found[1]) if found else None
+
+
 def firsts(machines):
     """The first one of each kind on each node, as the others there are no better.
 
     One that takes a new snapshot does not work with every disk, so that others stay too.
+    A fixed guest number can own volumes that another one cannot attach.
     """
-    kinds = {(m.kind, m.node, m.users, m.plug[3]): m for m in reversed(machines)}
+    kinds = {(m.kind, m.node, m.users, m.plug[3], m.number): m for m in reversed(machines)}
     return list(kinds.values())[::-1]
 
 
@@ -3443,10 +3451,10 @@ class Guests:
             number, mine = path[len("/vms/") :], self.rights.ask(path)
             if not re.fullmatch(r"/vms/\d+", path) or number in listed:
                 continue
-            if held(mine, "VM.Allocate") and not mine <= others and frozenset(mine) not in found:
+            if held(mine, "VM.Allocate") and not mine <= others:
                 if not self.refusal(number):
                     name = f"the new guest {number}"
-                    found[frozenset(mine)] = Place(
+                    found[number] = Place(
                         f"as {name}", name, mine, ["VM.Allocate"], None, False, mine
                     )
         return list(found.values())
@@ -3454,8 +3462,7 @@ class Guests:
     def seconds(self, place, places):
         """Destinations for a clone, distinct from a restored template's fixed number.
 
-        free_numbers coalesces equal ACLs. A second free number with the same ACL must
-        still be considered here, since the template occupies the first one.
+        Keep a second free number with the same ACL, since the template occupies the first one.
         """
         single = re.search(r"\bguest (\d+)$", place.name)
         found = [other for other in places if not single or other.name != place.name]
@@ -4836,6 +4843,7 @@ class Guests:
                         *(name, kind, node, [
                             *final_inside, held(destination.rights, "VM.Config.Disk")]),
                         *(source, known, users, destination.rights, kept_config),
+                        number=place_number(destination),
                     )
                 if "only" not in copies[-1] and not every:
                     return copies[-1:]
@@ -6083,7 +6091,7 @@ class Guests:
                             *(f"guest {number}", guest["type"], guest["node"], rights, more, only),
                             *(users, mine, then, "then" in step),
                             *(self.plug(guest, configs.get(number), step, mine), step["how"]),
-                            *(after, placed),
+                            *(after, placed), number=int(number),
                         )
                     )
         return sorted(machines, key=lambda one: rank({"only": also(one.only, one.plug[2])}))
@@ -6240,7 +6248,7 @@ class Guests:
                 lost = ", which first loses everything newer," if lost else ""
                 fits = self.takes(machine.kind, disk) and (not saved or saves is not False)
                 holds, hosts, sure = attached, nodes, denied
-                if machine.name == f"guest {owner}":  # the disk has its number
+                if machine.number == owner and owner is not None:  # the disk has its number
                     holds, hosts, sure = self.attach(guest, disk, to=owner)
                 if holds is not None and machine.node in hosts and fits and able:
                     # A virtual machine can also open a disk that another guest is using, but
@@ -6315,7 +6323,7 @@ class Guests:
                             )
                             machine = Machine(
                                 name, "qemu", node, inside, [*source, *more], known,
-                                None, place.rights, new,
+                                None, place.rights, new, number=place_number(place),
                             )
                         inside = [f"{', '.join(inside)} on {place.name}"] if inside else []
                         found.append(
@@ -6342,7 +6350,11 @@ class Guests:
                         itself = f"guest {guest['vmid']}"
                         if machine.name != itself and f" of {itself} " not in f"{machine.name} ":
                             found += opened_in(machine)
-        return best(ways) + best(rest)
+        chosen = best(ways) + best(rest)
+        # A less convenient destination may own another disk that no other guest can open.
+        helpers = [{**step, "spare": True} for step in ways + rest
+                   if step.get("machine") and step not in chosen]
+        return chosen + helpers
 
     def moved_disk_ways(self, guest, disks, machines, config, owners):
         """The same after it has moved the guest, or the owner of a disk, into another pool."""
@@ -6435,6 +6447,7 @@ class Guests:
                         first = Machine(
                             *(name, kind, node, inside, [*more, *source], known),
                             *(USERS if kind == "lxc" else None, place.rights, {}),
+                            number=place_number(place),
                         )
                         if kind == "qemu":
                             found.append(first)
@@ -6628,10 +6641,13 @@ class Guests:
             if self.is_free(number):  # the disks are left over
                 guest.update(status="deleted")
             entries.append((guest, [], disks))
+        disk_owners = {owner_of(disk.volume) for _, _, disks in entries for disk in disks}
+        fixed_helpers = any(place_number(place) in disk_owners for place in self.numbers)
         while True:  # a guest that it gets into with a disk can open the disks of others
             machines = self.machines(found)
             places = {
-                (one.kind, one.node, one.users, one.plug[3], not (one.only or one.plug[2]))
+                (one.kind, one.node, one.users, one.plug[3], one.number,
+                 not (one.only or one.plug[2]))
                 for one in machines
             }
             if tried is not None and places <= tried:
@@ -6643,7 +6659,7 @@ class Guests:
                     continue  # else each of two guests could be the way into the other one
                 # A copy does not help to open the disks of others.
                 inner = min(map(rank, self.stones(ways + spare, guest["mine"])), default=(4, 0))
-                if max(least, inner) > (0, 0):
+                if max(least, inner) > (0, 0) or fixed_helpers:
                     config = configs.get(guest["vmid"])
                     given = guest, disks, machines, config, owners
                     more = self.nodes.either(
@@ -6657,11 +6673,17 @@ class Guests:
                         )
                         for version in (None, "8", "9")
                     }
-                    ways += [step for step in more if rank(step) < limits[version_in(step)]]
+                    ways += [step for step in more
+                             if not step.get("spare") and rank(step) < limits[version_in(step)]]
                     spare += [
                         {**step, "spare": True}
                         for step in self.by_tools(more, guest["mine"])
                         if step not in ways and rank(step) < inner
+                    ]
+                    spare += [
+                        {**step, "spare": True} for step in more
+                        if step.get("machine") and step not in ways
+                        and {**step, "spare": True} not in spare
                     ]
         # A creation-only disk privilege may still leave no reusable guest afterwards.
         starts = {

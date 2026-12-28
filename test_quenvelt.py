@@ -9045,6 +9045,30 @@ class Disks(unittest.TestCase):
         self.assertEqual(how(found[1]["ways"]),
                          ["start a copy of its disk as a new guest and open that"])
 
+    def test_a_new_disk_guest_keeps_its_number_for_other_disks(self):
+        """A fixed destination can attach its own volumes without storage audit rights."""
+        privileges = ["VM.Allocate", "VM.Config.Disk", "VM.PowerMgmt", "VM.Console"]
+        rights = {"/vms/100": ["VM.Audit"], "/vms/101": ["VM.Audit", "VM.Clone"],
+                  "/vms/300": privileges, "/vms/301": privileges,
+                  "/storage/disks": SPACE}
+        source = {"scsi0": "private:101/vm-101-disk-0.qcow2", "ostype": "l26",
+                  "net0": "virtio=AA:BB,bridge=vmbr0"}
+        for version, owner in itertools.product(("8.4.1", "9.3.1"), (301, 400)):
+            with self.subTest(version=version, owner=owner):
+                report = self.examine(rights, version=version, config={
+                    "scsi0": f"private:{owner}/vm-{owner}-disk-0.qcow2", "ostype": "win11"}, **{
+                    "/nodes/one/qemu/101/config": source,
+                    "/cluster/nextid?300": "300", "/cluster/nextid?301": "301"})
+                found = report["guests"][0]["ways"]
+                if owner == 400:
+                    self.assertFalse(found)
+                    continue
+                self.assertEqual(len(found), 1)
+                self.assertIn("to the new guest 301 started from", found[0]["how"])
+                self.assertTrue(found[0]["reads"])
+                self.assertNotIn("Datastore.Audit", " ".join(found[0]["needs"]))
+                self.assertFalse(report["full_control"])
+
     def test_the_settings_of_the_other_guest_cannot_be_read(self):
         """It can take the disks of others all the same."""
         broken = {"/nodes/one/qemu/101/config": quenvelt.Refused(500, "broken")}
