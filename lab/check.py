@@ -2077,6 +2077,32 @@ def terraform_guide():
     node("pveum user delete terraform-prov@pve; pveum role delete TerraformProv", check=False)
 
 
+# The example in the documentation of the other provider, bpg/proxmox, which is for version 9.
+BPG = (
+    "Realm.AllocateUser, VM.PowerMgmt, VM.GuestAgent.Unrestricted, Sys.Console, Sys.Audit, Sys.AccessNetwork, "
+    "VM.Config.Cloudinit, VM.Replicate, Pool.Allocate, SDN.Audit, Realm.Allocate, SDN.Use, Mapping.Modify, "
+    "VM.Config.Memory, VM.GuestAgent.FileSystemMgmt, VM.Allocate, SDN.Allocate, VM.Console, VM.Clone, "
+    "VM.Backup, Datastore.AllocateTemplate, VM.Snapshot, VM.Config.Network, Sys.Incoming, Sys.Modify, "
+    "VM.Snapshot.Rollback, VM.Config.Disk, Datastore.Allocate, VM.Config.CPU, VM.Config.CDROM, "
+    "Group.Allocate, Datastore.Audit, VM.Migrate, VM.GuestAgent.FileWrite, Mapping.Use, "
+    "Datastore.AllocateSpace, Sys.Syslog, VM.Config.Options, Pool.Audit, User.Modify, VM.Config.HWType, "
+    "VM.Audit, Sys.PowerMgmt, VM.GuestAgent.Audit, Mapping.Audit, VM.GuestAgent.FileRead, Permissions.Modify"
+)
+
+
+def bpg_guide():
+    if not NINE:
+        return
+    node("pveum user delete terraform@pve; pveum role delete Terraform", check=False)
+    node(f'pveum user add terraform@pve; pveum role add Terraform -privs "{BPG}"; pveum aclmod / -user terraform@pve -role Terraform')
+    t = token("terraform@pve", "provider", 0)
+    r, c = look(*t), Client(*t)
+    same("bpg: full control", len(r["full_control"]), 1)
+    same("bpg: gives itself all", c("PUT", "/access/acl", path="/", users="terraform@pve", roles="Administrator")[0], 200)
+    same("bpg: is admin", admin_now(c), True)
+    node("pveum user delete terraform@pve; pveum role delete Terraform", check=False)
+
+
 def tenant():
     """As in the forum: a pool for each customer, with PVEAdmin for a group. The storages are in the pool, and others use them too."""
     node("pveum group add pj01 2>/dev/null; pvesh create /pools --poolid pj01 && pvesh set /pools --poolid pj01 --storage nightly,disks; "
@@ -5583,7 +5609,7 @@ def main():
     only, part = sys.argv[1:], os.environ.get("PART")
     cases = (missing_realm_accounts, disk_reassignment_paths, fixed_disk_helpers, disk_copy_folder_helper, settings_across_pools, split_template_destinations, creation_starts_a_container, restore_without_a_missing_cd, boot_an_already_attached_cd, complementary_guest_permissions, password_before_group_deletion,
                  withdrawn_change, back_to_a_snapshot, folder_and_memory, folder_with_a_new_guest, copy_opens_all, containers_open_disks, new_guest_opens_a_disk, monitor_keys, passing_on, groups_of_a_provider, permissions_of_the_gone, groups_that_a_token_does_not_see, example, auditor, user_manager, user_manager_seeing, helpdesk, permission_editor, roles_that_can_change, groups_that_change_their_role, groups_on_the_same_path, hotplug_switched_off,
-                 terraform, terraform_guide,
+                 terraform, terraform_guide, bpg_guide,
                  monitoring, tenant, customer_without_new_guests, backup_server, commvault, pool_and_group, vm_user, vm_admin, cloud_init_by_network, hidden_guest,
                  container_shell, backup_user, store_admin, entries_of_one, backups_of_the_same_time, pool_in_a_pool, backup_token, copier, renewer, container_cloner,
                  cloner, agent_switched_off, asleep, name_with_a_mark, other_cd, boot_menu, without_a_screen, deleted_guest, over_its_own_guest,
