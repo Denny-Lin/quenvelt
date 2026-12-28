@@ -132,6 +132,7 @@ GUEST_RIGHTS = {
 COPIES = {"VM.Allocate", "VM.Backup", "VM.Clone", "VM.Migrate"}
 LATER = "after its next restart"
 TAKE_OUT = "take out its CD"
+NO_CUSTOM = "delete its setting cicustom"
 WORKS = "once storage {} works on node {}"
 FOR_DISKS = "once storage {} is for disks of virtual machines again"
 FOR_CONTAINERS = "once storage {} is for disks of containers again"
@@ -2821,7 +2822,7 @@ def vm_ways(rights, config, cd, version, instead=None, image=None):
     )
     how = "set a new password or SSH key with cloud-init" + (f" and {again}" if again else "")
     if "user=" in str((config or {}).get("cicustom", "")):  # the node takes only this file then
-        how = f"delete its setting cicustom, {how}"
+        how = f"{NO_CUSTOM}, {how}"
     adds_drive, installed = None, CLOUDBASE if system.startswith("w") else CLOUD_INIT
     if {"VM.Config.Cloudinit", "VM.Config.CDROM"} <= rights and re.match("l|w|other", system):
         needs = ["VM.Config.Cloudinit", "VM.Config.CDROM", *power]
@@ -3111,12 +3112,28 @@ def files_of(config):
     return sorted(images), sorted(others - {None})
 
 
+def devices_of(config):
+    """The devices of the node that a guest names by their path. It does not start without them."""
+    names = r"(dev|serial|parallel)\d+"
+    paths = {parts_of(value, "path").get("path") for name, value in (config or {}).items()
+             if re.fullmatch(names, name)}
+    return sorted(path for path in paths if path and path.startswith("/dev/"))
+
+
 def of_disks(kind, config):
     """The setting of every disk of a guest, also of those for its firmware."""
     names = r"rootfs|mp\d+" if kind == "lxc" else rf"{DRIVE}|efidisk0|tpmstate0"
     for name, value in config.items():
         if re.fullmatch(names, name) and parts_of(value).get("media") != "cdrom":
             yield value
+
+
+def has_quota(config):
+    """Does a disk in a backup of this container have a quota? An unprivileged one does not start
+    with that.
+    """
+    saved = {name: value for name, value in config.items() if name not in left_out(config)}
+    return any(is_on(parts_of(value).get("quota")) for value in of_disks("lxc", saved))
 
 
 def newest_first(snapshots):
@@ -4455,6 +4472,8 @@ class Guests:
                 its = [self.next_start(guest, config)]
                 if moves or "withdraw its" in how or "with a backup" in how:
                     its.append(config)
+            if NO_CUSTOM in how:
+                its = [{**each, "cicustom": ""} for each in its if each]
             blocks = also(*(self.without_disks(guest, each, moves=moves) for each in its)) or None
             if not starts:
                 if blocks:
@@ -4471,12 +4490,13 @@ class Guests:
                 takes_out = [self.without_cd(guest, each, mine) for each in its]
                 right = next((right for right, _ in takes_out if right), None)
                 uses_cd = ATTACHED_CD in how
-                if right and not uses_cd and not OWN_SYSTEM.search(how) and files not in only:
-                    step["how"] = f"{TAKE_OUT}, {how}"
-                    step["needs"] = list(dict.fromkeys([*needs, right]))
-                    blocks = also(blocks, *(then for _, then in takes_out))
-                elif not right or uses_cd:
+                if uses_cd or not right:
                     blocks = also(blocks, files)
+                elif files not in only:
+                    if not OWN_SYSTEM.search(how):  # this way puts another one in its place
+                        step["how"] = f"{TAKE_OUT}, {how}"
+                        step["needs"] = list(dict.fromkeys([*needs, right]))
+                    blocks = also(blocks, *(then for _, then in takes_out))
             if blocks:
                 step["only"] = also(only, blocks)
 
@@ -4695,6 +4715,8 @@ class Guests:
                 users = users_of(config)
                 if restored:  # nobody but root restores the lines with users of its own
                     flag = is_on(config.get("unprivileged")) or "unprivileged=1" in asked
+                    if flag and has_quota(config):
+                        continue
                     users = USERS if flag else ()
             gone, unknown, files = self.absent(guest, config, node)
             if node == home and needed_now:  # the way has this condition already
@@ -4755,7 +4777,9 @@ class Guests:
                 if "VM.Config.Cloudinit" in inside and "user=" in custom:
                     custom = parts_of(custom).values()  # it deletes this setting
                     lacks = [file for file in lacks if file not in custom]
-                has = self.has_files(lacks, node)
+                own = devices_of(config) if node != home else ()
+                own = f"if node {node} has {' and '.join(own)}" if own else None
+                has = also(self.has_files(lacks, node), own)
                 stops = f"guest {guest['vmid']}" if replace == "itself" else place.name
                 free_too = self.taken(config, node, stops)
                 free_too = None if free_too and free_too in (only or "") else free_too
@@ -4970,6 +4994,8 @@ class Guests:
             stays = saved is not config and is_on(saved.get("unprivileged"))
             if is_on(config.get("unprivileged")) and not backups and not stays:
                 new = version.has(NEW_ONES_UNPRIVILEGED) is not False
+                if new and has_quota(saved):
+                    continue
                 how += " and unprivileged=1" * new
             if guest.get("uid") and uid_of(saved) not in (None, guest["uid"]):
                 how += " and allow-identity-mismatch=1"  # it is of another guest with this number
@@ -6110,8 +6136,13 @@ class Guests:
         """The best of the ways that stones returns. The account can have other privileges in every
         pool, so this has the best one for all that no better way gives it as well.
         """
+        def order(step):
+            """If all else is equal, a system of its own is better: it does not need this disk."""
+            own = step.get("only") == ENCRYPTED and OWN_SYSTEM.search(step["how"])
+            return rank(step), not own
+
         chosen = []
-        for step in sorted(self.stones(ways, mine), key=rank):
+        for step in sorted(self.stones(ways, mine), key=order):
             has = self.tools(step.get("after", [mine])[0])
             # One that brings other settings, such as a snapshot, is no better than one without.
             if not any(has <= others and ("then" not in one or "then" in step)
