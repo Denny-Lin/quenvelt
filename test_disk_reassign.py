@@ -189,6 +189,32 @@ class DiskReassignment(unittest.TestCase):
                                              "pending": "disks:100/vm-100-disk-2.qcow2"}]})[0]
         self.assertIn("still in this disk slot after stopping", found["only"])
 
+    def test_reset_helper_needs_a_real_start_to_see_a_pending_disk(self):
+        """A cached CD can survive reset while its missing file blocks a new process."""
+        for hotplug in (0, "disk"):
+            with self.subTest(hotplug=hotplug):
+                found = self.examine(
+                    target={"agent": 0, "ostype": "win11", "hotplug": hotplug,
+                            "ide2": "cds:iso/recovery.iso,media=cdrom"},
+                    remove=("/vms/101", quenvelt.AGENT + "Unrestricted"),
+                    add={"/vms/101": ["VM.Console", "VM.PowerMgmt"],
+                         "/storage/cds": ["Datastore.Audit"]}, answers={
+                        "/nodes/one/storage": [
+                            {"storage": "disks", "type": "dir", "content": "images,rootdir"},
+                            {"storage": "cds", "type": "dir", "content": "iso"}],
+                        "/nodes/one/storage/cds/content?iso": [],
+                        "/nodes/one/qemu/101/pending": [{
+                            "key": "ide2", "value": "cds:iso/recovery.iso,media=cdrom",
+                            "pending": "none,media=cdrom"}],
+                    })[0]
+                self.assertTrue(found["reads"])
+                if hotplug:
+                    self.assertNotIn("restart that guest", found["how"])
+                else:
+                    self.assertIn("restart that guest", found["how"])
+                    self.assertIn("recovery.iso", found["only"])
+                    self.assertIn("can fully restart", found["only"])
+
     def test_no_return_path_or_original_guest_control_is_inferred(self):
         found = self.examine(add={"/vms/100": ["VM.PowerMgmt"]})[0]
         self.assertTrue(found["reads"])

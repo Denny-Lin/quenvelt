@@ -6029,13 +6029,14 @@ class Guests:
         starts = "restart it" in step["how"] and not snapshot or not may_run(guest)
         if "then" in step:  # the server starts it in the same step
             starts = "once somebody starts it" in step.get("only", "")
-        starts_plain = ("VM.PowerMgmt" in asks or starts) and not snapshot
+        reset = "reset it" in step["how"]
+        starts_plain = ("VM.PowerMgmt" in asks or starts) and not (snapshot or reset)
         if guest["type"] == "lxc" or starts_plain:
             return "", (), None, False
         parts = re.split(r"[,;\s]+", str((config or {}).get("hotplug", 1)))
         if config is not None and {"1", "disk"} & {*parts}:
             return "", (), None, False
-        if "Permissions.Modify" in asks:  # it gives itself all others
+        if "Permissions.Modify" in asks and not reset:  # it gives itself all others
             return ", restart that guest", (), None, False
         if config is not None and "VM.Config.HWType" in mine and not {"cpu", "memory"} & {*parts}:
             return " with hotplug=disk", ["VM.Config.HWType"], None, False
@@ -6045,8 +6046,28 @@ class Guests:
         if "then" not in step:
             back, only = self.stays_open(guest, config, step["how"], after)
         first = f", withdraw the waiting change of {back} there" if back else ""
-        if "VM.PowerMgmt" in mine | after:
-            return f"{first}, restart that guest", ["VM.PowerMgmt"], only, False
+        if reset and config is not None:
+            # Reset keeps the old process and its devices; a new disk without hotplug
+            # needs a real start. Recheck what that start reads, after any withdrawal.
+            later = dict(self.later(guest, config))
+            for name in back.split(" and ") if back else ():
+                if name in config:
+                    later[name] = config[name]
+                else:
+                    later.pop(name, None)
+            stopped = {**guest, "status": "stopped"}
+            if only == NOTHING_WAITS.format(f"guest {number}"):
+                only = f"once guest {number} can fully restart without losing this way in"
+            # The current CD is still required for this way in, even if a pending eject
+            # removes it. Disk rights alone do not allow withdrawing a CD change.
+            media = {key: value for key, value in config.items()
+                     if re.fullmatch(DRIVE, key) and is_cd(value)} if ATTACHED_CD in step["how"] else {}
+            only = also(only, self.without_disks(stopped, later),
+                        self.without_files(stopped, later), self.without_files(stopped, media),
+                        self.taken(later, guest["node"], f"guest {number}")) or None
+        if "VM.PowerMgmt" in mine | after or reset and "Permissions.Modify" in asks:
+            needs = [] if "Permissions.Modify" in asks else ["VM.PowerMgmt"]
+            return f"{first}, restart that guest", needs, only, False
         wait = f"once somebody restarts guest {number}"
         if config is None:
             wait, snapshot = f"if guest {number} sees a new disk while it runs", False
