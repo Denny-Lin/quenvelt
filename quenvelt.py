@@ -1369,14 +1369,18 @@ class Passwords:
         factor = " with a second factor" if realm in self.strict else ""
         return f"create the user {name} again{factor}" if name else f"create a new user{factor} in"
 
-    def elsewhere(self, rights):
+    def elsewhere(self, rights, users=()):
         """The realms whose server the account may change to one of its own, and by which right.
 
         That one then lets in every user of the realm. The users stay if it deletes the realm and
-        adds it again, so it can also choose the kind of the server.
+        adds it again, so it can also choose the kind of the server. Known users can also name a
+        realm that is gone, while their accounts or permissions are still there.
         """
         right = held(rights.ask("/access/realm"), "Realm.Allocate", "/access/realm")
         found = [realm for realm, kind in self.kinds.items() if kind in self.SERVERS]
+        missing = {user.rpartition("@")[2] for user in users}
+        found += sorted(realm for realm in missing - self.kinds.keys() - {"pam", "pve"}
+                        if REALM.fullmatch(realm))
         return dict.fromkeys(found, right) if right else {}
 
     def joins(self, rights, groups):
@@ -1415,8 +1419,8 @@ class Passwords:
         realm, first = user.rpartition("@")[2], off
         if user not in self.listed:
             first = (STILL_THERE if right else NOT_SWITCHED_OFF).format(user)
-        has, kind = self.has_second_factor(user), self.kinds[realm]
-        if kind == "openid" or has is not False or realm in self.strict:
+        has, kind = self.has_second_factor(user), self.kinds.get(realm)
+        if kind in (None, "openid") or has is not False or realm in self.strict:
             # Proxmox never asks for a second factor then.
             yield self.sends(realm, "openid"), first, True
             if not asks:
@@ -1546,7 +1550,7 @@ def full_control(api, user, rights, version):
     if gain(me, mine):  # this one may have the same privileges as a role that is built in
         return [itself], maybe
     passwords = Passwords(api)
-    outside = passwords.elsewhere(rights)
+    outside = passwords.elsewhere(rights, accounts)
     if outside and not sees:
         maybe["users"] += [n for n in accounts if n.rpartition("@")[2] in outside and n != me]
         if not {"User.Modify", "Sys.Audit"} & rights.ask(top):  # these list all users
@@ -2111,12 +2115,13 @@ class Climb:
                         words = f" that puts {name} only into {named('group', chosen)}"
                         yield words, with_groups(name, chosen, True)
 
-        outside = self.passwords.elsewhere(rights)
+        logins = self.users.union(*(world.groups[name] for name in self.strong))
+        outside = self.passwords.elsewhere(rights, logins)
         if passwords and not state.no_password or self.refused is not True or self.older:
             self.blind |= world.unseen & set(editable)
         if outside:
             self.blind |= world.unseen
-        for name in sorted(self.users.union(*(world.groups[name] for name in self.strong))):
+        for name in sorted(logins):
             right, off = over(name), switched_off(self.accounts.get(name, {}))
             realm = name.rpartition("@")[2]
             if realm in outside and ("user", name) in world.gone:

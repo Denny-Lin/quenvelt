@@ -12203,6 +12203,44 @@ class Changes(unittest.TestCase):
         full(ann, realm, kind="pam")
         self.assertNotIn("MAYBE", self.text)
 
+    def test_a_realm_that_is_gone_but_its_users_have_rights(self):
+        """Adding the same realm can make an existing account or its remaining ACL useful."""
+        roles = {"Realms": ["Realm.Allocate"]}
+        sees = entry("bob@pve", "PVEAuditor", "/access")
+        manages = entry("bob@pve", "Realms", REALMS)
+        domains = [{"realm": name, "type": name} for name in ("pve", "pam")]
+
+        def look(version="9.3.1", state="on", group=False, realm="corp", right=manages):
+            name = f"ann@{realm}"
+            account = {"userid": name, "enable": state != "off", "expire": 1 if state == "expired" else 0}
+            if group:
+                account["groups"] = "ops"
+            acl = [entry("ops" if group else name, "Administrator"), sees, *([right] if right else [])]
+            fake = self.cluster(*acl, who=(), roles=roles, groups={"ops": {name}} if group else {}, **{
+                "/version": {"version": version}, "/access/domains": domains,
+                "/access/users": [{"userid": "bob@pve"}, *([] if state == "gone" else [account])],
+                "/access/tfa": [{"userid": name, "entries": [{"id": "x"}]}]})
+            return fake.examine()["full_control"]
+
+        for version, state, group in itertools.product(("8.4.1", "9.3.1"), ("on", "gone"), (False, True)):
+            # A group member is still known when its account is not listed, so leave that case to
+            # the tests for incomplete user lists; a known missing account uses its own ACL here.
+            if group and state == "gone":
+                continue
+            with self.subTest(version=version, state=state, group=group):
+                ways = look(version, state, group)
+                self.assertTrue(ways)
+                self.assertTrue(all("add the realm corp with an OpenID provider" in w["how"] for w in ways))
+                self.assertTrue(all("only" not in w for w in ways))
+                self.assertEqual("let it create ann@corp again" in ways[0]["how"], state == "gone")
+        for state in ("off", "expired"):
+            self.assertEqual(look(state=state), [])
+        for realm in ("pve", "pam"):
+            self.assertEqual(look(realm=realm), [])
+        self.assertEqual(look(right=None), [])
+        self.assertEqual(look(right=entry("bob@pve", "Realms", f"{REALMS}/corp")), [])
+        self.assertIn("add the realm corp-prod", look(realm="corp-prod")[0]["how"])
+
     def test_what_a_login_from_a_provider_cannot_do(self):
         """Such a user has no password in Proxmox, which some changes ask for.
 
@@ -12213,7 +12251,8 @@ class Changes(unittest.TestCase):
         needs = [f"Realm.Allocate on {REALMS}", "User.Modify on /access/groups",
                  "Realm.AllocateUser on /access/realm/pve"]
         first = {"ldap": "send the logins of the realm corp to an LDAP server of its own",
-                 "openid": "delete the realm corp, add it again with an LDAP server of its own"}
+                 "openid": "delete the realm corp, add it again with an LDAP server of its own",
+                 None: "add the realm corp with an LDAP server of its own"}
         end = (" and log in as ann@corp and set a new password for eve@pve, which gives it every "
                "right")
         sees, gone = entry("bob@pve", "PVEAuditor", "/access"), "if ann@corp has no second factor"
@@ -12221,7 +12260,9 @@ class Changes(unittest.TestCase):
 
         def full(kind, *more, factors=(), user="bob@pve", names=("ann@corp", "eve@pve"),
                  sees=sees, groups=None, **settings):
-            realms = [{"realm": "pve", "type": "pve"}, {"realm": "corp", "type": kind, **settings}]
+            realms = [{"realm": "pve", "type": "pve"}]
+            if kind:
+                realms.append({"realm": "corp", "type": kind, **settings})
             fake = self.cluster(
                 sees, entry("eve@pve", "Administrator"), entry("bob@pve", "Realms", REALMS, 0),
                 entry("ann@corp", "Change", "/access"), *more, who=(), roles=roles, user=user,
