@@ -12744,6 +12744,51 @@ class Changes(unittest.TestCase):
         self.assertEqual([step.get("only") for step in report["full_control"]],
                          ["if it and its groups have no entry on /access/groups"])
 
+    def test_a_group_that_a_token_does_not_see_in_later_steps(self):
+        """It also counts if the user of the token joins or deletes another group."""
+        token, roles = "bob@pve!backup", {"Edit": ["Sys.Modify", "Sys.Audit"], "Audit": [
+            "Sys.Audit"], "Groups": ["Group.Allocate"]}
+        for tops, only in (
+            (["top"], 'if bob@pve is not in the group "top"'),
+            (["high", "top"], 'if bob@pve is not in the groups "high" or "top"'),
+        ):
+            hidden = [entry(name, "NoAccess", "/vms/100") for name in tops]
+            groups = dict.fromkeys(tops, set())
+            for first, acl, members in (
+                ('add bob@pve to the group "staff"',
+                 [entry("bob@pve", "Edit", "/access", 0), entry("staff", "Administrator", "/vms")],
+                 {"eve@pve"}),
+                ('delete the group "staff"',
+                 [entry("bob@pve", "PVEVMUser"), entry("bob@pve", "Groups", "/access/groups", 0),
+                  entry("bob@pve", "Audit", "/access", 0), entry("staff", "NoAccess", "/vms"),
+                  entry("bob@pve", "Groups", "/access/groups/staff")],
+                 {"bob@pve"}),
+            ):
+                report = self.cluster(*acl, *hidden, who=(), roles=roles, user=token,
+                                      limited={token: 0}, groups={"staff": members, **groups},
+                                      ).examine()
+                lines = [line for line in quenvelt.show(report).splitlines() if first in line]
+                self.assertTrue(lines, (first, report))
+                for line in lines:
+                    self.assertIn(only[3:], line)
+
+    def test_rights_of_a_group_are_not_those_of_a_pool(self):
+        """If a group that a token does not see may give it these rights, no pool is guessed."""
+        token, roles = "bob@pve!backup", {"Audit": ["Sys.Audit"], "Give": [ADMIN],
+                                          "Look": ["VM.Audit", "VM.Console"]}
+        acl = [entry("bob@pve", "Audit", "/access", 0), entry("bob@pve", "Look", "/pool"),
+               entry("bob@pve", "Give", "/pool", 0)]
+        for name, member in itertools.product((None, "top"), (True, False)):
+            more = [entry(name, "Look", "/vms/100")] if name else []
+            pools = {"lab": [] if name and member else ["/vms/100"]}
+            report = self.cluster(
+                *acl, *more, who=(), roles=roles, user=token, limited={token: 0}, pools=pools,
+                groups={"top": {"bob@pve"} if member else set()}).examine()
+            gives = [way for way in report["guests"][0]["ways"] if "every right" in way["how"]]
+            self.assertEqual(bool(gives), not name, (name, member, report["unknown"]))
+            told = "do not explain its rights on /vms/100" in str(report["unknown"])
+            self.assertEqual(told, bool(name), report["unknown"])
+
     def test_a_token_that_logs_in_as_its_user(self):
         """The user is somebody else than the token: it may not know the groups of both."""
         roles = {"Audit": ["Sys.Audit"], "Realms": ["Realm.Allocate"], "Give": [ADMIN]}

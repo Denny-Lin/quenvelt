@@ -756,7 +756,7 @@ class Rights:
         """The condition for a right from above, see goes_down. denied is what may_deny says."""
         entry = [] if self.world else [f"it and its groups have no entry {there}"]
         hold = {name for path in paths for name in self.held_by.get(path, ((), False))[0]}
-        entry += [f"{user_of(self.who)} is not in {named('group', hold)}"] if hold else []
+        entry += [not_in(user_of(self.who), hold)] if hold else []
         return f"if {' and '.join(entry + ['no pool takes these rights away'] * denied)}"
 
     def may_give(self, *paths):
@@ -1040,7 +1040,13 @@ class World:
             name for name in self.hidden(who) if set(self.privs(who, path, now | {name})) == there
         ]
         if set(self.privs(who, path)) != there:
-            if not fits:
+            # A group that a token does not see may be the reason as well.
+            here, me = self.acl.get(path, {}), user_of(who)
+            unseen = self.unseen if token_of(who) and me not in self.settled else ()
+            if not fits or any(
+                set(self.changed(groups={**self.groups, name: {me}}).privs(who, path)) == there
+                for name in unseen if ("group", name) in here
+            ):
                 self.wrong.add(path)
                 return
             self.guessed[path] = now
@@ -1765,10 +1771,15 @@ RESULTS = 200  # and for how many of the results it looks at all guests and back
 SHOWN = 5  # how many changes it describes that give rights on something it may not list now
 
 
-def named(what, names):
+def named(what, names, word="and"):
     """Such as: the group "a", or: the groups "a" and "b"."""
     names = [f'"{name}"' for name in sorted(names)]
-    return f"the {what}{'s' if len(names) > 1 else ''} {' and '.join(names)}"
+    return f"the {what}{'s' if len(names) > 1 else ''} {f' {word} '.join(names)}"
+
+
+def not_in(user, names):
+    """The condition that a user is in none of these groups, without the if."""
+    return f"{user} is not in {named('group', names, 'or')}"
 
 
 def some_of(names):
@@ -1897,7 +1908,7 @@ class Climb:
         who, world = user_of(new.get("who", state.who)), new.get("world", state.world)
         if new.get("who", state.who) != state.who:
             hold = self.holding(world, who)
-            only = also(only, f"if {who} is not in {named('group', hold)}" if hold else None)
+            only = also(only, f"if {not_in(who, hold)}" if hold else None)
         new = state._replace(
             did=(*state.did, did),
             needs=(*state.needs, *(need for need in needs if need not in state.needs)),
@@ -2027,7 +2038,7 @@ class Climb:
             be, would leave it without what this change gives it somewhere.
             """
             hold = {name for path in world.acl for name in after.may_count(who, path)}
-            return f"if {me} is not in {named('group', sorted(hold))}" if hold else None
+            return f"if {not_in(me, hold)}" if hold else None
 
         editor = can("/access", "Sys.Modify")
         if editor and not state.since:
@@ -2126,6 +2137,7 @@ class Climb:
             now = {name for name in world.groups if me in world.groups[name]}
             for chosen in self.mixes(world, useful - now, me):
                 (did, needs, only), after = into(f"add {me} to", chosen), with_groups(me, chosen)
+                only = also(only, beside(after))
                 yield self.next(state, did, over(me), *needs, only=only, world=after)
             mixes = [(), *self.mixes(world, useful, me)]
             for did, needs, only, after in filter(None, (moved(me, some) for some in mixes)):
@@ -2133,7 +2145,8 @@ class Climb:
         for name in sorted(self.strong) if makes else ():  # its permissions go with a group
             if me in world.groups[name]:
                 after = world.without_group(name)
-                yield self.next(state, f'delete the group "{name}"', makes, world=after)
+                did, only = f'delete the group "{name}"', beside(after)
+                yield self.next(state, did, makes, only=only, world=after)
 
         passwords = {}  # the realms with passwords of their own in which it may change users
         for realm, kind in self.passwords.kinds.items():
