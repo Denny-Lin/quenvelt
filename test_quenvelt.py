@@ -1307,6 +1307,18 @@ class Guests(unittest.TestCase):
         self.assertTrue(found[0]["only"].endswith("allows it and once somebody starts it"))
         self.assertEqual(self.ways([privs[0], privs[2]], {"agent": 0}), [])
 
+    def test_a_new_template(self):
+        """The list of all guests says some seconds later than the settings that it is one."""
+        new = ["VM.Allocate", "VM.PowerMgmt", "VM.Console"]
+        for kind, config in (("qemu", {"agent": 1}), ("lxc", {"cmode": "shell"})):
+            for listed in ({}, {"template": 0}, {"template": 1}):
+                mine = [AGENT_RIGHT, "VM.Console", "VM.PowerMgmt", "VM.Backup"]
+                given = {"kind": kind, "new": new, "guest": {"status": "stopped", **listed}}
+                report = self.examine({"/vms/100": mine}, {**config, "template": 1}, **given)
+                self.assertEqual(report["guests"][0]["template"], True)
+                for step in report["guests"][0]["ways"]:
+                    self.assertRegex(step["how"], "restore it with template=0|open a clone of")
+
     def test_a_template_never_runs(self):
         config = {"agent": 1, "ide2": "disks:vm-100-cloudinit,media=cdrom"}
         privs = ["VM.GuestAgent.Unrestricted", "VM.Config.Cloudinit", "VM.PowerMgmt"]
