@@ -2063,7 +2063,7 @@ def terraform_itself(title, name, secret, extra="", refused=""):
     node("qm stop 940; qm destroy 940", check=False)
 
 
-def terraform_guide():
+def terraform_guide():  # the roles in the docs of the providers
     """The role from the documentation of the Terraform provider, set up with the commands there."""
     # The list for version 8 has no Pool.Audit, but the provider refuses to work without it.
     names = TERRAFORM.replace("Pool.Allocate ", "Pool.Allocate Pool.Audit ")
@@ -2083,6 +2083,7 @@ def terraform_guide():
     same("guide, closed: refused", c("PUT", "/access/roles/TerraformProv", privs=names.replace(" ", ","))[0], 403)
     same("guide, closed: still sees all guests", [g["id"] for g in r["guests"]], [100, 101, 102, 200, 201])
     terraform_itself("terraform after", *t)
+    print(node("pveum user token permissions terraform-prov@pve mytoken | cut -c1-90"))
     # A token with a role of its own is held back by what its user may do.
     own = token("terraform-prov@pve", "own", 1, ("/", "TerraformProv"))
     same("guide, closed, limited token: full control that is left", full(look(*own)), left)
@@ -2134,6 +2135,10 @@ def bpg_guide():
     same("bpg, without Permissions.Modify too: its role", c("PUT", "/access/roles/Terraform", privs="Permissions.Modify", append=1)[0], 403)
     node(f'pveum role modify Terraform -privs "{BPG.replace(", Permissions.Modify", "").replace("Mapping.Modify, ", "")}"')
     same("bpg, without Mapping.Modify too: full control", full(look(*t)), [])
+    node("pveum acl delete /access -user terraform@pve -role PVEAuditor")
+    node(f'pveum role modify Terraform -privs "{BPG.replace(", Permissions.Modify", "").replace("Mapping.Modify, ", "").replace("Sys.Modify, ", "")}"')
+    print(node("pveum user token permissions terraform@pve provider | cut -c1-90"))
+    same("bpg, without all three, nothing special on /access: full control", full(look(*t)), [])
     node("pveum user delete terraform@pve; pveum role delete Terraform", check=False)
 
 
