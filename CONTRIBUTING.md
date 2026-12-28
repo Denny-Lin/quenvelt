@@ -36,8 +36,9 @@ that the server refuses.
 ## Write a test
 
 You need no server for this. `Fake` in `test_quenvelt.py` takes the privileges on each path and the
-answers of the server, and refuses every other request like a real node. This test is for the guest
-agent, once with the privilege and once without it:
+answers of the server, and refuses every other request like a real node. `guest(100)` is a virtual
+machine that runs on the node `one`. Put the test into a class there, such as `Guests`. This one is
+for the guest agent, once with the privilege and once without it:
 
 ```python
 def test_the_agent_takes_its_privilege(self):
