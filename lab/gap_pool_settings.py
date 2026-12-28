@@ -14,13 +14,13 @@ def pool_setting_stages(lab, *, first_id=1986):
     root = lab.Client(*lab.ROOT)
     tag = "qg05" + uuid.uuid4().hex[:10]
 
-    def call(c, method, path, **params):
+    def call(c, method, path, /, **params):
         code, value = c(method, path, **params)
         if code != 200:
             raise AssertionError((method, path, code, value))
         return value
 
-    def task(c, method, path, **params):
+    def task(c, method, path, /, **params):
         result = c.task(method, path, **params)
         if result != "OK":
             raise AssertionError((method, path, result))

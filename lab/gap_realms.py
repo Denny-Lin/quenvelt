@@ -78,7 +78,7 @@ def realm_gap_cases(lab, *, provider_ready=False, tag=None):
     if not re.fullmatch(r"qg13[a-z0-9]{1,16}", tag):
         raise ValueError("Use an isolated qg13-prefixed alphanumeric tag")
 
-    def root(method, path, **params):
+    def root(method, path, /, **params):
         args = ["pvesh", method, path]
         for key, value in params.items():
             args += ["--" + {"output_format": "output-format"}.get(key, key), str(value)]
@@ -115,7 +115,7 @@ def realm_gap_cases(lab, *, provider_ready=False, tag=None):
         undo = []
         label = "G13 " + mode
 
-        def create(path, *, cleanup_path, **params):
+        def create(path, /, *, cleanup_path, **params):
             root("create", path, **params)
             undo.append(("object", cleanup_path, {}))
 

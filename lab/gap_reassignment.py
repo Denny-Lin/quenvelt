@@ -14,6 +14,23 @@ import time
 import urllib.parse
 
 
+def guest_tools_preflight(*tools, device=None):
+    """Fail clearly on a minimal guest image; never install tools or guess another disk."""
+    script = ("set -eu\nfor tool in " + " ".join(shlex.quote(tool) for tool in tools) + "; do\n"
+              "  if ! command -v \"$tool\" >/dev/null 2>&1; then\n"
+              "    printf 'fixture prerequisite missing: guest tool %s\\n' \"$tool\" >&2\n"
+              "    exit 78\n  fi\ndone\n")
+    if device is not None:
+        script += (
+            "dev=" + shlex.quote(device) + "\n"
+            "if ! test -b \"$dev\"; then\n"
+            "  printf 'fixture prerequisite missing: unique data block device %s\\n' \"$dev\" >&2\n"
+            "  printf '%s\\n' 'This image may not create /dev/disk/by-id links; no other disk was selected.' >&2\n"
+            "  ls -l /dev/disk/by-id /sys/class/block >&2 2>/dev/null || true\n"
+            "  exit 78\nfi\n")
+    return script
+
+
 def disk_reassignment_gap_cases(lab, root, *, qemu_seed, lxc_seed, node_name="pve",
                                 qemu_storage="disks", lxc_storage="tank", first_id=970,
                                 remote_seeds=None):
@@ -40,13 +57,13 @@ def disk_reassignment_gap_cases(lab, root, *, qemu_seed, lxc_seed, node_name="pv
     created, made_roles, made_user, acl_paths, evidence = [], [], False, [], []
     original_seeds = {}
 
-    def call(client, method, path, **params):
+    def call(client, method, path, /, **params):
         status, data = client(method, path, **params)
         if status != 200:
             raise AssertionError((method, path, status, data))
         return data
 
-    def task(client, method, path, **params):
+    def task(client, method, path, /, **params):
         upid = call(client, method, path, **params)
         if not isinstance(upid, str) or not upid.startswith("UPID:"):
             raise AssertionError(("unexpected task identifier", method, path, upid))
@@ -176,8 +193,7 @@ def disk_reassignment_gap_cases(lab, root, *, qemu_seed, lxc_seed, node_name="pv
                 agent_ready(source_base)
                 device = "/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_" + serial
                 # Only the fresh, uniquely-serialized data disk of this new clone is formatted.
-                setup = ("set -eu\n" + f"dev={shlex.quote(device)}\n" +
-                         "test -b \"$dev\"\n" +
+                setup = (guest_tools_preflight("blkid", "mkfs.ext4", "mount", "umount", device=device) +
                          "test -z \"$(blkid -s TYPE -o value \"$dev\" || true)\"\n" +
                          "mkfs.ext4 -q \"$dev\"\nmkdir -p /reassign-data\n" +
                          "mount \"$dev\" /reassign-data\n" +
@@ -187,6 +203,7 @@ def disk_reassignment_gap_cases(lab, root, *, qemu_seed, lxc_seed, node_name="pv
                 task(root, "POST", source_base + "/status/stop")
                 task(root, "POST", target_base + "/status/start")
                 agent_ready(target_base)
+                qga(root, target_base, guest_tools_preflight("sha256sum", "mount", "umount"))
                 helper_privileges = ["VM.Audit", "VM.Config.Disk",
                                      "VM.GuestAgent.Unrestricted" if lab.NINE else "VM.Monitor"]
             else:
@@ -263,7 +280,8 @@ def disk_reassignment_gap_cases(lab, root, *, qemu_seed, lxc_seed, node_name="pv
             if kind == "qemu":
                 read = ("set -eu\n" + f"dev={shlex.quote(device)}\n" +
                         "for i in $(seq 1 30); do test -b \"$dev\" && break; sleep 1; done\n" +
-                        "test -b \"$dev\"\nmkdir -p /reassign-read\n" +
+                        guest_tools_preflight("sha256sum", "mount", "umount", device=device) +
+                        "mkdir -p /reassign-read\n" +
                         "mount -o ro \"$dev\" /reassign-read\n" +
                         "sha256sum /reassign-read/marker\numount /reassign-read\n")
                 observed = qga(actor, target_base, read)
@@ -354,11 +372,13 @@ def disk_reassignment_with_storage(lab, root, *, qemu_seed, lxc_seed=None,
     storage = "reassign" + nonce
     directory = "/var/tmp/" + storage
     backing = directory + "/pool.img"
-    made_directory = made_pool = made_storage = made_seed = False
+    mountpoint = directory + "/mount"
+    made_directory = made_mountpoint = made_pool = made_storage = made_seed = False
+    pool_attempted = False
     seed_id, seed_label = int(first_id) + 6, "reassignment-seed-" + nonce
     result, error, cleanup = None, None, []
 
-    def api(method, path, **params):
+    def api(method, path, /, **params):
         code, data = root(method, path, **params)
         if code != 200:
             raise AssertionError((method, path, code, data))
@@ -386,16 +406,28 @@ def disk_reassignment_with_storage(lab, root, *, qemu_seed, lxc_seed=None,
     try:
         lab.node("mkdir -m 700 " + shlex.quote(directory))
         made_directory = True
+        lab.node("mkdir -m 700 " + shlex.quote(mountpoint))
+        made_mountpoint = True
         lab.node("truncate -s 12G " + shlex.quote(backing))
         lab.node("modprobe zfs")
-        lab.node("zpool create -m none -o cachefile=none " + shlex.quote(storage)
+        # PVE creates CT subvolumes without an explicit mountpoint. They inherit this
+        # property, so 'none' would make activate_volume's later zfs mount fail.
+        pool_attempted = True
+        lab.node("zpool create -m " + shlex.quote(mountpoint)
+                 + " -o cachefile=none -O canmount=on " + shlex.quote(storage)
                  + " " + shlex.quote(backing))
         made_pool = True
+        actual_mountpoint = lab.node("zfs get -H -o value mountpoint " + shlex.quote(storage)).strip()
+        mounted = lab.node("zfs get -H -o value mounted " + shlex.quote(storage)).strip()
+        if actual_mountpoint != mountpoint or mounted != "yes":
+            raise AssertionError("new ZFS fixture is not mounted at its private mountpoint")
+        # The PVE option describes paths; it does not set the ZFS property itself.
         api("POST", "/storage", storage=storage, type="zfspool", pool=storage,
-            content="images,rootdir", sparse=1, nodes=node_name)
+            mountpoint=mountpoint, content="images,rootdir", sparse=1, nodes=node_name)
         made_storage = True
         config = api("GET", "/storage/" + storage)
-        if config.get("type") != "zfspool" or config.get("pool") != storage:
+        if (config.get("type") != "zfspool" or config.get("pool") != storage
+                or config.get("mountpoint") != mountpoint):
             raise AssertionError("new ZFS storage has unexpected configuration")
         status = api("GET", f"/nodes/{node_name}/storage/{storage}/status")
         if not status.get("active"):
@@ -421,7 +453,11 @@ def disk_reassignment_with_storage(lab, root, *, qemu_seed, lxc_seed=None,
     except BaseException as caught:
         error = caught
     finally:
-        safe = True
+        safe = not (pool_attempted and not made_pool)
+        if not safe:
+            # zpool create can fail after creating/importing the pool. Without a completed
+            # create, never remove a backing file that might still be in use.
+            cleanup.append("pool creation did not finish; private backing file retained for inspection")
         if made_seed:
             try:
                 rows = api("GET", "/cluster/resources", type="vm")
@@ -436,11 +472,15 @@ def disk_reassignment_with_storage(lab, root, *, qemu_seed, lxc_seed=None,
             except Exception as caught:
                 safe = False
                 cleanup.append(str(caught))
-        if made_storage:
+        if made_storage and safe:
             try:
                 config = api("GET", "/storage/" + storage)
-                if config.get("type") != "zfspool" or config.get("pool") != storage:
+                if (config.get("type") != "zfspool" or config.get("pool") != storage
+                        or config.get("mountpoint") != mountpoint):
                     raise AssertionError("storage ownership changed; left untouched")
+                actual = lab.node("zfs get -H -o value mountpoint " + shlex.quote(storage)).strip()
+                if actual != mountpoint:
+                    raise AssertionError("ZFS mountpoint changed; pool and backing file left untouched")
                 volumes = api("GET", f"/nodes/{node_name}/storage/{storage}/content")
                 if volumes:
                     raise AssertionError("fixture volumes remain; storage left for inspection")
@@ -455,17 +495,27 @@ def disk_reassignment_with_storage(lab, root, *, qemu_seed, lxc_seed=None,
                 files = re.findall(r"^\s+(/\S+)\s+ONLINE\b", listing, re.M)
                 if files != [backing]:
                     raise AssertionError("pool topology changed; left untouched")
+                actual = lab.node("zfs get -H -o value mountpoint " + shlex.quote(storage)).strip()
+                if actual != mountpoint:
+                    raise AssertionError("pool mountpoint changed; left untouched")
                 lab.node("zpool destroy " + shlex.quote(storage))
             except Exception as caught:
                 safe = False
                 cleanup.append(str(caught))
         if made_directory and safe:
             try:
+                if made_mountpoint:
+                    # Some ZFS versions remove the empty mount directory on destroy. If
+                    # present, remove only an empty directory, never a recursive tree.
+                    remove_empty = ("import pathlib,sys; p=pathlib.Path(sys.argv[1]); "
+                                    "p.rmdir() if p.exists() else None")
+                    lab.node("python3 -c " + shlex.quote(remove_empty) + " " + shlex.quote(mountpoint))
                 lab.node("rm -f -- " + shlex.quote(backing))
                 lab.node("rmdir -- " + shlex.quote(directory))
             except Exception as caught:
                 cleanup.append(str(caught))
         print(json.dumps({"case_group": "disk-reassignment-storage", "storage": storage,
+                          "mountpoint": mountpoint,
                           "bootstrap_succeeded": made_storage,
                           "cleanup_passed": not cleanup, "errors": cleanup}, indent=2))
     if cleanup:

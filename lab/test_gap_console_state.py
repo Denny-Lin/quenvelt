@@ -1,0 +1,476 @@
+"""Offline console and status-cache regressions; never import the lab runner.
+
+Run with python -m unittest discover -s lab -p test_gap_console_state.py -v.
+QUENVELT_LAB_TEST_REF can select an older git revision for a before/after check.
+Only selected definitions are loaded, and every API, socket and clock is simulated.
+"""
+
+import ast
+import base64
+import contextlib
+import heapq
+import io
+import json
+import os
+from pathlib import Path
+import re
+import struct
+import subprocess
+import time
+import unittest
+from unittest.mock import patch
+import urllib.parse
+
+
+HERE = Path(__file__).resolve().parent
+
+
+def definitions():
+    reference = os.environ.get("QUENVELT_LAB_TEST_REF")
+    source = subprocess.check_output(
+        ["git", "show", f"{reference}:lab/check.py"], cwd=HERE, text=True
+    ) if reference else (HERE / "check.py").read_text()
+    wanted = {"Client", "settle", "ways", "_access_gap_stopped",
+              "boot_an_already_attached_cd", "complementary_guest_permissions"}
+    tree = ast.parse(source)
+    tree.body = [item for item in tree.body
+                 if isinstance(item, (ast.FunctionDef, ast.ClassDef)) and item.name in wanted]
+    namespace = {"base64": base64, "json": json, "os": os, "re": re, "struct": struct,
+                 "time": time, "urllib": urllib, "HOST": "offline.invalid", "PORT": 1,
+                 "ROOT": ("root@pam!fixture", "unused")}
+    exec(compile(tree, str(HERE / "check.py"), "exec"), namespace)
+    return namespace
+
+
+class Clock:
+    def __init__(self):
+        self.now = 0.0
+        self.sleeps = []
+
+    def read(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+class Fixture:
+    def __init__(self):
+        self.clock = Clock()
+        self.ns = definitions()
+        self.results, self.calls, self.looks = [], [], []
+        self.cleaned = False
+        shell_client = self.ns["Client"]
+        fixture = self
+
+        class Client(shell_client):
+            def __init__(self, user, secret):
+                self.user, self.secret, self.head = user, secret, {}
+
+            def __call__(self, method, path, /, **params):
+                fixture.calls.append((self.user, method, path, params))
+                return fixture.api(self, method, path, params)
+
+            def task(self, method, path, /, **params):
+                fixture.calls.append((self.user, method, path, params))
+                return fixture.task(self, method, path, params)
+
+        self.ns.update(Client=Client, same=self.same, look=self.look)
+
+    def same(self, label, actual, expected):
+        self.results.append((label, actual, expected))
+
+    @property
+    def wrong(self):
+        return [item for item in self.results if item[1] != item[2]]
+
+    def run(self, name):
+        output = io.StringIO()
+        error = None
+        with contextlib.redirect_stdout(output), \
+                patch.object(time, "time", self.clock.read), \
+                patch.object(time, "monotonic", self.clock.read), \
+                patch.object(time, "sleep", self.clock.sleep), \
+                patch("socket.create_connection", side_effect=self.socket):
+            try:
+                self.ns[name]()
+            except Exception as caught:
+                error = caught
+        self.output, self.error = output.getvalue(), error
+        return self
+
+    def socket(self, *args, **kwargs):
+        raise AssertionError("this fixture must not open a console")
+
+
+class Console:
+    """A serial guest with delayed login and command output on a fake websocket."""
+    def __init__(self, clock, login_delay=26, command_delay=45, echo_only=False,
+                 no_prompt=False, fragment=False, disconnect=False):
+        self.clock, self.login_delay, self.command_delay = clock, login_delay, command_delay
+        self.echo_only, self.no_prompt = echo_only, no_prompt
+        self.fragment, self.disconnect = fragment, disconnect
+        self.events, self.inputs = [], []
+        self.order, self.login_at = 0, 0
+        self.closed, self.disconnect_now = 0, False
+
+    def emit(self, delay, text):
+        payload = text.encode()
+        frame = bytes([0x82, len(payload)]) if len(payload) < 126 else \
+            struct.pack("!BBH", 0x82, 126, len(payload))
+        frame += payload
+        pieces = [frame[i:i + 7] for i in range(0, len(frame), 7)] if self.fragment else [frame]
+        for part in pieces:
+            self.order += 1
+            heapq.heappush(self.events, (self.clock.now + delay, self.order, part))
+
+    def input(self, text):
+        self.inputs.append(text)
+        if text == "\n":
+            self.emit(0, "\r\nlocalhost login: ")
+        elif text == "root\n":
+            self.login_at = self.clock.now + self.login_delay
+            self.emit(0, "root\r\nStarting the login session...\r\n")
+            self.emit(self.login_delay, "still waiting for profile\r\n" if self.no_prompt else
+                      "Welcome to Alpine Linux!\r\n\x1b[32mlocalhost:~#\x1b[0m ")
+        else:
+            self.emit(0, text.replace("\n", "\r\n"))
+            if self.disconnect:
+                self.disconnect_now = True
+            if self.echo_only:
+                return
+            delay = max(0, self.login_at - self.clock.now) + self.command_delay
+            marker = re.search(r"'G07_DONE_' '([0-9a-f]+)'", text)
+            done = "\r\nG07_DONE_" + marker[1] + "\r\n" if marker else ""
+            self.emit(delay, "\r\nISO_ROOT=tmpfs\r\n/media/cdrom/apks\r\n"
+                      "root:x:0:0:root:/root:/bin/ash\r\n" + done + "localhost:~# ")
+
+
+class Socket:
+    def __init__(self, console):
+        self.console, self.timeout = console, 1
+        self.headers = []
+
+    def settimeout(self, seconds):
+        self.timeout = seconds
+
+    def sendall(self, data):
+        if data.startswith(b"GET "):
+            self.headers.append(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
+            return
+        length, offset = data[1] & 127, 2
+        if length == 126:
+            length, offset = int.from_bytes(data[2:4], "big"), 4
+        mask = data[offset:offset + 4]
+        text = bytes(value ^ mask[i % 4] for i, value in
+                     enumerate(data[offset + 4:offset + 4 + length])).decode()
+        if text.startswith("0:"):
+            _, count, command = text.split(":", 2)
+            assert len(command.encode()) == int(count)
+            self.console.input(command)
+        else:
+            self.console.emit(0, "OK\r\nlocalhost login: ")
+
+    def recv(self, size):
+        if self.headers:
+            return self.headers.pop(0)
+        console = self.console
+        if console.events and console.events[0][0] <= console.clock.now + self.timeout:
+            when, _, payload = heapq.heappop(console.events)
+            console.clock.now = max(console.clock.now, when)
+            return payload
+        if console.disconnect_now:
+            return b""
+        console.clock.now += self.timeout
+        raise TimeoutError()
+
+    def close(self):
+        self.console.closed += 1
+
+
+class CdFixture(Fixture):
+    def __init__(self, **console):
+        super().__init__()
+        self.console = Console(self.clock, **console)
+        self.rights, self.state = set(), "stopped"
+        fixture = self
+
+        class Gap:
+            def __init__(self, *args):
+                pass
+
+            def task(self, client, method, path, kind, number, **params):
+                return client.task(method, path, **params)
+
+            def role(self, name, rights):
+                fixture.rights = set(rights.split())
+
+            def user(self, *args):
+                return "attached-cd@pve", "unused"
+
+            def remove(self, *args):
+                fixture.cleaned = True
+
+            def finish(self, cleanup):
+                cleanup()
+
+        class Tls:
+            @staticmethod
+            def wrap_socket(sock):
+                return sock
+
+        self.ns.update(_PriorGap=Gap, TLS=Tls())
+
+    def socket(self, *args, **kwargs):
+        return Socket(self.console)
+
+    def api(self, client, method, path, params):
+        if method == "GET" and path.endswith("/status/current"):
+            return 200, {"status": "stopped" if "/101/" in path else self.state}
+        if method == "GET" and path.endswith("/content"):
+            return 200, [{"volid": "local:iso/alpine-virt.iso"}]
+        if method == "GET" and path.endswith("/config"):
+            return 200, {"scsi0": "disks:vm-1967-disk-0"}
+        if method == "PUT" and path.endswith("/config"):
+            return (200, None) if client.user.startswith("root@") else (403, "permission denied")
+        if method == "POST" and path.endswith("/termproxy"):
+            if "VM.Console" not in self.rights:
+                return 403, "permission denied"
+            return 200, {"port": 1, "ticket": "offline", "user": client.user}
+        raise AssertionError((method, path, params))
+
+    def task(self, client, method, path, params):
+        if path.endswith("/clone"):
+            return "OK"
+        if path.endswith("/status/start"):
+            if "VM.PowerMgmt" not in self.rights:
+                return "403 permission denied"
+            self.state = "running"
+            return "OK"
+        if path.endswith("/status/stop"):
+            self.state = "stopped"
+            return "OK"
+        raise AssertionError((method, path, params))
+
+    def look(self, *args):
+        found = [{"how": "start it from an attached CD and open its disk"}] if \
+            {"VM.Console", "VM.PowerMgmt"} <= self.rights else []
+        self.looks.append(self.state)
+        return {"guests": [{"id": 1967, "status": self.state, "ways": found}]}
+
+
+class AccessFixture(Fixture):
+    def __init__(self, legacy=True, delay=35, stuck=False, direct_running=False,
+                 wrong_complete=False, wrong_report_state=False):
+        super().__init__()
+        self.legacy, self.delay, self.stuck = legacy, delay, stuck
+        self.direct_running, self.wrong_complete = direct_running, wrong_complete
+        self.wrong_report_state = wrong_report_state
+        self.roles, self.created_at, self.created, self.removed = {}, 0, 0, 0
+        self.configured = False
+        self.expected = {"Users": {"User.Modify"}, "Realm": {"Realm.AllocateUser"},
+                         "Cloud": {"VM.Audit", "VM.Allocate", "VM.Config.Cloudinit"},
+                         "Media": {"VM.Audit", "VM.Config.CDROM", "VM.PowerMgmt"}}
+        self.ns.update(node=self.node, _access_gap_free=lambda *args: None,
+                       _access_gap_reset_password=lambda *args: None,
+                       _access_gap_group=lambda *args: None,
+                       _access_gap_role=self.role, _access_gap_user=self.user,
+                       _access_gap_acl=lambda *args: None,
+                       _access_gap_remove_vm=self.remove, _access_gap_cleanup=self.cleanup)
+
+    def missing(self):
+        return set().union(*(rights - self.roles.get("qvg11" + name, set())
+                             for name, rights in self.expected.items()))
+
+    def node(self, command):
+        return ("8.2.1" if self.legacy else "9.2.1") if "dpkg-query" in command else \
+            ("old" if self.legacy else "new")
+
+    def role(self, root, name, rights, owned):
+        self.roles[name] = set(rights)
+
+    def user(self, root, name, owned, *args, **kwargs):
+        return name + "@pve", "unused"
+
+    def remove(self, *args):
+        self.removed += 1
+
+    def cleanup(self, *args):
+        self.cleaned = True
+
+    def cluster_state(self):
+        delayed = self.created > 1 and self.clock.now - self.created_at < self.delay
+        return "running" if self.stuck or delayed else "stopped"
+
+    def api(self, client, method, path, params):
+        missing = self.missing()
+        if method == "GET" and path.endswith("/status/current"):
+            return 200, {"status": "running" if self.direct_running else "stopped"}
+        if method == "GET" and path == "/cluster/resources":
+            return 200, [{"vmid": 1984, "status": self.cluster_state(),
+                          "type": "qemu", "node": "pve"}]
+        if method == "GET" and path.endswith("/storage/disks/status"):
+            return 200, {"active": 1}
+        if method == "PUT" and path == "/access/password":
+            denied = missing & {"User.Modify", "Realm.AllocateUser"}
+            return (403, "permission denied") if denied else (200, None)
+        if method == "POST" and path.endswith("/token/legacy"):
+            assert self.legacy
+            return 200, {"value": "unused"}
+        if method == "PUT" and path == "/access/acl":
+            return (403, "permission denied") if "VM.Allocate" in missing else (200, None)
+        if method == "PUT" and path.endswith("/config"):
+            if "ide2" in params and missing & {"VM.Config.Cloudinit", "VM.Config.CDROM"}:
+                return 403, "permission denied"
+            self.configured = True
+            return 200, None
+        if method == "GET" and path.endswith("/config"):
+            return 200, {"ide2": "disks:vm-1984-cloudinit" if self.configured else "none"}
+        if method == "GET" and path == "/access/permissions":
+            return 200, {"/vms/1984": {} if "VM.PowerMgmt" in missing else {"VM.PowerMgmt": 1}}
+        if method == "POST" and path.endswith("/status/start"):
+            return (403, "permission denied") if "VM.PowerMgmt" in missing else (200, None)
+        raise AssertionError((method, path, params))
+
+    def task(self, client, method, path, params):
+        if path == "/nodes/pve/qemu":
+            self.created += 1
+            self.created_at, self.configured = self.clock.now, False
+            return "OK"
+        if path.endswith("/status/start"):
+            assert "VM.PowerMgmt" not in self.missing()
+            return "OK"
+        raise AssertionError((method, path, params))
+
+    def look(self, *args):
+        missing, state = self.missing(), self.cluster_state()
+        self.looks.append((state, self.clock.now - self.created_at))
+        if self.wrong_report_state:
+            state = "running"
+        blocked = missing - {"VM.PowerMgmt"} - ({"Realm.AllocateUser"} if self.legacy else set())
+        found = []
+        if not blocked:
+            condition = "if Cloudbase-Init is installed in it"
+            if "VM.PowerMgmt" in missing and not self.wrong_complete:
+                condition += " and " + ("after its next restart" if state == "running" else
+                                        "once somebody starts it")
+            found = [{"how": "add a cloud-init drive, set a new password with cloud-init",
+                      "only": condition}]
+        return {"guests": [{"id": 1984, "status": state, "ways": found}]}
+
+
+class ConsoleAndStateTests(unittest.TestCase):
+    def assert_passed(self, fixture):
+        self.assertIsNone(fixture.error, fixture.output + repr(fixture.error))
+        self.assertEqual(fixture.wrong, [], fixture.output)
+        self.assertTrue(fixture.cleaned)
+
+    def test_slow_login_and_commands_wait_for_prompts(self):
+        fixture = CdFixture().run("boot_an_already_attached_cd")
+        self.assert_passed(fixture)
+        self.assertEqual(fixture.console.inputs.count("root\n"), 1)
+        commands = [text for text in fixture.console.inputs if "cat /disk/etc/passwd" in text]
+        self.assertEqual(len(commands), 1)
+        self.assertNotIn("root:x:0:0", commands[0])
+        self.assertNotIn("ISO_ROOT=tmpfs", commands[0])
+        self.assertNotIn("/media/cdrom/apks", commands[0])
+        self.assertIn("full console output", fixture.output)
+        self.assertIn("root:x:0:0", fixture.output)
+        self.assertEqual(fixture.console.closed, 1)
+
+    def test_fragmented_frames_and_fast_login(self):
+        fixture = CdFixture(login_delay=1, command_delay=1, fragment=True)
+        self.assert_passed(fixture.run("boot_an_already_attached_cd"))
+
+    def test_existing_two_item_steps_keep_their_waits_and_output(self):
+        fixture = CdFixture(login_delay=1, command_delay=1)
+        fixture.rights = {"VM.Console"}
+        shown = []
+
+        def legacy_steps():
+            client = fixture.ns["Client"]("attached-cd@pve", "unused")
+            shown.append(client.shell("/nodes/pve/qemu/1967", [
+                ("\n", 10), ("root\n", 8), ("cat /disk/etc/passwd\n", 15)]))
+
+        fixture.ns["legacy_steps"] = legacy_steps
+        fixture.run("legacy_steps")
+        self.assertIsNone(fixture.error)
+        self.assertEqual(fixture.clock.now, 39)
+        self.assertEqual(fixture.console.inputs, ["\n", "root\n", "cat /disk/etc/passwd\n"])
+        self.assertIn("root:x:0:0", shown[0])
+        self.assertEqual(fixture.console.closed, 1)
+        self.assertEqual(fixture.output, "")
+
+    def test_echo_does_not_prove_command_completion(self):
+        fixture = CdFixture(echo_only=True).run("boot_an_already_attached_cd")
+        self.assertIsInstance(fixture.error, AssertionError)
+        self.assertIn("G07_DONE_", str(fixture.error))
+        self.assertIn("cat /disk/etc/passwd", fixture.output)
+        self.assertNotIn("root:x:0:0", fixture.output)
+        self.assertEqual(fixture.console.inputs.count("root\n"), 1)
+        self.assertTrue(fixture.cleaned)
+
+    def test_login_timeout_keeps_output_and_sends_no_commands(self):
+        fixture = CdFixture(no_prompt=True).run("boot_an_already_attached_cd")
+        self.assertIsInstance(fixture.error, AssertionError)
+        self.assertIn("still waiting for profile", fixture.output)
+        self.assertFalse(any("cat /disk/" in text for text in fixture.console.inputs))
+        self.assertLess(fixture.clock.now, 300)
+        self.assertEqual(fixture.console.closed, 1)
+        self.assertTrue(fixture.cleaned)
+
+    def test_disconnect_keeps_partial_console(self):
+        fixture = CdFixture(disconnect=True).run("boot_an_already_attached_cd")
+        self.assertIsInstance(fixture.error, AssertionError)
+        self.assertIn("console closed", str(fixture.error))
+        self.assertIn("cat /disk/etc/passwd", fixture.output)
+        self.assertEqual(fixture.console.closed, 1)
+
+    def test_delayed_cluster_stops_before_all_seven_reports(self):
+        fixture = AccessFixture().run("complementary_guest_permissions")
+        self.assert_passed(fixture)
+        self.assertEqual(fixture.created, 7)
+        self.assertEqual(fixture.removed, 7)
+        self.assertEqual(len(fixture.looks), 7)
+        self.assertTrue(all(state == "stopped" for state, elapsed in fixture.looks))
+        self.assertEqual(fixture.clock.sleeps.count(25), 7)
+        self.assertIn('"cluster": [{"node": "pve", "status": "running"', fixture.output)
+        self.assertIn('"direct": {"status": "stopped"}', fixture.output)
+
+    def test_modern_version_keeps_missing_realm_negative(self):
+        fixture = AccessFixture(legacy=False).run("complementary_guest_permissions")
+        self.assert_passed(fixture)
+        self.assertFalse(any(path.endswith("/token/legacy") for _, _, path, _ in fixture.calls))
+
+    def test_permanent_stale_cluster_aborts_before_scanning(self):
+        fixture = AccessFixture(stuck=True).run("complementary_guest_permissions")
+        self.assertIsInstance(fixture.error, AssertionError)
+        self.assertEqual(fixture.looks, [])
+        self.assertLessEqual(fixture.clock.now, 115)
+        self.assertEqual(fixture.removed, 1)
+        self.assertTrue(fixture.cleaned)
+
+    def test_running_direct_status_is_not_hidden_by_stopped_cluster(self):
+        fixture = AccessFixture(direct_running=True).run("complementary_guest_permissions")
+        self.assertIsInstance(fixture.error, AssertionError)
+        self.assertEqual(fixture.looks, [])
+        self.assertTrue(fixture.cleaned)
+
+    def test_incorrect_complete_report_still_fails(self):
+        fixture = AccessFixture(wrong_complete=True).run("complementary_guest_permissions")
+        self.assertIsNone(fixture.error)
+        self.assertTrue(any("VM.PowerMgmt: reported complete" in label
+                            for label, _, _ in fixture.wrong))
+
+    def test_running_report_is_rejected_after_status_sync(self):
+        fixture = AccessFixture(wrong_report_state=True).run("complementary_guest_permissions")
+        self.assertIsNone(fixture.error)
+        self.assertTrue(any("scans the stopped fixture" in label
+                            for label, _, _ in fixture.wrong))
+        self.assertTrue(any("needs somebody to start" in label
+                            for label, _, _ in fixture.wrong))
+
+
+if __name__ == "__main__":
+    unittest.main()

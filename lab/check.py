@@ -80,8 +80,12 @@ class Client:
             time.sleep(2)
         return "timeout"
 
-    def shell(self, base, commands, seconds=60):
-        """Open the text console and type commands. Returns everything it shows."""
+    def shell(self, base, commands, seconds=60, trace=None):
+        """Type (text, wait) steps, or wait for a regex in (text, wait, regex) steps.
+
+        A regex step must finish before the next input is sent. trace prints all
+        console output, including partial output on a timeout or a broken connection.
+        """
         import socket
 
         status, data = self("POST", base + "/termproxy")
@@ -140,16 +144,52 @@ class Client:
             rest.extend(got)
             return messages().decode("utf-8", "replace")
 
+        captured = []
+
+        def read_prompt(wait, prompt):
+            end, parts = time.monotonic() + wait, []
+            while True:
+                part = messages().decode("utf-8", "replace")
+                parts.append(part)
+                captured.append(part)
+                text = "".join(parts)
+                plain = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+                if re.search(prompt, plain):
+                    return text
+                left = end - time.monotonic()
+                assert left > 0, f"console did not reach {prompt!r} within {wait} seconds"
+                raw.settimeout(min(1, left))
+                try:
+                    part = raw.recv(65536)
+                except (TimeoutError, socket.timeout):
+                    continue
+                assert part, f"console closed before {prompt!r}"
+                rest.extend(part)
+
         hello = []
-        shown = read(2)
-        assert "101" in shown.split("\r\n")[0], shown[:300]
-        send(f"{data['user']}:{data['ticket']}\n")
-        shown = read(4)
-        for text, wait in commands:
-            send(f"0:{len(text.encode())}:{text}")
-            shown += read(wait)
-        raw.close()
-        return shown
+        try:
+            shown = read(2)
+            assert "101" in shown.split("\r\n")[0], shown[:300]
+            send(f"{data['user']}:{data['ticket']}\n")
+            shown = read(4)
+            captured.append(shown)
+            for step in commands:
+                text, wait, *prompt = step
+                if trace:
+                    print(f"    {trace}: waiting up to {wait}s for " +
+                          (repr(prompt[0]) if prompt else "console output"), flush=True)
+                send(f"0:{len(text.encode())}:{text}")
+                if prompt:
+                    shown += read_prompt(wait, prompt[0])
+                else:
+                    part = read(wait)
+                    captured.append(part)
+                    shown += part
+            return shown
+        finally:
+            raw.close()
+            if trace:
+                print(f"    {trace}: full console output {''.join(captured)!r}", flush=True)
 
 
 def settle():
@@ -1772,12 +1812,13 @@ def roles_that_can_change():
         me = user("keeper4")
         node(f"pveum acl modify /access --propagate {spread} --users keeper4@pve --roles RoleKeeper")
         r, c = look(*me), Client(*me)
+        first = "put every right into the role RoleKeeper"
         if NINE:
             join = "add keeper4@pve to the group "
-            same(f"roles: on /access, {spread}: claimed", {f'put every right into the role Small and {join}"small"',
-                                                           f'{join}"admins", which can do everything'} <= set(full(r)), True)
+            same(f"roles: on /access, {spread}: claimed", {f'{first} and the role Small and {join}"small"',
+                                                           f'{first} and {join}"admins", which can do everything'} <= set(full(r)), True)
         else:
-            same(f"roles: on /access, {spread}: claimed", full(r), [ROOT_TOKEN])
+            same(f"roles: on /access, {spread}: claimed", full(r), [f"{first} and {ROOT_TOKEN}"])
         same(f"roles: on /access, {spread}: may not join yet", c("PUT", "/access/users/keeper4@pve", groups="small", append=1)[0], 403)
         same(f"roles: on /access, {spread}: its own role", c("PUT", "/access/roles/RoleKeeper", append=1, privs="Permissions.Modify")[0], 200)
         same(f"roles: on /access, {spread}: every right there",
@@ -4514,6 +4555,23 @@ def permissions_of_the_gone():
             same("gone user: is admin", admin_now(Client("ghost@pve", "ghost-password")), True)
         node(f"pveum group delete ghosts; pveum user delete ghost@pve; sed -i '/ghost/d' /etc/pve/user.cfg; sleep 5", check=False)
     node("pveum acl modify / --groups admins --roles Administrator")
+    # The sync of a realm can also leave the name of a user in a group. Nobody can be this user until somebody makes it again.
+    role("OnlyUsers", "User.Modify")
+    node("pveum user delete maker@pve; pveum group add keepers; pveum acl modify / --groups keepers --roles Administrator", check=False)
+    me = user("maker", ("/access", "PVEAuditor"), ("/access/groups/keepers", "OnlyUsers"))
+    c = Client(*me)
+    node("sed -i 's/^group:keepers:.*/group:keepers:lost@pve::/' /etc/pve/user.cfg; sleep 5")
+    listed = [group.get("users") for group in c("GET", "/access/groups")[1] if group["groupid"] == "keepers"]
+    same("gone member: the group still has it", listed, ["lost@pve"])
+    r = look(*me)
+    same("gone member: not claimed", (full(r), "lost@pve" in str(r["maybe"]) + str(r["unknown"])), ([], False))
+    same("gone member: no token", makes_token(c, "lost@pve") in (200, True), False)
+    node("pveum user add lost@pve --password lost-password")
+    same("gone member: back in the group", admin_now(Client("lost@pve", "lost-password")), True)
+    way_in = full(look(*me))
+    same("gone member: back: claimed", way_in, [] if NINE else ["make an API token for lost@pve, who can do everything"])
+    same("gone member: back: a token on 8 only", makes_token(c, "lost@pve"), 403 if NINE else True)
+    node("pveum user delete lost@pve; pveum user delete maker@pve; pveum group delete keepers", check=False)
     # A group that takes rights away can be deleted.
     node("pveum group add shut; pveum acl modify /vms/100 --groups shut --roles NoAccess")
     role("StepAgent", f"VM.Audit {AGENT}")
@@ -4906,7 +4964,7 @@ def restore_without_a_missing_cd():
 def boot_an_already_attached_cd():
     """Boot the lab ISO without granting image access or permission to replace the CD."""
     import re
-    import time
+    import uuid
     root = Client(*ROOT)
     number = 1967
     gap = _PriorGap(root, {number}, "attached-cd", ("AttachedCd",))
@@ -4958,17 +5016,23 @@ def boot_an_already_attached_cd():
                 same(label + ": console refused", c("POST", base_path + "/termproxy")[0], 403)
                 continue
             # A stopped guest starts from its existing boot order; no setting is changed by c.
-            shown, end = "", time.time() + 300
-            while "login:" not in shown and time.time() < end:
-                shown = c.shell(base_path, [("\n", 10)])
-            assert "login:" in shown, "the attached ISO did not reach its console"
+            finished = uuid.uuid4().hex
             commands = ("printf 'ISO_ROOT='; awk '$2==\"/\"{print $3; exit}' /proc/mounts; "
                         "ls -d /media/*/apks; modprobe ext4; mkdir -p /disk; "
                         "for d in /dev/sda /dev/sda[1-9]; do "
                         "mount -o ro,noload $d /disk 2>/dev/null || continue; "
-                        "cat /disk/etc/passwd; umount /disk; done\n")
-            shown = c.shell(base_path, [("root\n", 8), (commands, 15)])
-            same(label + ": CD system is running", "/apks" in shown.replace("/*/apks", ""), True)
+                        "cat /disk/etc/passwd; umount /disk; done; "
+                        f"printf '\\n%s%s\\n' 'G07_DONE_' '{finished}'\n")
+            # Keep one connection and send each input once, only after its preceding prompt.
+            # The completion line is assembled by printf: an echoed command cannot match it.
+            shown = c.shell(base_path, [
+                ("\n", 300, r"(?:^|[\r\n])[^\r\n]*login:\s*$"),
+                ("root\n", 180, r"(?:^|[\r\n])[^\r\n]*[~/:][^\r\n]*# ?$"),
+                (commands, 180, rf"(?:^|[\r\n])G07_DONE_{finished}\r?\n"),
+            ], trace="G07 attached CD")
+            shown = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", shown)
+            same(label + ": CD system is running",
+                 bool(re.search(r"(?:^|[\r\n])/media/[^\s]*/apks[ \t]*[\r\n]", shown)), True)
             # An inserted CD can also be mounted by an installed disk system.
             # Require the live Alpine system's in-memory root, not only /apks.
             same(label + ": live system has a RAM root",
@@ -5085,6 +5149,28 @@ def _access_gap_cleanup(root, number, name, users, groups, roles):
     assert not errors, "\n".join(errors)
 
 
+def _access_gap_stopped(root, number, seconds=90):
+    """Wait for both views of a rebuilt fixture; never start or stop it here."""
+    settle()
+    began = time.monotonic()
+    while True:
+        status, direct = root("GET", f"/nodes/pve/qemu/{number}/status/current")
+        listed, resources = root("GET", "/cluster/resources", type="vm")
+        matches = [entry for entry in resources if str(entry.get("vmid")) == str(number)] \
+            if listed == 200 and isinstance(resources, list) else []
+        sample = {"vmid": number, "elapsed": round(time.monotonic() - began, 1),
+                  "direct_code": status, "direct": direct,
+                  "cluster_code": listed, "cluster": matches if listed == 200 else resources}
+        print("    G11 fixture state: " + json.dumps(sample, sort_keys=True), flush=True)
+        if (status == 200 and isinstance(direct, dict) and direct.get("status") == "stopped"
+                and len(matches) == 1 and matches[0].get("status") == "stopped"
+                and matches[0].get("type") == "qemu" and matches[0].get("node") == "pve"):
+            return
+        left = seconds - (time.monotonic() - began)
+        assert left > 0, f"G11 VM {number} did not become stopped in both status views"
+        time.sleep(min(5, left))
+
+
 def complementary_guest_permissions():
     """G11 candidate: one cloud-init API request needs both accounts' combined rights."""
     prefix, number = "qvg11", 1984
@@ -5132,15 +5218,23 @@ def complementary_guest_permissions():
                 _access_gap_acl(root, f"/vms/{number}", actor[0], names["Cloud"])
                 _access_gap_acl(root, f"/vms/{number}", target[0], names["Media"])
                 label = "G11 " + (missing or "complete")
+                _access_gap_stopped(root, number)
                 report = look(*actor)
+                guest = next((item for item in report["guests"] if item["id"] == number), {})
+                same(label + ": scans the stopped fixture", guest.get("status"), "stopped")
                 found = [step for guest in report["guests"] if guest["id"] == number
                          for step in guest["ways"] if "cloud-init drive" in step["how"]]
-                complete = any("once somebody" not in step.get("only", "") for step in found)
+                waits = ("once somebody", "after its next restart", "once it runs")
+                complete = any(not any(wait in step.get("only", "") for wait in waits)
+                               for step in found)
                 token_alternative = missing == "Realm.AllocateUser" and legacy_tokens
                 same(label + ": reported complete sequence", complete, missing is None or token_alternative)
                 for step in found:
                     same(label + ": keeps Cloudbase-Init condition",
                          "Cloudbase-Init" in step.get("only", ""), True)
+                    if missing == "VM.PowerMgmt":
+                        same(label + ": needs somebody to start the stopped fixture",
+                             "once somebody starts it" in step.get("only", ""), True)
                 secret = "changed-" + uuid.uuid4().hex
                 status, data = c("PUT", "/access/password", userid=target[0], password=secret,
                                  confirmation_password=actor[1])

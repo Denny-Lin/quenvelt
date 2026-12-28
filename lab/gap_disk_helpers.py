@@ -34,13 +34,13 @@ def disk_helper_gap_cases(lab, *, tag=None, first_vmid=835100,
     def node(*args):
         return lab.node(shlex.join([str(a) for a in args]))
 
-    def root(method, path, **params):
+    def root(method, path, /, **params):
         args = ["pvesh", method, path]
         for key, value in params.items():
             args += ["--" + key.replace("_", "-"), str(value)]
         return node(*args)
 
-    def data(path, **params):
+    def data(path, /, **params):
         return json.loads(root("get", path, output_format="json", **params))
 
     def must(label, actual, expected):
@@ -90,7 +90,7 @@ def disk_helper_gap_cases(lab, *, tag=None, first_vmid=835100,
         made_vms, created_storage, created_folder = set(), False, False
         objects, acls = [], []
 
-        def create(path, cleanup_path, **params):
+        def create(path, cleanup_path, /, **params):
             root("create", path, **params)
             objects.append(cleanup_path)
 
