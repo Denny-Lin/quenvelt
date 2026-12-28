@@ -15219,6 +15219,97 @@ class Always(unittest.TestCase):
             found = {way: quenvelt.SEVERAL.split(only or "") for way, only in found.items()}
             self.assertEqual(found, want, (mine, config, waits, status))
 
+    def test_a_device_that_another_node_may_not_have(self):
+        """Nobody checks the devices that a guest names by their path before it starts."""
+        dead = {"/nodes": [{"node": "one", "status": "offline"}, {"node": "two"}]}
+        shared = [{**store, "shared": 1} for store in (DISKS, BACKUPS)]
+        found = {"/nodes/one/storage": shared, "/nodes/two/storage": shared,
+                 "/nodes/two/network": [{"iface": "vmbr0", "type": "bridge"}]}
+        named = "bk:backup/vzdump-{}-100-2026_01_01-01_00_00.{}"
+        lxc = "rootfs: disks:vm-100-disk-0\nunprivileged: 1\n"
+        for kind, end, saved, line, path in (
+            ("lxc", "tar", lxc, "dev0: /dev/dri/renderD128,gid=104", "/dev/dri/renderD128"),
+            ("lxc", "tar", lxc, "dev1: path=/dev/fuse", "/dev/fuse"),
+            ("qemu", "vma", "agent: 1\n", "serial0: /dev/ttyUSB0", "/dev/ttyUSB0"),
+            ("qemu", "vma", "agent: 1\n", "parallel1: /dev/parport0", "/dev/parport0"),
+            ("qemu", "vma", "agent: 1\n", "serial0: socket", None),
+        ):
+            backups = [{"volid": named.format(kind, end), "vmid": 100, "ctime": 1}]
+            answers = {**found, **{f"/nodes/{node}/storage/bk/content?backup": backups
+                                   for node in ("one", "two")},
+                       **{f"/nodes/{node}/vzdump/extractconfig": saved + line
+                          for node in ("one", "two")}}
+            for nodes, away in ((dead, True), ({}, False)):
+                ways = self.only(kind, {}, ["VM.Backup"], new=[*self.NEW, "VM.Config.Options"],
+                                 stores=shared, status="stopped", more={**answers, **nodes})
+                copies = {way: only or "" for way, only in ways.items() if "new guest" in way}
+                self.assertEqual(len(copies), 1, (kind, line, away))
+                (way, only), = copies.items()
+                self.assertEqual("on node two" in way, away)
+                self.assertEqual("/dev/" in only, bool(away and path), (line, only))
+                self.assertIn(f"if node two has {path}" if away and path else "", only)
+
+    def test_a_quota_and_a_container_without_privileges(self):
+        """Such a container does not start, so nobody can make one from it with fewer."""
+        base = {"rootfs": "disks:vm-100-disk-0", "net0": self.LXC["net0"]}
+        flag, sure = "with unprivileged=1 ", "back it up, restore it {}as a new guest and open that"
+        for config, version, words in (
+            ({}, "9.3.1", flag), ({"mp0": "disks:vm-100-disk-1,mp=/d,backup=1"}, "9.3.1", flag),
+            ({"mp0": "disks:vm-100-disk-1,mp=/d,backup=1,quota=1"}, "9.3.1", None),
+            ({"mp0": "disks:vm-100-disk-1,mp=/d,backup=1,quota=1"}, "8.4.21", ""),
+            ({"rootfs": "disks:vm-100-disk-0,quota=1"}, "9.3.1", None),
+            # This one is not in the backup.
+            ({"mp0": "disks:vm-100-disk-1,mp=/d,quota=1"}, "9.3.1", "without mp0 and " + flag),
+        ):
+            ways = self.only("lxc", {**base, **config}, ["VM.Backup"], version, status="stopped",
+                             new=[*self.NEW, "VM.Config.Options"])
+            self.assertEqual([*ways], [] if words is None else [sure.format(words)], config)
+
+    def test_a_new_cd_does_not_bring_a_network(self):
+        """It takes the place of one that is gone, but the machine can lack more than that."""
+        cd = "start it from another CD and open its disk"
+        shell = "restart it and start a root shell from its boot menu"
+        lost = {"ide2": "cds:iso/gone.iso,media=cdrom"}
+        net = {"net0": "virtio=AA:BB:CC:00:00:01,bridge=gone0"}
+        there = {"/nodes/one/storage/cds/content?iso": [{"volid": "cds:iso/x.iso"}]}
+        opens = "if its disk is not encrypted and one of the CD images starts a system"
+        menu = "if neither its boot menu nor its disk has a password"
+        first, waits = "take out its CD, ", ["if node one has gone0"]
+        for config, takes, more in (
+            ({}, "", []), (lost, first, []), (net, "", waits), ({**lost, **net}, first, waits),
+        ):
+            found = self.only(
+                "qemu", {**self.QEMU, **config}, ["VM.Console", "VM.PowerMgmt", "VM.Config.CDROM"],
+                stores=[DISKS, ISOS], more=there, status="stopped",
+                above={"/sdn/zones": ["SDN.Audit"]})
+            self.assertEqual({way: quenvelt.SEVERAL.split(only) for way, only in found.items()},
+                             {cd: [opens, *more], takes + shell: [menu, *more]}, config)
+
+    def test_a_setting_that_it_deletes(self):
+        """The machine does not need the files that this one names any more."""
+        config = {**self.DRIVE, "cicustom": "user=far:snippets/u.yaml"}
+        far = {"storage": "far", "type": "dir", "content": "snippets", "active": 0}
+        self.assertEqual(
+            self.only("qemu", config, ["VM.Config.Cloudinit", "VM.Console", "VM.PowerMgmt"],
+                      stores=[DISKS, far], status="stopped"), {
+                "delete its setting cicustom, set a new password or SSH key with cloud-init and "
+                "restart it": CLOUD,
+                "restart it and start a root shell from its boot menu": "if neither its boot menu "
+                "nor its disk has a password and once storage far works on node one"})
+
+    def test_more_rights_on_the_guest_that_helps(self):
+        """They bring no condition. It can start that one from a CD of its own as before."""
+        few = ["VM.Config.Disk", "VM.Config.CDROM", "VM.PowerMgmt", "VM.Console"]
+        disk = {"scsi0": "disks:vm-101-disk-0", "ostype": "l26"}
+        rights = {"/storage/cds": ["Datastore.AllocateTemplate", AUDIT],
+                  "/storage/disks": WHOLE_STORAGE}
+        way = "attach its disk to guest 101 and open it there"
+        for mine in (few, [*few, AGENT_RIGHT, "VM.Config.Options"]):
+            found = self.only("qemu", self.QEMU, (), other=(disk, mine), status="stopped",
+                              stores=[DISKS, ISOS], paths=rights)
+            self.assertIn(way, found)
+            self.assertNotIn("if it gets into", found[way], mine)
+
 
 if __name__ == "__main__":
     unittest.main()
