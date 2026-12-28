@@ -769,7 +769,7 @@ def copier():
     step = next(g["ways"] for g in look(*me)["guests"] if g["id"] == 200)
     # Version 9 also restores it without a network, as above, so the old one does not matter.
     same("copier 2: claims it", [(w["how"], w.get("only")) for w in step],
-         [(COPY, None if NINE else "if the network vmbr9 is still there")])
+         [(COPY, None if NINE else "if vmbr9 is a bridge of the node and not a network of a zone")])
     again["net0"] = "name=eth0,bridge=vmbr9"
     same("copier 2: restores", c.task("POST", "/nodes/pve/lxc", vmid=900, **again), "OK")
     same("copier 2: switches the console", c("PUT", "/nodes/pve/lxc/900/config", cmode="shell")[0], 200)
@@ -1038,12 +1038,12 @@ def zones():
     same("zones: what the node lists", [n["iface"] for n in nets], ["vmbr0"])
     same("zones: only claimed with a condition", "if office is a bridge of the node and not a network of a zone" in str(r["guests"]), True)
     same("zones: refused", c("POST", "/nodes/pve/qemu/101/clone", **given)[0], 403)
-    for name, path, shown in (("clerk3", "/sdn", "not-listed"), ("clerk2", "/sdn/zones/campus", "campus")):
+    for name, path, shown in (("clerk3", "/sdn", "the network office"), ("clerk2", "/sdn/zones/campus", "/sdn/zones/campus/office")):
         me = user(name, ("/vms/101", "CtClone"), ("/pool/farm", "PoolMaker"), ("/storage/disks", "PVEDatastoreUser"), (path, "NetUse"))
         r, c = look(*me), Client(*me)
         same(f"zones: {name} does not see the network", c("GET", "/cluster/sdn/vnets")[1], [])
         same(f"zones: {name} claimed", ways(r, 101), want)
-        same(f"zones: {name} names it", f"SDN.Use on /sdn/zones/{shown}/office" in str(r["guests"]), True)
+        same(f"zones: {name} names it", f"SDN.Use on {shown}'" in str(r["guests"]), True)
         same(f"zones: {name} clones it", c.task("POST", "/nodes/pve/qemu/101/clone", **given), "OK")
         node("qm destroy 910")
 
