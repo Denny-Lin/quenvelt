@@ -170,10 +170,11 @@ These conditions are common:
 | `once the waiting change of the network web is applied` | no node has this network before that |
 | `if it knows the name of a backup` | the account can use the backup, but cannot list it |
 | `if node two can run it` | `quenvelt` only compares the storages and networks that the account can see. It does not know if the container starts on this node |
-| `if node two has local:iso/cd.iso` | the guest has this file in its settings (a CD image, a script or a file for cloud-init), and it does not start on a node where the file is missing, such as a CD image that somebody deleted. `if node two has vmbr1 too` is the same for a network |
-| `once storage disks works on node one` | a disk or file that the guest needs is in a storage that is disabled or does not work on this node, or that somebody removed. Before pve-container 6.1.11, it is also needed when a backup replaces a container, as the node deletes the old disks |
+| `if node two has local:iso/cd.iso` | the guest has this file in its settings (a CD image, a script or a file for cloud-init), and it does not start on a node where the file is missing, such as a CD image that somebody deleted. `if node two has vmbr1 too` is the same for a network, and so is `if node one has vmbr1` for a guest that is off, whose network its own node does not list any more |
+| `once storage disks works on node one` | a disk, a file or the saved memory that the guest needs is in a storage that is disabled or does not work on this node, or that somebody removed. Before pve-container 6.1.11, it is also needed when a backup replaces a container, as the node deletes the old disks |
 | `once storage disks is for disks of virtual machines again` | the settings of this storage do not allow `Disk image` as content now, or `VM Disk` in newer versions. A virtual machine with a disk there does not start |
-| `once node one has the device gpu again` | the virtual machine uses this mapped device or folder. It does not start, because the mapping has no entry for this node, or a wrong one, for example after a change of the hardware |
+| `once storage disks is for disks of containers again` | the settings of this storage do not allow `Container` as content now, or `Container Volume` in newer versions. A container with a disk there does not start or move to another node. If the disk is a folder, as on ZFS, it still starts |
+| `once node one has the device gpu again` | the virtual machine uses this mapped device or folder. It does not start, because somebody deleted the mapping, or because it has no entry for this node or a wrong one, for example after a change of the hardware |
 | `if it has no linked clones` | since qemu-server 9.2.25, the template of a virtual machine cannot be turned back while it has linked clones |
 
 These words can also be in the answer:
