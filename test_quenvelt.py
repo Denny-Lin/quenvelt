@@ -1502,6 +1502,33 @@ class Guests(unittest.TestCase):
         drive = {"ide2": "disks:vm-100-cloudinit,media=cdrom"}
         self.assertNotIn("add", str(self.ways([*mine, "VM.PowerMgmt"], drive)))
 
+    def test_boot_from_a_cd_that_is_already_attached(self):
+        """Choosing an existing CD needs no right to replace its medium or upload another."""
+        mine = ["VM.PowerMgmt", "VM.Console"]
+        words = "start it from an attached CD and open its disk"
+        for version in ("8.4.21", "9.3.1"):
+            for drive in ("ide2", "sata0", "scsi1"):
+                with self.subTest(version=version, drive=drive):
+                    config = {"ostype": "win11", drive: "cds:iso/recovery.iso,media=cdrom"}
+                    found = self.ways(mine, config, version=version)
+                    self.assertEqual(how(found), [words])
+                    self.assertEqual(set(found[0]["needs"]), set(mine))
+                    self.assertIn("if it can boot a system from an attached CD", found[0]["only"])
+                    self.assertIn(quenvelt.ENCRYPTED, found[0]["only"])
+                    for missing in mine:
+                        self.assertEqual(self.ways([r for r in mine if r != missing], config,
+                                                   version=version), [])
+            for value in ("none,media=cdrom", "cdrom", "disks:vm-100-cloudinit,media=cdrom",
+                          "disks:vm-100-disk-0"):
+                with self.subTest(version=version, excluded=value):
+                    self.assertEqual(self.ways(mine, {"ostype": "win11", "ide2": value},
+                                               version=version), [])
+            config = {"ostype": "win11", "ide2": "cds:iso/recovery.iso,media=cdrom", "vga": "none"}
+            self.assertEqual(self.ways(mine, config, version=version), [])
+            found = self.ways([*mine, "VM.Config.HWType"], config, version=version)
+            self.assertEqual(how(found), ["delete its setting vga, " + words])
+            self.assertIn("VM.Config.HWType", found[0]["needs"])
+
     def test_a_missing_cloud_init_drive_on_windows(self):
         """Adding the drive uses the same rights; the guest still needs Cloudbase-Init."""
         mine = ["VM.Config.Cloudinit", "VM.Config.CDROM", "VM.PowerMgmt"]
@@ -5450,7 +5477,10 @@ class Guests(unittest.TestCase):
                 stores=[DISKS, BACKUPS, cds], guest={"status": status, "lock": lock},
                 new=["VM.Allocate", "VM.Console", "VM.PowerMgmt", *new],
                 **{"/nodes/one/storage/cds/content?iso": [{"volid": name} for name in images]})
-            return {step["how"]: (step.get("only"), step["needs"]) for step in found}
+            # Existing boot-menu and backup behavior remains covered here. The separate
+            # attached-CD method has its own missing-file and pending-media cases.
+            return {step["how"]: (step.get("only"), step["needs"]) for step in found
+                    if quenvelt.ATTACHED_CD not in step["how"]}
 
         self.assertEqual(look(images=[image]), {restart: (menu, ["VM.Console", "VM.PowerMgmt"])})
         # A reset does not read the image again, but a start does.
@@ -5496,6 +5526,72 @@ class Guests(unittest.TestCase):
                 copy = "back it up, restore it as a new guest and open that"
                 self.assertEqual({how: only for how, (only, _) in found.items()},
                                  {reset: menu, copy: f"{works} and {menu}"})
+
+    def test_booting_an_attached_cd_that_has_disappeared(self):
+        """A reset keeps the open medium; a fresh start must wait for the missing file."""
+        config = {"ostype": "win11", "ide2": "cds:iso/x.iso,media=cdrom"}
+        mine = ["VM.PowerMgmt", "VM.Console"]
+        for status in ("running", "stopped"):
+            for extra in ([], ["VM.Config.CDROM"]):
+                with self.subTest(status=status, extra=extra):
+                    found = self.ways([*mine, *extra], config, stores=[ISOS],
+                                      paths={"/storage/cds": [AUDIT]}, guest={"status": status})
+                    self.assertEqual(len(found), 1)
+                    text = "start it from an attached CD and open its disk"
+                    self.assertEqual(found[0]["how"],
+                                     ("reset it and " if status == "running" else "") + text)
+                    self.assertEqual("if node one has cds:iso/x.iso" in found[0]["only"],
+                                     status == "stopped")
+                    self.assertNotIn("take out its CD", found[0]["how"])
+
+    def test_a_restore_can_remove_a_missing_cd_before_starting(self):
+        """Creation-time start does not hide the right to start after changing the copy."""
+        config = {"ostype": "l26", "scsi0": "disks:vm-100-disk-0",
+                  "ide2": "cds:iso/recovery.iso,media=cdrom"}
+        target = ["VM.Allocate", "VM.Console", "VM.PowerMgmt", "VM.Config.CDROM"]
+        answers = {"/nodes/one/storage/bk/content?backup": [backup(100, 1)],
+                   SAVED: "\n".join(f"{key}: {value}" for key, value in config.items())}
+        for version in ("8.4.21", "9.3.1"):
+            for missing in (None, *target):
+                with self.subTest(version=version, missing=missing):
+                    found = self.copy([], config, "qemu", version=version,
+                                      new=[r for r in target if r != missing],
+                                      stores=[DISKS, BACKUPS, ISOS],
+                                      paths={"/storage/cds": [AUDIT],
+                                             "/storage/bk": [AUDIT, "Datastore.Allocate"]},
+                                      guest={"status": "stopped"}, **answers)
+                    self.assertEqual(bool(found), missing is None, found)
+                    if found:
+                        self.assertIn("take out its CD", found[0]["how"])
+                        self.assertIn("VM.PowerMgmt", str(found[0]["needs"]))
+                        self.assertIn("VM.Config.CDROM", str(found[0]["needs"]))
+                        self.assertNotIn("cds:iso/recovery.iso", found[0].get("only", ""))
+
+    def test_a_copy_cannot_remove_the_cd_that_it_needs(self):
+        """The way into the copy must still exist after taking out a missing medium."""
+        image = "cds:iso/recovery.iso"
+        config = {"ostype": "win11", "scsi0": "disks:vm-100-disk-0",
+                  "ide2": image + ",media=cdrom"}
+        target = ["VM.Allocate", "VM.Console", "VM.PowerMgmt", "VM.Config.CDROM"]
+        for version in ("8.4.21", "9.3.1"):
+            for restored in (False, True):
+                for present in (False, True):
+                    with self.subTest(version=version, restored=restored, present=present):
+                        paths = {"/storage/cds": [AUDIT]}
+                        answers = {"/nodes/one/storage/cds/content?iso":
+                                   [{"volid": image}] if present else []}
+                        if restored:
+                            paths["/storage/bk"] = [AUDIT, "Datastore.Allocate"]
+                            answers.update({
+                                "/nodes/one/storage/bk/content?backup": [backup(100, 1)],
+                                SAVED: "\n".join(
+                                    f"{key}: {value}" for key, value in config.items()),
+                            })
+                        found = self.copy([] if restored else ["VM.Clone"], config, "qemu",
+                                          new=target, stores=[DISKS, BACKUPS, ISOS], paths=paths,
+                                          version=version, guest={"status": "stopped"}, **answers)
+                        self.assertEqual(bool(found), present, found)
+                        self.assertFalse(any("take out its CD" in s["how"] for s in found))
 
     def test_a_restore_deletes_the_old_disks_of_a_container(self):
         """Older versions stop if they cannot, and the container is gone then."""
@@ -7369,6 +7465,40 @@ class Waiting(unittest.TestCase):
         found = self.ways(["VM.Console", "VM.Config.CPU"], {"cmode": "shell"}, {"cmode": "tty"},
                           "lxc", status="stopped")
         self.assertEqual(found, [])
+
+    def test_attached_cd_with_a_pending_ejection(self):
+        """Reset can retain the open CD, but cannot apply a new screen at the same time."""
+        rights = ["VM.Console", "VM.PowerMgmt"]
+        current = {"ostype": "win11", "ide2": "cds:iso/recovery.iso,media=cdrom"}
+        pending = {"ide2": "none,media=cdrom"}
+        found = self.ways(rights, current, pending)
+        self.assertEqual(how(found), [
+            "reset it and start it from an attached CD and open its disk"])
+        self.assertEqual(self.ways(rights, current, pending, status="stopped"), [])
+        self.assertEqual(self.ways([*rights, "VM.Config.HWType"],
+                                   {**current, "vga": "none"}, pending), [])
+        found = self.ways(rights, current, pending, status="unknown", more={
+            "/nodes/one/qemu/100/status/current": quenvelt.Refused(403, "hidden")})
+        self.assertEqual(how(found), [
+            "reset it and start it from an attached CD and open its disk"])
+        self.assertIn("if it runs now", found[0]["only"])
+
+    def test_a_pending_cd_needs_its_file_but_reset_keeps_the_current_one(self):
+        rights = ["VM.Console", "VM.PowerMgmt"]
+        image = "cds:iso/recovery.iso,media=cdrom"
+        current = {"ostype": "win11", "ide2": "none,media=cdrom"}
+        for status in ("running", "stopped"):
+            found = self.ways(rights, current, {"ide2": image}, status=status,
+                              stores=[ISOS], paths={"/storage/cds": [AUDIT]})
+            self.assertEqual(len(found), 1)
+            self.assertIn("if node one has cds:iso/recovery.iso", found[0]["only"])
+            self.assertNotIn("reset", found[0]["how"])
+            self.assertNotIn("boot", found[0])  # internal settings stay out of the public result
+        found = self.ways(rights, {**current, "ide2": image, "cores": 1}, {"cores": 2},
+                          stores=[ISOS], paths={"/storage/cds": [AUDIT]})
+        reset = next(s for s in found if s["how"].startswith("reset it and "))
+        self.assertNotIn("if node one has cds:iso/recovery.iso", reset["only"])
+        self.assertNotIn("boot", reset)
 
     def test_pending_os_type_keeps_distinct_software_conditions(self):
         """Neither Cloudbase-Init nor cloud-init can stand in for the other."""
@@ -14760,6 +14890,259 @@ class Certificate(unittest.TestCase):
         with mock.patch.object(quenvelt.socket, "create_connection", side_effect=OSError("gone")):
             with self.assertRaisesRegex(quenvelt.Failure, "no answer from .*gone"):
                 api._fingerprint()
+
+
+class Always(unittest.TestCase):
+    """A condition that is true for a whole guest is on each way that needs it, and it hides none
+    of those that the way has anyway.
+    """
+
+    LOCK = "once it is not locked any more (backup)"
+    OFF = "once somebody starts node one again"
+    NEW = ["VM.Allocate", "VM.PowerMgmt", "VM.Console", AGENT_RIGHT]
+    QEMU = {"ostype": "l26", "scsi0": "disks:vm-100-disk-0"}
+    AGENT = {**QEMU, "agent": 1}
+    DRIVE = {**QEMU, "ide2": "disks:vm-100-cloudinit,media=cdrom"}
+    LXC = {"rootfs": "disks:vm-100-disk-0", "unprivileged": 1,
+           "net0": "name=eth0,bridge=vmbr0,ip=dhcp"}
+    OLD = "/nodes/one/{}/100/snapshot"
+    SAVED_ONE = {"/nodes/one/storage/bk/content?backup": [backup(100, 1)],
+                 SAVED: "agent: 1\nscsi0: disks:vm-100-disk-0\n"}
+    # the kind, the rights on the guest, its settings, the rights in a pool and more answers
+    CASES = [
+        ("qemu", [AGENT_RIGHT, "VM.Config.Options", "VM.PowerMgmt"], QEMU, (), {}),
+        ("qemu", [AGENT_RIGHT, "VM.PowerMgmt"], AGENT, (), {}),
+        ("qemu", ["VM.Config.Cloudinit", "VM.Config.CDROM", "VM.PowerMgmt"], QEMU, (), {}),
+        ("qemu", ["VM.Config.CDROM", "VM.Console", "VM.PowerMgmt"], QEMU, (), {}),
+        ("qemu", ["VM.Snapshot", "VM.Config.Cloudinit", "VM.Config.CDROM"], DRIVE, (), {}),
+        ("qemu", ["VM.Snapshot.Rollback", AGENT_RIGHT, "VM.PowerMgmt"], {**QEMU, "parent": "old"},
+         (), {OLD.format("qemu"): [{"name": "old", "snaptime": 5}],
+              OLD.format("qemu") + "/old/config": AGENT}),
+        ("qemu", ["VM.Backup"], AGENT, (), {}),
+        ("qemu", ["VM.Clone"], AGENT, (), {}),
+        ("qemu", ["VM.Backup", "VM.Config.Cloudinit"], DRIVE, (), {}),
+        ("qemu", ["VM.Migrate", "VM.Config.Disk"], QEMU, (), {}),
+        ("qemu", ["VM.Allocate"], AGENT, NEW, {}),
+        ("qemu", ["VM.Backup", "VM.PowerMgmt"], AGENT, [AGENT_RIGHT, "VM.PowerMgmt"], SAVED_ONE),
+        ("qemu", ["VM.Allocate", "VM.Config.Options", "VM.PowerMgmt", AGENT_RIGHT],
+         {**AGENT, "template": 1, "scsi0": "tank:base-100-disk-0"}, (), {}),
+        ("lxc", ["VM.Console", "VM.Config.Options", "VM.PowerMgmt"], LXC, (), {}),
+        ("lxc", ["VM.Config.Options", "VM.PowerMgmt"], LXC, (), {}),
+        ("lxc", ["VM.Backup", "VM.PowerMgmt", "VM.Console"], LXC, (), {}),
+        ("lxc", ["VM.Allocate"], LXC, [*NEW, "VM.Config.Options"], {}),
+        ("lxc", ["VM.Allocate", "VM.Console", "VM.Config.Options", "VM.PowerMgmt"],
+         {**LXC, "template": 1, "rootfs": "tank:basevol-100-disk-0"}, (), {}),
+    ]
+
+    def look(self, case, version="9.3.1", status="stopped", lock=None, off=False, unread=False):
+        """The conditions of each way into guest 100."""
+        kind, mine, config, in_pool, more = case
+        about = {"status": "unknown" if off else status, **({"lock": lock} if lock else {})}
+        about.update({"template": 1} if "template" in config else {})
+        config = {**config, **({"lock": lock} if lock else {})}
+        stores = [DISKS, BACKUPS, ISOS, {"storage": "tank", "type": "zfspool",
+                                         "content": "images,rootdir"}]
+        rights = {"/vms/100": ["VM.Audit", *mine], "/storage/tank": [AUDIT],
+                  **{f"/storage/{name}": [AUDIT, *SPACE] for name in ("disks", "bk", "cds")},
+                  **{f"/sdn/zones/localnetwork{end}": ["SDN.Use"] for end in ("", "/vmbr0")},
+                  **({"/pool/lab": ["Pool.Allocate", "Pool.Audit", *in_pool]} if in_pool else {})}
+        answers = {
+            "/version": {"version": version}, "/pools": [{"poolid": "lab"}],
+            "/nodes": [{"node": "one", "status": "offline" if off else "online"}],
+            "/nodes/one/storage": stores, "/nodes/one/storage/bk/content?backup": [],
+            "/nodes/one/storage/cds/content?iso": [{"volid": "cds:iso/x.iso"}],
+            "/cluster/resources": [guest(100, kind, **about)],
+            f"/nodes/one/{kind}/100/config": quenvelt.Refused(500, "x") if unread else config,
+            **more}
+        fake = Fake(rights, {"/vms": () if in_pool else self.NEW}, answers=answers)
+        report = quenvelt.examine(fake, "bob@pve")
+        ways = next(entry for entry in report["guests"] if entry["id"] == 100)["ways"]
+        found = {}
+        for step in ways:
+            only = quenvelt.SEVERAL.split(step["only"]) if "only" in step else []
+            found.setdefault((step["how"], *step["needs"]), []).append({*only})
+        return found
+
+    def test_a_guest_that_is_locked(self):
+        for case in self.CASES:
+            for status in ("stopped", "running"):
+                if "template" in case[2] and status == "running":
+                    continue
+                free = self.look(case, status=status)
+                locked = self.look(case, status=status, lock="backup")
+                both = free.keys() & locked.keys()
+                self.assertTrue(both, case)
+                for way in both:
+                    for only in locked[way]:
+                        self.assertTrue(any(one <= only for one in free[way]), (way, only))
+                        if status == "stopped" and "restore its backup as" not in way[0]:
+                            self.assertIn(self.LOCK, only, way)
+
+    def test_a_node_that_is_off(self):
+        for case in self.CASES:
+            unread, off = self.look(case, unread=True), self.look(case, off=True)
+            for way in off:
+                for only in off[way]:
+                    self.assertIn(self.OFF, only, way)
+            for way in unread.keys() & off.keys():
+                for only in off[way]:
+                    lost = [one - only - {"once somebody starts it"} for one in unread[way]]
+                    self.assertIn(set(), lost, way)
+
+    def test_a_version_that_nobody_knows(self):
+        """What it says without a condition for the version works on each of them."""
+        words = re.compile("if (the server and )?node one runs? |with (qemu-server|pve-container) ")
+        for case in self.CASES:
+            known = [self.look(case, version) for version in ("9.3.1", "9.0.3", "8.4.21", "8.0.3")]
+            for way, found in self.look(case, "x").items():
+                for only in found:
+                    if not any(map(words.match, only)):
+                        for one in known:
+                            self.assertIn(way, one)
+                            self.assertTrue(any(each <= only for each in one[way]), (way, only))
+
+    def only(self, kind, config, mine, version="9.3.1", stores=(DISKS, BACKUPS), other=(),
+             new=(), pool=(), more=(), paths=(), **about):
+        """What each way into guest 100 has as its conditions. It may use all these storages."""
+        names = [store["storage"] for store in stores]
+        lists = {f"/nodes/one/storage/{store['storage']}/content?{content}": []
+                 for store in stores for content in store["content"].split(",")}
+        rights = {"/vms/100": ["VM.Audit", *mine],
+                  **{f"/storage/{name}": [AUDIT, *SPACE] for name in names},
+                  "/sdn/zones/localnetwork/vmbr0": ["SDN.Use"]}
+        rights.update({"/pool/lab": ["Pool.Allocate", "Pool.Audit", *pool]} if pool else {})
+        rights.update({"/vms/101": ["VM.Audit", *other[1]]} if other else {})
+        rights.update(paths)
+        answers = {
+            "/version": {"version": version}, "/pools": [{"poolid": "lab"}],
+            "/nodes/one/storage": [*stores], **lists,
+            "/cluster/resources": [guest(100, kind, **about), *([guest(101)] if other else [])],
+            f"/nodes/one/{kind}/100/config": config,
+            "/nodes/one/qemu/101/config": other[0] if other else {}, **dict(more)}
+        report = quenvelt.examine(Fake(rights, {"/vms": new}, answers=answers), "bob@pve")
+        first = next(entry for entry in report["guests"] if entry["id"] == 100)
+        return {step["how"]: step.get("only") for step in first["ways"]}
+
+    def test_conditions_that_come_together(self):
+        """Each of them has to be there, also if another part of the way has one too."""
+        far = {**DISKS, "storage": "far", "active": 0}
+        works = "once storage far works on node one"
+        again = "once storage {} is for disks of {} again"
+        machines = again.format("cds", "virtual machines")
+        disks, opens = (DISKS, ISOS, far), "run commands or set a password as root or SYSTEM " \
+            "with the guest agent"
+        agent = "if the agent {} in the guest and allows it"
+        runs, there = agent.format("runs"), agent.format("is installed")
+        lost = {**self.QEMU, "agent": 0, "scsi1": "far:vm-100-disk-1", "scsi2": "cds:vm-100-disk-2"}
+        may = [AGENT_RIGHT, "VM.Config.Options", "VM.PowerMgmt"]
+        new = [*self.NEW, "VM.Config.Options", "VM.Config.Disk"]
+        both = {**self.AGENT, "scsi1": "far:vm-100-disk-1"}
+        old = "/nodes/one/qemu/100/snapshot"
+        back = "go back to its snapshot old and start it, which loses everything newer, and "
+        menu = "if neither its boot menu nor its disk has a password"
+        nothing = "if no entry on /vms takes its rights away"
+        cd, net = "far:iso/x.iso,media=cdrom", "/sdn/zones/{}/{}".format
+        saved = {old: [{"name": "old", "snaptime": 5}], f"{old}/old/config": self.AGENT}
+        cases = [
+            (("qemu", {**self.DRIVE, "ostype": "win11"}, ["VM.Config.Cloudinit"]), {},
+             "set a new password or SSH key with cloud-init",
+             ["if Cloudbase-Init is installed in it", "after its next restart"]),
+            (("lxc", self.LXC, ["VM.Config.Options"], "x"), {},
+             "give it another start command, which runs as root",
+             ["if node one runs Proxmox VE 9", "with pve-container 6.0.15 or later",
+              "after its next restart"]),
+            (("lxc", self.LXC, ["VM.Migrate", "VM.Config.Disk"]),
+             {"stores": [{**DISKS, "content": "images"}]},
+             "migrate it to a Proxmox VE that you control, which stops it here, and open it there",
+             ["if the node can connect to that one", again.format("disks", "containers")]),
+            (("qemu", lost, may), {"stores": disks},
+             f"switch on the guest agent, restart it and {opens}", [there, works, machines]),
+            (("qemu", {**lost, "ide2": "cds:iso/x.iso,media=cdrom"}, [*may, "VM.Config.CDROM"]),
+             {"stores": disks},
+             f"take out its CD, switch on the guest agent, restart it and {opens}",
+             [there, works, machines]),
+            (("qemu", {**self.QEMU, "parent": "old"}, ["VM.Snapshot", AGENT_RIGHT]),
+             {"stores": [DISKS, far], "more": {**saved, f"{old}/old/config": both}},
+             back + opens, [works, runs]),
+            (("qemu", {**self.QEMU, "parent": "old"}, ["VM.Snapshot.Rollback", AGENT_RIGHT],
+              "9.1.0"), {"more": saved},
+             back + opens, ["with qemu-server before 9.1.10 or from 9.2.16 on", runs]),
+            (("qemu", {**self.QEMU, "parent": "old"}, ["VM.Snapshot.Rollback", "VM.Console"],
+              "9.1.0"), {"more": saved, "status": "stopped"},
+             f"{back}start a root shell from its boot menu",
+             ["with qemu-server older than 9.1.10", menu]),
+            (("qemu", self.DRIVE, ["VM.Snapshot", "VM.Config.Cloudinit"], "9.1.0"),
+             {"stores": [{**DISKS, "type": "lvmthin"}]},
+             "set a new password or SSH key with cloud-init and restart it with a snapshot",
+             ["with qemu-server before 9.1.10 or from 9.2.16 on", CLOUD]),
+            (("lxc", {**self.LXC, "mp0": "far:subvol-100-disk-1,mp=/d"}, ["VM.Backup"]),
+             {"stores": [DISKS, BACKUPS, far], "new": new},
+             "back it up, restore it without mp0 as a new guest and open that", [works]),
+            (("qemu", both, ["VM.Backup"]),
+             {"stores": [DISKS, BACKUPS, far], "status": "stopped",
+              "other": (self.QEMU, ["VM.Backup", *new])},
+             "back it up, restore it with allow-identity-mismatch=1 over guest 101, which is then "
+             "lost, and open that", [works, runs]),
+            (("qemu", self.AGENT, ["VM.Allocate", "VM.PowerMgmt"]),
+             {"new": new, "pool": ["VM.Config.Disk"]},
+             "move it into the pool lab and stop it, start its disk as a new guest and open that",
+             ["if it is in no other pool", there]),
+            (("qemu", {**self.QEMU, "parent": "old"}, ["VM.Snapshot", AGENT_RIGHT]),
+             {"stores": [DISKS, far],
+              "more": {**saved, f"{old}/old/config": {**self.AGENT, "ide2": cd}}},
+             back + opens, [works, runs]),
+            (("qemu", {**self.QEMU, "parent": "old"}, ["VM.Snapshot.Rollback", AGENT_RIGHT],
+              "9.1.0"),
+             {"stores": [DISKS, far], "more": {**saved, f"{old}/old/config": both}},
+             back + opens, [works, "with qemu-server before 9.1.10 or from 9.2.16 on", runs]),
+            (("qemu", {**self.QEMU, "parent": "old"}, ["VM.Snapshot.Rollback", AGENT_RIGHT],
+              "9.1.0"),
+             {"stores": [DISKS, far], "status": "stopped", "more": {
+                 **saved, f"{old}/old/config": {**both, "vmstate": "disks:vm-100-state-old"}}},
+             f"go back to its snapshot old, which loses everything newer, and {opens}",
+             [works, "with qemu-server older than 9.2.16", runs]),
+            (("qemu", both, ["VM.Clone"]), {"stores": [DISKS, far], "new": new},
+             "clone it as a new guest and open that", [works, runs]),
+            (("qemu", {**both, "scsi1": "far:vm-100-disk-1,backup=0"}, ["VM.Backup"]),
+             {"stores": [DISKS, BACKUPS, far], "status": "stopped", "new": new},
+             "back it up, restore it without scsi1 as a new guest and open that", [works, runs]),
+            (("qemu", {**self.AGENT, "lock": "backup"}, ["VM.PowerMgmt", "VM.Config.Disk"]),
+             {"lock": "backup", "new": new},
+             "stop it, start its disk as a new guest and open that", [self.LOCK, there]),
+            (("qemu", self.AGENT, ["VM.Config.Disk"]), {"status": "stopped", "pool": new},
+             "start its disk as a new guest in the pool lab and open that", [nothing, there]),
+            (("lxc", self.LXC, ["VM.Config.Disk"]),
+             {"status": "stopped", "pool": [*new, "VM.Config.CDROM"],
+              "stores": [{**DISKS, "type": "lvmthin"}, ISOS],
+              "more": {"/nodes/one/storage/cds/content?iso": [{"volid": "cds:iso/a.iso"}]}},
+             "attach its disk to a new guest in the pool lab and open it there",
+             ["for more than its files once somebody starts it", nothing,
+              "if one of the CD images starts Linux"]),
+            (("qemu", {**self.QEMU, "parent": "old", "lock": "backup"}, ["VM.Clone"]),
+             {"lock": "backup", "stores": [{**DISKS, "type": "lvmthin"}], "more": saved,
+              "new": ["VM.Allocate", "VM.PowerMgmt", AGENT_RIGHT]},
+             "clone its snapshot old as a new guest and open that", [self.LOCK, runs]),
+            (("lxc", self.LXC, ["VM.Backup"], "9.0.3"),
+             {"new": [*new, "VM.Config.Network"],
+              "paths": {net("localnetwork", "vmbr0"): [], net("green", "web/5"): ["SDN.Use"]},
+              "more": {"/cluster/sdn/vnets": [{"vnet": "web", "zone": "green"}],
+                       "/nodes/one/network": [{"iface": "vmbr0", "type": "bridge"}, {
+                           "iface": "web", "type": "vnet", "zone": "green"}]}},
+             "back it up, restore it as a new guest and open that",
+             ["with pve-container 6.0.14 or later"]),
+            (("qemu", self.AGENT, ()),
+             {"paths": {"/vms/100": ["VM.Backup", "VM.PowerMgmt", AGENT_RIGHT]},
+              "more": {**self.SAVED_ONE, "/cluster/resources": []}},
+             "restore its backup over itself, which deletes everything newer than the backup, "
+             "and open that", ["if it is still a virtual machine and not protected", runs]),
+            (("lxc", self.LXC, ["VM.Backup"], "9.1.0"), {"new": ["VM.Allocate", "VM.PowerMgmt"]},
+             "back it up, restore it as a new guest and open that",
+             ["with pve-container 6.1.16 or later", "if you can reach it with SSH"]),
+        ]
+        for given, more, way, conditions in cases:
+            found = self.only(*given, **more)
+            self.assertIn(way, found, given)
+            self.assertEqual(quenvelt.SEVERAL.split(found[way] or ""), conditions, way)
 
 
 if __name__ == "__main__":

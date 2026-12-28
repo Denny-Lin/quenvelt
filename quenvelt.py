@@ -140,6 +140,7 @@ SEVERAL = re.compile(" and (?=(?:if|once|after|with) )")  # between two conditio
 RESTORE = "restore its backup"
 TOO_MANY = "there are more changes of roles, groups and users than it tried"
 BOOT_SHELL = "start a root shell from its boot menu"
+ATTACHED_CD = "start it from an attached CD and open its disk"
 DRIVES = {"VM.Config.CDROM", "VM.Config.Disk"}  # to put in a CD or image, or add a drive
 DRIVE = r"(scsi|sata|ide|virtio)\d+"  # the settings of a virtual machine for its disks and CDs
 # All settings with a volume of the guest. In others, such as the notes, it is only text.
@@ -234,8 +235,9 @@ TWICE = re.compile(  # a condition that a later one says more precisely
 # What a way has only for the program: if it leads into a copy, this copy as a machine, the settings
 # that the guest has afterwards, None if nobody knows them, if it is only there for the disks of
 # other guests, as there is a better one, and once it is in another pool, the rights on the guest,
-# and those that come from the pool with their path.
-INSIDE = ("copy", "machine", "then", "spare", "after")
+# and those that come from the pool with their path. boot holds the settings used by a start
+# or reset, which can differ from the current settings if changes are waiting.
+INSIDE = ("copy", "machine", "then", "spare", "after", "boot")
 DISK_ELSEWHERE = (
     "it can start the disk of another guest, or a copy of it, as a new guest, but whether it can "
     "open the disk of this one there was not looked into"
@@ -2858,6 +2860,13 @@ def vm_ways(rights, config, cd, version, instead=None, image=None):
         how = "upload a disk image that opens the disk by itself and start it from that"
         needs = ["VM.Config.Disk", *power, *image]
         ways.append(way(how + other, *needs, only=also(ENCRYPTED, later)))
+    attached = any(
+        re.fullmatch(DRIVE, name) and is_cd(value) and file_of(value) not in ("", "none", "cdrom")
+        for name, value in (config or {}).items()
+    )
+    existing_cd = len(ways) == before and attached and screen is not None and {
+        "VM.PowerMgmt", "VM.Console"
+    } <= rights
     only, shell = has_open_menu(config, bool(shows)), BOOT_SHELL
     if "VM.Console" in rights and only:
         if power and (shows or "VM.Backup" not in power):
@@ -2866,6 +2875,14 @@ def vm_ways(rights, config, cd, version, instead=None, image=None):
             only = also("if Ctrl+Alt+Del restarts it", only, later if shows else None)
             how = f"{first}press Ctrl+Alt+Del on its console and {shell}"
             ways.append(way(how, "VM.Console", *shows, only=only))
+    if existing_cd:
+        # The boot menu can select a medium already attached to this guest. It need not
+        # replace the medium, change the boot order or have access to another CD image.
+        ways.append(way(
+            first + ATTACHED_CD, "VM.Console", *power, *shows,
+            only=also(ENCRYPTED, "if it can boot a system from an attached CD", screen or None),
+            boot=config,
+        ))
     if adds_drive and not has_drive:
         ways.append(adds_drive)
     if config is None:
@@ -3007,6 +3024,12 @@ def after_restart(direct, config, read_later, runs, power, sets=None, unsure=lam
         for step in every:  # a reset does not apply what waits
             if step["how"] == f"{again} and {BOOT_SHELL}":
                 ways.append({**step, "how": f"reset it and {BOOT_SHELL}"})
+    if needs == ["VM.PowerMgmt"] and not any(
+        step["how"] == f"reset it and {ATTACHED_CD}" for step in ways
+    ):
+        for step in every:
+            if step["how"] == ATTACHED_CD:
+                ways.append({**step, "how": f"reset it and {ATTACHED_CD}"})
     return ways
 
 
@@ -4416,7 +4439,7 @@ class Guests:
     def wait_for_disks(self, guest, config, mine, ways):
         """Add these conditions to the ways that read the disks or start the guest."""
         off, runs = self.without_disks(guest, config), guest.get("status") == "running"
-        boots = f"restart it and {BOOT_SHELL}", f"reset it and {BOOT_SHELL}"
+        boots = f"restart it and {BOOT_SHELL}", f"reset it and {BOOT_SHELL}", ATTACHED_CD
         reads = {"VM.PowerMgmt", "VM.Migrate", "VM.Backup", "VM.Snapshot", "VM.Snapshot.Rollback"}
         for step in ways:
             how, only, needs = step["how"], step.get("only", ""), step["needs"]
@@ -4426,9 +4449,9 @@ class Guests:
             own = RESTORE in how or "restore it" in how or "go back to" in how
             if goes_on or own or how.endswith(GIVES_ITSELF):
                 continue
-            its, moves = [config], "migrate it" in how or "moving it" in how
+            its, moves = [step.get("boot", config)], "migrate it" in how or "moving it" in how
             starts = not (step.get("copy") or how.startswith("reset it"))
-            if starts and "with a snapshot" not in how:
+            if "boot" not in step and starts and "with a snapshot" not in how:
                 its = [self.next_start(guest, config)]
                 if moves or "withdraw its" in how or "with a backup" in how:
                     its.append(config)
@@ -4438,17 +4461,21 @@ class Guests:
                     step["only"] = also(only, blocks)
                 continue
             files = also(*(self.without_files(guest, each) for each in its)) or None
-            if runs and how.endswith(boots) and (files or blocks and blocks != off):
+            current = "boot" not in step or step["boot"] == config
+            if runs and current and how.endswith(boots) and (files or blocks and blocks != off):
                 if not any("VM.Config." in need for need in needs):  # no change waits for a start
-                    step["how"], blocks, files = how.replace("restart it", "reset it"), off, None
+                    step["how"] = f"reset it and {how}" if how == ATTACHED_CD else how.replace(
+                        "restart it", "reset it")
+                    blocks, files = off, None
             if files and TAKE_OUT not in how:
                 takes_out = [self.without_cd(guest, each, mine) for each in its]
                 right = next((right for right, _ in takes_out if right), None)
-                if right and not OWN_SYSTEM.search(how) and files not in only:
+                uses_cd = ATTACHED_CD in how
+                if right and not uses_cd and not OWN_SYSTEM.search(how) and files not in only:
                     step["how"] = f"{TAKE_OUT}, {how}"
                     step["needs"] = list(dict.fromkeys([*needs, right]))
                     blocks = also(blocks, *(then for _, then in takes_out))
-                elif not right:
+                elif not right or uses_cd:
                     blocks = also(blocks, files)
             if blocks:
                 step["only"] = also(only, blocks)
@@ -4683,6 +4710,7 @@ class Guests:
             pairs = ((place, clone) for place in spots
                      for clone in (self.seconds(place, final_places) if split else [None]))
             for place, clone in pairs:
+                kept_config, step_then = config, dict(then)
                 second = clone.name if clone and clone.name != place.name else ""
                 turn, since = self.turns_back(kind, version, place.during) if turned else ([], None)
                 first = [*place.needs, *extra, *turn, *(["VM.PowerMgmt"] if place.stop else [])]
@@ -4696,17 +4724,37 @@ class Guests:
                     continue
                 inside, more, condition = found[:3]
                 lacks, out = [*files, *gone, *unknown], ""
-                custom = str((config or {}).get("cicustom", ""))
+                if gone or unknown:
+                    # Removing the medium happens after the copy exists. Starting then needs
+                    # its real right, even if a restore could have started in the same step.
+                    removes = [held(place.rights, name)
+                               for name in ("VM.Config.CDROM", "VM.PowerMgmt")]
+                    if all(removes):
+                        cleared = {
+                            key: "none,media=cdrom" if re.fullmatch(DRIVE, key)
+                            and is_cd(value) and volume_in(value) in gone + unknown else value
+                            for key, value in (config or {}).items()
+                        }
+                        opened = self.open_copy(
+                            *(place, first, cleared, node, kind, restored, new[node], at, so_far),
+                            clone=clone,
+                        )
+                        if opened:
+                            found = opened
+                            inside, more, condition = found[:3]
+                            inside = list(dict.fromkeys([*inside, *removes]))
+                            kept_config = cleared
+                            if replace == "itself":
+                                step_then["then"] = cleared
+                            lacks, out = [file for file in lacks if file in files], f", {TAKE_OUT}"
+                        elif gone:
+                            continue  # the medium it needs cannot be removed
+                    elif gone:
+                        continue  # it cannot start
+                custom = str((kept_config or {}).get("cicustom", ""))
                 if "VM.Config.Cloudinit" in inside and "user=" in custom:
                     custom = parts_of(custom).values()  # it deletes this setting
                     lacks = [file for file in lacks if file not in custom]
-                if gone or unknown:
-                    if "VM.PowerMgmt" in inside and "VM.Config.CDROM" in place.rights:
-                        inside = list(dict.fromkeys([*inside, "VM.Config.CDROM"]))
-                    if {"VM.Config.CDROM", "Permissions.Modify"} & {*inside}:
-                        lacks, out = [file for file in lacks if file in files], f", {TAKE_OUT}"
-                    elif gone:
-                        continue  # it cannot start
                 has = self.has_files(lacks, node)
                 stops = f"guest {guest['vmid']}" if replace == "itself" else place.name
                 free_too = self.taken(config, node, stops)
@@ -4717,7 +4765,8 @@ class Guests:
                 if replace == "itself" and place.name != "it":  # the rights in its new pool count
                     pool = place.name.replace("it", stops, 1)
                     brings = place.rights - guest["mine"]
-                    then["after"] = place.rights, {name: f"{name} on {pool}" for name in brings}
+                    step_then["after"] = place.rights, {
+                        name: f"{name} on {pool}" for name in brings}
                 known, needed = also(only, condition), [*needs, target, *devices, *more]
                 if never(known if node == home else condition):
                     continue
@@ -4734,13 +4783,14 @@ class Guests:
                         *also_there,
                         only=known,
                         copy=replace != "itself",
-                        **then,
+                        **step_then,
                     )
                 )
                 destination = clone or place
                 if held(destination.rights, "VM.Config.Disk") and not replace:
                     made = (
-                        "clone of a restored copy" if clone else "restored copy" if restored else "clone"
+                        "clone of a restored copy" if clone
+                        else "restored copy" if restored else "clone"
                     )
                     name = f"a {made} of guest {guest['vmid']}"
                     name += re.sub("^(a|the) new guest(?= |$)", "", destination.name).replace(
@@ -4756,7 +4806,7 @@ class Guests:
                     copies[-1]["machine"] = Machine(
                         *(name, kind, node, [
                             *final_inside, held(destination.rights, "VM.Config.Disk")]),
-                        *(source, known, users, destination.rights, config),
+                        *(source, known, users, destination.rights, kept_config),
                     )
                 if "only" not in copies[-1] and not every:
                     return copies[-1:]
@@ -5348,7 +5398,9 @@ class Guests:
             for step in keys if off else ():
                 step["only"] = also(step.get("only"), "if it runs now")
             for step in found if off else ():
-                if step["how"] in now:
+                if step["how"] in now or (
+                    step["how"].startswith("reset it and ") and ATTACHED_CD in step["how"]
+                ):
                     step["only"] = also(step.get("only"), "if it runs now")
                     continue
                 if "VM.PowerMgmt" not in mine and asleep:
@@ -6222,7 +6274,8 @@ class Guests:
                             ]
                             copied = "a copy of " if how.startswith("start a copy") else ""
                             name = (
-                                f"{place.name} started from {copied}the disk of guest {guest['vmid']}"
+                                f"{place.name} started from {copied}the disk "
+                                f"of guest {guest['vmid']}"
                             )
                             machine = Machine(
                                 name, "qemu", node, inside, [*source, *more], known,
