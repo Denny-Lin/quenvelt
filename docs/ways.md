@@ -63,6 +63,10 @@ list`, and you have to look up what they may do.
 | turn a template back into a guest | `VM.Config.Options`. For virtual machines since qemu-server 9.2.25, `VM.Allocate` and any `VM.Config.*` instead. In most storages the disks of a template are read-only, and it also has to move them, with `VM.Config.Disk` and space in a storage |
 | read the memory of a virtual machine, or reset it and type into its boot menu | `Sys.Audit` or `Sys.Modify` on it, and `Sys.Modify` on `/`, on Proxmox VE 9 |
 
+A missing cloud-init drive can be added to a Windows guest too, with
+`VM.Config.Cloudinit` and `VM.Config.CDROM`. The result remains conditional on
+Cloudbase-Init being installed in that guest; the drive alone does not establish this.
+
 ### Starts
 
 - Before qemu-server 9.1.10 and pve-container 6.1.12, an account that goes back to a snapshot or

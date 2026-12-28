@@ -2819,7 +2819,7 @@ def vm_ways(rights, config, cd, version, instead=None, image=None):
     if "user=" in str((config or {}).get("cicustom", "")):  # the node takes only this file then
         how = f"delete its setting cicustom, {how}"
     adds_drive, installed = None, CLOUDBASE if system.startswith("w") else CLOUD_INIT
-    if {"VM.Config.Cloudinit", "VM.Config.CDROM"} <= rights and re.match("l|other", system):
+    if {"VM.Config.Cloudinit", "VM.Config.CDROM"} <= rights and re.match("l|w|other", system):
         needs = ["VM.Config.Cloudinit", "VM.Config.CDROM", *power]
         adds_drive = way(f"add a cloud-init drive, {how}", *needs, only=also(installed, later))
     if has_drive or (config is None and not adds_drive):
@@ -2978,9 +2978,14 @@ def after_restart(direct, config, read_later, runs, power, sets=None, unsure=lam
         return [started(step) if waits(step) or not runs else step for step in steps]
     for mixed, back in withdrawn(config, later) if sets else ():
         for step in direct(mixed):
-            if effort(step) < min(map(effort, steps), default=(4, 0)) and (
-                waits(step) or not runs
-            ):
+            cost, easiest = effort(step), min(map(effort, steps), default=(4, 0))
+            # The same effort can depend on different software in the guest. Keep that
+            # alternative unless an existing way has no additional conditions.
+            different = not any(
+                conditions_of(other) <= conditions_of(step)
+                for other in steps if effort(other) <= cost
+            )
+            if (cost < easiest or cost == easiest and different) and (waits(step) or not runs):
                 how = f"withdraw its waiting change of {' and '.join(back)}, {step['how']}"
                 listed = any(need.startswith("VM.Config.") for need in step["needs"])
                 needed = [*step["needs"], *([] if listed else [sets])]

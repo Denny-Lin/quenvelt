@@ -1492,12 +1492,35 @@ class Guests(unittest.TestCase):
         found = self.ways(mine, {})
         self.assertEqual(how(found), [want])
         self.assertTrue(found[0]["only"].endswith("in it and after its next restart"))
-        self.assertEqual(self.ways(mine, {"ostype": "win11"}), [])
+        windows = self.ways(mine, {"ostype": "win11"})
+        self.assertEqual(how(windows), [want])
+        self.assertEqual(windows[0]["only"],
+                         "if Cloudbase-Init is installed in it and after its next restart")
         self.assertEqual(self.ways(mine, {}, "lxc"), [])
         for name in mine:
             self.assertEqual(self.ways([name, "VM.PowerMgmt"], {}), [])
         drive = {"ide2": "disks:vm-100-cloudinit,media=cdrom"}
         self.assertNotIn("add", str(self.ways([*mine, "VM.PowerMgmt"], drive)))
+
+    def test_a_missing_cloud_init_drive_on_windows(self):
+        """Adding the drive uses the same rights; the guest still needs Cloudbase-Init."""
+        mine = ["VM.Config.Cloudinit", "VM.Config.CDROM", "VM.PowerMgmt"]
+        want = "add a cloud-init drive, set a new password or SSH key with cloud-init and restart it"
+        for version in ("8.4.21", "9.3.1"):
+            for system in ("win7", "win10", "win11", "w2k8"):
+                with self.subTest(version=version, system=system):
+                    config = {"ostype": system, "ide2": "none,media=cdrom"}
+                    found = self.ways(mine, config, version=version)
+                    self.assertEqual(how(found), [want])
+                    self.assertEqual(found[0]["needs"], mine)
+                    self.assertEqual(found[0]["only"], "if Cloudbase-Init is installed in it")
+                    for missing in mine[:2]:
+                        less = [right for right in mine if right != missing]
+                        self.assertEqual(self.ways(less, config, version=version), [])
+                    existing = {**config, "ide2": "disks:vm-100-cloudinit,media=cdrom"}
+                    found = self.ways(mine, existing, version=version)
+                    self.assertEqual(how(found), [want.removeprefix("add a cloud-init drive, ")])
+                    self.assertNotIn("VM.Config.CDROM", found[0]["needs"])
 
     def test_cloud_init_of_a_guest_that_is_not_listed(self):
         def ways(*mine, version="9.3.1"):
@@ -7183,6 +7206,21 @@ class Waiting(unittest.TestCase):
         found = self.ways(["VM.Console", "VM.Config.CPU"], {"cmode": "shell"}, {"cmode": "tty"},
                           "lxc", status="stopped")
         self.assertEqual(found, [])
+
+    def test_pending_os_type_keeps_distinct_software_conditions(self):
+        """Neither Cloudbase-Init nor cloud-init can stand in for the other."""
+        mine = ["VM.Config.Cloudinit", "VM.Config.CDROM"]
+        for current, pending in (("l26", "win11"), ("win11", "l26")):
+            for status in ("running", "stopped"):
+                for power in ([], ["VM.PowerMgmt"]):
+                    with self.subTest(current=current, pending=pending, status=status, power=power):
+                        found = self.ways([*mine, *power], {"ostype": current},
+                                          {"ostype": pending}, status=status)
+                        self.assertTrue(any(quenvelt.CLOUD_INIT in s.get("only", "") for s in found))
+                        self.assertTrue(any(quenvelt.CLOUDBASE in s.get("only", "") for s in found))
+                        self.assertTrue(any(s["how"].startswith("withdraw its waiting change of ostype")
+                                            for s in found))
+                        self.assertEqual(len(found), 2)
 
     def test_console_of_a_container(self):
         shell = "open its console, which is a root shell"
