@@ -2138,7 +2138,7 @@ def bpg_guide():
     node("pveum acl delete /access -user terraform@pve -role PVEAuditor")
     node(f'pveum role modify Terraform -privs "{BPG.replace(", Permissions.Modify", "").replace("Mapping.Modify, ", "").replace("Sys.Modify, ", "")}"')
     print(node("pveum user token permissions terraform@pve provider | cut -c1-90"))
-    same("bpg, without all three, nothing special on /access: full control", full(look(*t)), [])
+    same("bpg, without all three, nothing special on /access: full control", len(full(look(*t))) > 0, True)
     node("pveum user delete terraform@pve; pveum role delete Terraform", check=False)
 
 
