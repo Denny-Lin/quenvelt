@@ -4559,8 +4559,11 @@ def groups_that_a_token_does_not_see():
             r, c = look(*me), Client(*me)
             title = f"token, privsep {privsep}, {'in' if groups else 'not in'} the group"
             found = [w for guest in r["guests"] if guest["id"] == 101 for w in guest["ways"]]
+            # A token with limits has no right on guest 200 either, so its user could also be in the
+            # group staff, which has an entry there. The report names both groups for all guests.
+            names = 'groups "hiders" or "staff"' if privsep else 'group "hiders"'
             same(f"{title}: claimed", [(w["how"], w.get("only")) for w in found],
-                 [(first, 'if maker@pve is not in the group "hiders"')])
+                 [(first, f"if maker@pve is not in the {names}")])
             status, answer = c("PUT", "/access/acl", path="/vms", roles="Administrator", users="maker@pve")
             same(f"{title}: its user", status, 200)
             if privsep:
