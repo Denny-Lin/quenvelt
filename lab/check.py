@@ -7,6 +7,7 @@ import hmac
 import json
 import os
 import re
+import shutil
 import ssl
 import struct
 import subprocess
@@ -1980,6 +1981,80 @@ def terraform():
     same("terraform 2: is admin", admin_now(c), True)
 
 
+MACHINE = """
+terraform {
+  required_providers {
+    proxmox = {
+      source  = "Telmate/proxmox"
+      version = "3.0.2-rc10"
+    }
+  }
+}
+variable "memory" {}
+provider "proxmox" {
+  pm_api_url      = "https://127.0.0.1:8006/api2/json"
+  pm_tls_insecure = true
+}
+resource "proxmox_vm_qemu" "test" {
+  name                   = "from-terraform"
+  target_node            = "pve"
+  vmid                   = 940
+  clone_id               = 101
+  memory                 = var.memory
+  scsihw                 = "virtio-scsi-pci"
+  boot                   = "order=scsi0"
+  define_connection_info = false
+  cpu {
+    type = "qemu64"
+  }
+  disks {
+    scsi {
+      scsi0 {
+        disk {
+          storage = "disks"
+          size    = "SIZE"
+        }
+      }
+    }
+  }
+  network {
+    id     = 0
+    model  = "virtio"
+    bridge = "vmbr0"
+  }
+  serial {
+    id = 0
+  }
+}
+"""
+
+
+def terraform_itself(title, name, secret):
+    """Terraform clones a guest and starts it, changes the copy and deletes it."""
+    if not shutil.which("terraform"):
+        print("  Terraform is not installed here")
+        return
+    os.makedirs("work/terraform", exist_ok=True)
+    size = re.search(r"scsi0:.*size=(\w+)", node("qm config 101"))[1]
+    with open("work/terraform/main.tf", "w") as file:
+        file.write(MACHINE.replace("SIZE", size))
+
+    def run(*words):
+        done = subprocess.run(["terraform", "-chdir=work/terraform", *words, "-no-color"], capture_output=True, text=True, timeout=900,
+                              env={**os.environ, "PM_API_TOKEN_ID": name, "PM_API_TOKEN_SECRET": secret})
+        lines = (done.stdout + done.stderr).strip().split("\n")
+        print("   ", f"terraform {words[0]}: exit {done.returncode}", *lines[-(3 if done.returncode == 0 else 30):], sep="\n    ")
+        return done.returncode
+
+    same(f"{title}: init", run("init"), 0)
+    for memory in (512, 640):
+        same(f"{title}: apply with {memory} MB", run("apply", "-auto-approve", f"-var=memory={memory}"), 0)
+        same(f"{title}: has {memory} MB and runs", (f"memory: {memory}" in node("qm config 940", check=False), "running" in node("qm status 940", check=False)), (True, True))
+    same(f"{title}: destroy", run("destroy", "-auto-approve", "-var=memory=640"), 0)
+    same(f"{title}: is gone", "940" in node("qm list"), False)
+    node("qm stop 940; qm destroy 940", check=False)
+
+
 def terraform_guide():
     """The role from the documentation of the Terraform provider, set up with the commands there."""
     names = TERRAFORM.replace("Pool.Allocate ", "Pool.Allocate Pool.Audit ") if NINE else TERRAFORM
@@ -1989,6 +2064,7 @@ def terraform_guide():
     node("pveum aclmod / -user terraform-prov@pve -role TerraformProv")
     t = token("terraform-prov@pve", "mytoken", 0)
     same("guide: full control", full(look(*t)), [OWN_ROLE])
+    terraform_itself("terraform before", *t)
     # Without its rights on /access it can no longer change its role.
     node("pveum aclmod /access -user terraform-prov@pve -role NoAccess")
     r, c = look(*t), Client(*t)
@@ -1997,6 +2073,7 @@ def terraform_guide():
     same("guide, closed: full control that is left", full(r), left)
     same("guide, closed: refused", c("PUT", "/access/roles/TerraformProv", privs=names.replace(" ", ","))[0], 403)
     same("guide, closed: still sees all guests", [g["id"] for g in r["guests"]], [100, 101, 102, 200, 201])
+    terraform_itself("terraform after", *t)
     node("pveum user delete terraform-prov@pve; pveum role delete TerraformProv", check=False)
 
 

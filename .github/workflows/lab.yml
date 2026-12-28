@@ -69,6 +69,10 @@ jobs:
             work/pve.qcow2
             work/key
           key: pve-${{ matrix.pve }}-${{ hashFiles('lab/*.sh', '.github/packages.json') }}
+      - if: contains(github.event.head_commit.message, 'terraform_guide')
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_wrapper: false
       - name: Try everything
         run: |
           # The node needs a source of random numbers that it can pass on to a guest.
