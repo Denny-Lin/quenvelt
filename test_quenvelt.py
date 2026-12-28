@@ -9045,6 +9045,30 @@ class Disks(unittest.TestCase):
         self.assertEqual(how(found[1]["ways"]),
                          ["start a copy of its disk as a new guest and open that"])
 
+    def test_a_new_disk_guest_keeps_its_number_for_other_disks(self):
+        """A fixed destination can attach its own volumes without storage audit rights."""
+        privileges = ["VM.Allocate", "VM.Config.Disk", "VM.PowerMgmt", "VM.Console"]
+        rights = {"/vms/100": ["VM.Audit"], "/vms/101": ["VM.Audit", "VM.Clone"],
+                  "/vms/300": privileges, "/vms/301": privileges,
+                  "/storage/disks": SPACE}
+        source = {"scsi0": "private:101/vm-101-disk-0.qcow2", "ostype": "l26",
+                  "net0": "virtio=AA:BB,bridge=vmbr0"}
+        for version, owner in itertools.product(("8.4.1", "9.3.1"), (301, 400)):
+            with self.subTest(version=version, owner=owner):
+                report = self.examine(rights, version=version, config={
+                    "scsi0": f"private:{owner}/vm-{owner}-disk-0.qcow2", "ostype": "win11"}, **{
+                    "/nodes/one/qemu/101/config": source,
+                    "/cluster/nextid?300": "300", "/cluster/nextid?301": "301"})
+                found = report["guests"][0]["ways"]
+                if owner == 400:
+                    self.assertFalse(found)
+                    continue
+                self.assertEqual(len(found), 1)
+                self.assertIn("to the new guest 301 started from", found[0]["how"])
+                self.assertTrue(found[0]["reads"])
+                self.assertNotIn("Datastore.Audit", " ".join(found[0]["needs"]))
+                self.assertFalse(report["full_control"])
+
     def test_the_settings_of_the_other_guest_cannot_be_read(self):
         """It can take the disks of others all the same."""
         broken = {"/nodes/one/qemu/101/config": quenvelt.Refused(500, "broken")}
@@ -12203,6 +12227,44 @@ class Changes(unittest.TestCase):
         full(ann, realm, kind="pam")
         self.assertNotIn("MAYBE", self.text)
 
+    def test_a_realm_that_is_gone_but_its_users_have_rights(self):
+        """Adding the same realm can make an existing account or its remaining ACL useful."""
+        roles = {"Realms": ["Realm.Allocate"]}
+        sees = entry("bob@pve", "PVEAuditor", "/access")
+        manages = entry("bob@pve", "Realms", REALMS)
+        domains = [{"realm": name, "type": name} for name in ("pve", "pam")]
+
+        def look(version="9.3.1", state="on", group=False, realm="corp", right=manages):
+            name = f"ann@{realm}"
+            account = {"userid": name, "enable": state != "off", "expire": 1 if state == "expired" else 0}
+            if group:
+                account["groups"] = "ops"
+            acl = [entry("ops" if group else name, "Administrator"), sees, *([right] if right else [])]
+            fake = self.cluster(*acl, who=(), roles=roles, groups={"ops": {name}} if group else {}, **{
+                "/version": {"version": version}, "/access/domains": domains,
+                "/access/users": [{"userid": "bob@pve"}, *([] if state == "gone" else [account])],
+                "/access/tfa": [{"userid": name, "entries": [{"id": "x"}]}]})
+            return fake.examine()["full_control"]
+
+        for version, state, group in itertools.product(("8.4.1", "9.3.1"), ("on", "gone"), (False, True)):
+            # A group member is still known when its account is not listed, so leave that case to
+            # the tests for incomplete user lists; a known missing account uses its own ACL here.
+            if group and state == "gone":
+                continue
+            with self.subTest(version=version, state=state, group=group):
+                ways = look(version, state, group)
+                self.assertTrue(ways)
+                self.assertTrue(all("add the realm corp with an OpenID provider" in w["how"] for w in ways))
+                self.assertTrue(all("only" not in w for w in ways))
+                self.assertEqual("let it create ann@corp again" in ways[0]["how"], state == "gone")
+        for state in ("off", "expired"):
+            self.assertEqual(look(state=state), [])
+        for realm in ("pve", "pam"):
+            self.assertEqual(look(realm=realm), [])
+        self.assertEqual(look(right=None), [])
+        self.assertEqual(look(right=entry("bob@pve", "Realms", f"{REALMS}/corp")), [])
+        self.assertIn("add the realm corp-prod", look(realm="corp-prod")[0]["how"])
+
     def test_what_a_login_from_a_provider_cannot_do(self):
         """Such a user has no password in Proxmox, which some changes ask for.
 
@@ -12213,7 +12275,8 @@ class Changes(unittest.TestCase):
         needs = [f"Realm.Allocate on {REALMS}", "User.Modify on /access/groups",
                  "Realm.AllocateUser on /access/realm/pve"]
         first = {"ldap": "send the logins of the realm corp to an LDAP server of its own",
-                 "openid": "delete the realm corp, add it again with an LDAP server of its own"}
+                 "openid": "delete the realm corp, add it again with an LDAP server of its own",
+                 None: "add the realm corp with an LDAP server of its own"}
         end = (" and log in as ann@corp and set a new password for eve@pve, which gives it every "
                "right")
         sees, gone = entry("bob@pve", "PVEAuditor", "/access"), "if ann@corp has no second factor"
@@ -12221,7 +12284,9 @@ class Changes(unittest.TestCase):
 
         def full(kind, *more, factors=(), user="bob@pve", names=("ann@corp", "eve@pve"),
                  sees=sees, groups=None, **settings):
-            realms = [{"realm": "pve", "type": "pve"}, {"realm": "corp", "type": kind, **settings}]
+            realms = [{"realm": "pve", "type": "pve"}]
+            if kind:
+                realms.append({"realm": "corp", "type": kind, **settings})
             fake = self.cluster(
                 sees, entry("eve@pve", "Administrator"), entry("bob@pve", "Realms", REALMS, 0),
                 entry("ann@corp", "Change", "/access"), *more, who=(), roles=roles, user=user,
@@ -12601,6 +12666,53 @@ class Changes(unittest.TestCase):
                           groups={"deny": {"bob@pve"}})
         self.assertIn('take bob@pve out of the group "deny"', found[0]["how"])
 
+    def test_set_a_password_before_removing_its_group(self):
+        roles = {"Users": ["User.Modify"], "Realm": ["Realm.AllocateUser"],
+                 "Groups": ["Group.Allocate"]}
+        mine = [entry("bob@pve", "PVEAuditor", "/access"),
+                entry("bob@pve", "Users", "/access/groups/deny"),
+                entry("bob@pve", "Realm", "/access/realm/pve"),
+                entry("bob@pve", "Groups", "/access/groups"),
+                entry("bob@pve", "See", "/vms/100")]
+        others = [entry("eve@pve", "Agent", "/vms"),
+                  entry("deny", "NoAccess", "/vms/100")]
+        for version in ("8.4.21", "9.3.1"):
+            agent = "VM.Monitor" if version.startswith("8") else AGENT_RIGHT
+            roles["Agent"] = ["VM.Audit", agent]
+            for members in ({"eve@pve"}, {"bob@pve", "eve@pve"}):
+                found = self.ways(*others, who=mine, roles=roles, groups={"deny": members},
+                                  **{"/version": {"version": version}})
+                self.assertEqual(how(found), ["set a new password for eve@pve and delete the "
+                                             'group "deny" and log in as eve@pve and ' + self.RUNS])
+                self.assertIn("Group.Allocate on /access/groups", found[0]["needs"])
+                self.assertIn("Realm.AllocateUser on /access/realm/pve", found[0]["needs"])
+        roles["Agent"] = ["VM.Audit", AGENT_RIGHT]
+        for missing in ("Users", "Realm", "Groups"):
+            less = [one for one in mine if one["roleid"] != missing]
+            self.assertEqual(self.ways(*others, who=less, roles=roles,
+                                      groups={"deny": {"eve@pve"}}), [])
+        own = entry("eve@pve", "NoAccess", "/vms/100")
+        self.assertEqual(self.ways(*others, own, who=mine, roles=roles,
+                                  groups={"deny": {"eve@pve"}}), [])
+
+    def test_group_removals_keep_the_right_until_the_last_one(self):
+        roles = {"Users": ["User.Modify"], "Realm": ["Realm.AllocateUser"],
+                 "Groups": ["Group.Allocate"]}
+        acl = [entry("bob@pve", "PVEAuditor", "/access"),
+               entry("bob@pve", "Users", "/access/groups/a"),
+               entry("bob@pve", "Realm", "/access/realm/pve"),
+               entry("bob@pve", "See", "/vms/100"), entry("eve@pve", "Agent", "/vms"),
+               *(entry(name, "NoAccess", "/vms/100") for name in ("a", "b"))]
+        groups = {name: {"bob@pve", "eve@pve"} for name in ("a", "b")}
+        for last, first in (("a", "b"), ("b", "a")):
+            found = self.ways(*acl, entry(last, "Groups", "/access/groups"), who=(),
+                              roles=roles, groups=groups)
+            self.assertEqual(len(found), 1)
+            self.assertIn(f'delete the group "{first}" and delete the group "{last}"',
+                          found[0]["how"])
+            self.assertTrue(found[0]["how"].endswith("log in as eve@pve and " + self.RUNS))
+        self.assertEqual(self.ways(*acl, who=(), roles=roles, groups=groups), [])
+
     def test_give_rights_to_another_account(self):
         """This helps if an entry for the account itself is in the way further down."""
         sees = entry("bob@pve", "PVEAuditor", "/access")
@@ -12666,6 +12778,38 @@ class Changes(unittest.TestCase):
             f"{limited}give it and eve@pve the role Pools on /pool/lab and {self.RUNS}"])
         self.assertEqual(ways(out, team, pool, eve, pools=lab), [
             f"{limited}give it the role Pools on /pool/lab and {self.RUNS}"])
+
+    def test_complementary_rights_on_the_same_guest(self):
+        roles = {"Users": ["User.Modify"], "Realm": ["Realm.AllocateUser"],
+                 "Cloud": ["VM.Audit", "VM.Allocate", "VM.Config.Cloudinit"],
+                 "Media": ["VM.Audit", "VM.Config.CDROM", "VM.PowerMgmt"]}
+        mine = [entry("bob@pve", "PVEAuditor", "/access"),
+                entry("bob@pve", "Users", "/access/groups/team"),
+                entry("bob@pve", "Realm", "/access/realm/pve")]
+        config = {"agent": 0, "ostype": "l26", "ide2": "none,media=cdrom"}
+
+        def ways(*acl, version="9.3.1", own=None):
+            return self.ways(*acl, who=mine, roles=roles if own is None else own,
+                             groups={"team": {"eve@pve"}}, **{
+                                 "/version": {"version": version},
+                                 "/nodes/one/qemu/100/config": config})
+
+        for version in ("8.4.21", "9.3.1"):
+            for stays in (0, 1):
+                acl = [entry("bob@pve", "Cloud", "/vms/100", stays),
+                       entry("eve@pve", "Media", "/vms/100")]
+                found = ways(*acl, version=version)
+                self.assertEqual(len(found), 1)
+                self.assertIn("give this user the role Cloud on /vms/100", found[0]["how"])
+                self.assertIn("add a cloud-init drive", found[0]["how"])
+                self.assertEqual(found[0]["only"], CLOUD)
+                self.assertIn("VM.Allocate on /vms/100", found[0]["needs"])
+        for missing in ("VM.Allocate", "VM.Config.Cloudinit", "VM.Config.CDROM"):
+            less = {name: [right for right in rights if right != missing]
+                    for name, rights in roles.items()}
+            self.assertEqual(ways(*acl, own=less), [])
+        self.assertEqual(ways(acl[0], entry("eve@pve", "Media", "/vms/101")), [])
+        self.assertEqual(ways(*acl, entry("eve@pve", "NoAccess", "/vms/100")), [])
 
     def test_remove_an_entry_that_gives_it_less(self):
         """Some rights on a path are enough to remove the entries of others there."""

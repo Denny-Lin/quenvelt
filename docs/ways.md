@@ -30,7 +30,9 @@ The account can also create a virtual machine from another guest's disk, or a co
 If it can get into this new guest and change its disks, it can use it to open other disks.
 With the folder mapping rights above, it can also share a folder of the node with this new guest.
 The answer names the new guest separately. It checks the rights and memory settings that this
-new guest needs.
+new guest needs. A fixed destination keeps its own guest number when opening another disk.
+If that disk belongs to this number, the storage ownership check takes no storage audit right.
+Other destinations are kept as candidates even if they have the same privileges.
 
 Before moving a guest into a pool, the account may be able to prepare its folder and memory
 settings with its current rights. After the move, the new pool may give it the remaining rights.
@@ -59,6 +61,7 @@ list`, and you have to look up what they may do.
 | restart it without `VM.PowerMgmt` | `VM.Backup` and space for a backup, `VM.Snapshot` in some versions, see [Starts](#starts), or `VM.Migrate` for a container in a cluster |
 | copy it and open the copy: clone, also to another node, snapshot, backup, or a backup job of the cluster | one to make the copy and one to place it, see [Copies](#copies) |
 | attach its disk to another guest and open it there, or copy it into that one. This can also be a new guest or a clone | `VM.Config.Disk` on the guest that gets the disk, and one of these: `Datastore.Allocate` on the storage; `VM.Config.Disk` on the guest that the disk belongs to and `Datastore.Audit` on the storage; for a copy, `VM.Clone` on the guest that the disk belongs to. If the name of the disk has the number of the guest that gets it, `VM.Config.Disk` on that guest is enough |
+| reassign its disk to another existing guest and read it there, removing the disk from its source | `VM.Config.Disk` on both guests and `Datastore.AllocateSpace` on the storage. Both guests must be of the same kind and on the same node. The storage must support reassignment; referenced snapshots and protection can prevent it. For containers this excludes `rootfs` |
 | move it into a pool where the account may do more, or restore it over itself into such a pool | To move it: `VM.Allocate` on the guest and `Pool.Allocate` on the new pool, and also on the pool where it is now. To restore it: `VM.Backup` or `VM.Allocate` on the guest or, before qemu-server 9.2.13 and pve-container 6.1.15, `VM.Allocate` on the pool. A restore takes `Pool.Allocate` only if the account makes the pool first |
 | remove an entry in the permissions, if the account has more rights without it | the privileges in the role of this entry, which cannot be `NoAccess`, and `VM.Allocate` on the guest, or `Pool.Allocate` on a pool, `Datastore.Allocate` on a storage, or `SDN.Allocate` on a network since libpve-access-control 9.2.3 |
 | migrate it to a Proxmox VE that you control | `VM.Migrate`. Since qemu-server 9.2.13 and pve-container 6.1.15, also `VM.Audit` and `VM.Config.Disk`, and `VM.Config.Cloudinit` for a virtual machine that has a password for cloud-init or the setting `cicustom` |
@@ -135,6 +138,12 @@ over. Examples are an agent that only gives out files, a disk that its own guest
 one that a deleted guest left behind. If a disk is in use, mount it read-only. Two systems that
 write to one disk destroy the data on it.
 
+Reassigning a disk transfers the existing volume to another guest. Its source loses the disk,
+and a virtual machine also loses that disk from its boot order. This report counts access to
+the files, even when the account can stop and start the source. It does not assume the disk can
+be moved back or that the original guest can then be controlled. Moving a container volume
+through an unused slot and attaching it at a free mount path avoids reusing its old mount path.
+
 ## Backups
 
 | Way | Privileges |
@@ -156,6 +165,11 @@ group, leave or delete one that holds it back, log in as somebody else, or give 
 account. `quenvelt` works out what it may do after each of these changes, without making any, and
 adds what it can take over then. This needs `Sys.Audit` on `/access`. It tries up to about 4,000
 changes, looks at the guests and backups after up to 200 of them, and says so if there are more.
+
+The account can pass on a role it holds where it may change those permissions. This can combine
+rights with another account on the same guest. It can also set another user's password, delete
+a group that holds that user back, and then log in. Each group deletion still needs
+`Group.Allocate` on `/access/groups` from the account making that change.
 
 ## Tested with
 
