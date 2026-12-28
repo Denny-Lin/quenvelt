@@ -1505,7 +1505,8 @@ class Guests(unittest.TestCase):
     def test_a_missing_cloud_init_drive_on_windows(self):
         """Adding the drive uses the same rights; the guest still needs Cloudbase-Init."""
         mine = ["VM.Config.Cloudinit", "VM.Config.CDROM", "VM.PowerMgmt"]
-        want = "add a cloud-init drive, set a new password or SSH key with cloud-init and restart it"
+        want = ("add a cloud-init drive, set a new password or SSH key with cloud-init "
+                "and restart it")
         for version in ("8.4.21", "9.3.1"):
             for system in ("win7", "win10", "win11", "w2k8"):
                 with self.subTest(version=version, system=system):
@@ -2681,14 +2682,16 @@ class Guests(unittest.TestCase):
         self.assertTrue(found["how"].endswith(
             "as the new guest 300 and open a clone of that as the new guest 301"))
         self.assertEqual(found["needs"][-2:], [
-            "VM.Allocate, VM.Clone on the new guest 300", f"{', '.join(opens)} on the new guest 301"])
+            "VM.Allocate, VM.Clone on the new guest 300",
+            f"{', '.join(opens)} on the new guest 301"])
         # The template needs allocation and cloning; only the final clone needs console/power.
         apart = ways({300: ["VM.Allocate", "VM.Clone"], 301: opens})
         self.assertEqual(apart["ways"], [found])
         self.assertEqual(apart["unknown"], [])
         for missing in opens:
-            self.assertEqual(ways({300: ["VM.Allocate", "VM.Clone"],
-                                   301: [right for right in opens if right != missing]})["ways"], [])
+            self.assertEqual(ways({
+                300: ["VM.Allocate", "VM.Clone"],
+                301: [right for right in opens if right != missing]})["ways"], [])
         self.assertEqual(ways({300: ["VM.Allocate"], 301: opens})["ways"], [])
         self.assertTrue(ways({}, new=whole)["ways"][0]["how"].endswith(
             "as a new guest and open a clone of that"))
@@ -2712,7 +2715,8 @@ class Guests(unittest.TestCase):
                     rights["/sdn/zones/localnetwork/vmbr1"] = ["SDN.Use"]
                 rights["/vms/300" if privilege == "restore" else "/vms/301"].append(need)
                 item = {**backup(100, 1796083200), "subtype": "lxc"}
-                found = self.examine(rights, config, "lxc", stores=[BACKUPS, DISKS], version=version,
+                found = self.examine(
+                    rights, config, "lxc", stores=[BACKUPS, DISKS], version=version,
                     guest={"template": 1}, **{
                         "/nodes/one/storage/bk/content?backup": [item],
                         "/nodes/one/network": [{"iface": name, "type": "bridge"}
@@ -7216,10 +7220,12 @@ class Waiting(unittest.TestCase):
                     with self.subTest(current=current, pending=pending, status=status, power=power):
                         found = self.ways([*mine, *power], {"ostype": current},
                                           {"ostype": pending}, status=status)
-                        self.assertTrue(any(quenvelt.CLOUD_INIT in s.get("only", "") for s in found))
+                        self.assertTrue(any(
+                            quenvelt.CLOUD_INIT in s.get("only", "") for s in found))
                         self.assertTrue(any(quenvelt.CLOUDBASE in s.get("only", "") for s in found))
-                        self.assertTrue(any(s["how"].startswith("withdraw its waiting change of ostype")
-                                            for s in found))
+                        self.assertTrue(any(
+                            s["how"].startswith("withdraw its waiting change of ostype")
+                            for s in found))
                         self.assertEqual(len(found), 2)
 
     def test_console_of_a_container(self):
@@ -13437,7 +13443,8 @@ class Together(unittest.TestCase):
                 report = quenvelt.examine(fake, "bob@pve")
                 name = "snapshot before" if reset == "snapshot" else "restore its backup"
                 self.assertTrue(any(name in step["how"] for step in report["guests"][0]["ways"]))
-                self.assertEqual(bool(report["full_control"]), stage == "after", report["full_control"])
+                self.assertEqual(
+                    bool(report["full_control"]), stage == "after", report["full_control"])
                 if stage == "after":
                     self.assertTrue(any("VM.Config.Disk" in need and
                                         ("/pool/lab" in need or "in the pool lab" in need)

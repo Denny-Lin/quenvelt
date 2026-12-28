@@ -3422,8 +3422,12 @@ class Guests:
                 if not re.fullmatch(r"/vms/\d+", path) or number in {*listed, single[1]}:
                     continue
                 mine, name = self.rights.ask(path), f"the new guest {number}"
-                if name not in names and frozenset(mine) in represented and not self.refusal(number):
-                    found.append(Place(f"as {name}", name, mine, ["VM.Allocate"], None, False, mine))
+                if name not in names and frozenset(mine) in represented and not self.refusal(
+                    number
+                ):
+                    found.append(
+                        Place(f"as {name}", name, mine, ["VM.Allocate"], None, False, mine)
+                    )
         return found
 
     def old_pool(self, name):
@@ -4607,7 +4611,8 @@ class Guests:
                 at = node if restored else home
                 so_far = also(only if node == home else None, place.known, since, sent)
                 found = self.open_copy(
-                    *(place, first, config, node, kind, restored, new[node], at, so_far), clone=clone
+                    *(place, first, config, node, kind, restored, new[node], at, so_far),
+                    clone=clone,
                 )
                 if not found:
                     continue
@@ -4656,7 +4661,9 @@ class Guests:
                 )
                 destination = clone or place
                 if held(destination.rights, "VM.Config.Disk") and not replace:
-                    made = "clone of a restored copy" if clone else "restored copy" if restored else "clone"
+                    made = (
+                        "clone of a restored copy" if clone else "restored copy" if restored else "clone"
+                    )
                     name = f"a {made} of guest {guest['vmid']}"
                     name += re.sub("^(a|the) new guest(?= |$)", "", destination.name).replace(
                         " ", " with the number ", destination.name.startswith("the ")
@@ -4669,7 +4676,8 @@ class Guests:
                     if clone:
                         source.append(f"{', '.join(inside)} on {place.name}")
                     copies[-1]["machine"] = Machine(
-                        *(name, kind, node, [*final_inside, held(destination.rights, "VM.Config.Disk")]),
+                        *(name, kind, node, [
+                            *final_inside, held(destination.rights, "VM.Config.Disk")]),
                         *(source, known, users, destination.rights, config),
                     )
                 if "only" not in copies[-1] and not every:
@@ -6134,7 +6142,9 @@ class Guests:
                                 for need in rights
                             ]
                             copied = "a copy of " if how.startswith("start a copy") else ""
-                            name = f"{place.name} started from {copied}the disk of guest {guest['vmid']}"
+                            name = (
+                                f"{place.name} started from {copied}the disk of guest {guest['vmid']}"
+                            )
                             machine = Machine(
                                 name, "qemu", node, inside, [*source, *more], known,
                                 None, place.rights, new,
@@ -6196,7 +6206,8 @@ class Guests:
                         source_needs = [
                             need if " on " in need else f"{need} on {name}" for need in needed
                         ]
-                        source_brings = {f"{need} on {name}": there for need, there in brings.items()}
+                        source_brings = {
+                            f"{need} on {name}": there for need, there in brings.items()}
                         machine_more = [source_brings.get(need, need) for need in machine.more]
                         step["machine"] = machine._replace(
                             more=list(dict.fromkeys([*source_needs, *machine_more])),
@@ -6249,7 +6260,8 @@ class Guests:
                         # The older create operation can start it once. This grants no right
                         # to stop or restart an existing guest, or a subsequent clone.
                         known = also(
-                            place.known, None if own else only, None if power else version.before(rule)
+                            place.known, None if own else only,
+                            None if power else version.before(rule),
                         )
                         name = place.name
                         first = Machine(
