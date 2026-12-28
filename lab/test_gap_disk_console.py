@@ -204,7 +204,7 @@ class Lab:
         self.clock.sleep(25)
 
     def ways(self, report, number):
-        return next(g["ways"] for g in report["guests"] if g["id"] == number)
+        return self.ns["ways"](report, number)
 
     def make_rights(self):
         return set().union(*(self.roles[role] for _, role in self.acls
@@ -368,7 +368,7 @@ class Lab:
         self.consoles.append(console)
         return Socket(console)
 
-    def run(self, scopes=("leaf", "global", "pool")):
+    def run(self, scopes=("leaf", "global", "pool"), *, folder_variant=False):
         output = io.StringIO()
         self.error = None
         with contextlib.redirect_stdout(output), patch.object(time, "time", self.clock.read), \
@@ -376,7 +376,10 @@ class Lab:
                 patch.object(time, "sleep", self.clock.sleep), \
                 patch("socket.create_connection", side_effect=self.socket):
             try:
-                self.case.disk_helper_gap_cases(self, tag="qg03offline", scopes=scopes)
+                if folder_variant:
+                    self.case.disk_folder_helper_gap_cases(self, tag="qg03offline")
+                else:
+                    self.case.disk_helper_gap_cases(self, tag="qg03offline", scopes=scopes)
             except Exception as error:
                 self.error = error
         self.output = output.getvalue()
@@ -387,6 +390,55 @@ class Lab:
         for tree in self.trees:
             tree.close()
         return self
+
+
+class RestoreReportLab(Lab):
+    def __init__(self, *, legacy_restore=True, unwanted_attach=None, **kwargs):
+        super().__init__(**kwargs)
+        self.legacy_restore, self.unwanted_attach = legacy_restore, unwanted_attach
+        self.reports = []
+
+    def look(self, *args):
+        report = super().look(*args)
+        guest = report["guests"][0]
+        if self.legacy_restore and self.pools:
+            # Exact how/only wording from the VE8 52260411534 pool report, with local IDs.
+            pool = next(iter(self.pools))
+            guest["ways"].append({
+                "how": f"restore its backup over itself in the pool {pool}, which deletes "
+                       "everything newer than the backup, and open that",
+                "only": "if it knows the name of a backup and if it is in no other pool and "
+                        "once somebody stops it and if it runs Linux, and neither its boot "
+                        "menu nor its disk has a password",
+            })
+        if self.unwanted_attach and "VM.Config.Disk" not in self.make_rights():
+            helper = guest["id"] + 1
+            guest["ways"].append({"how": self.unwanted_attach.format(helper=helper)})
+        self.reports.append(report)
+        return report
+
+
+class FolderProbeComplete(Exception):
+    """The initial report and import denial were exercised; no folder runtime is simulated."""
+
+
+class FolderReportLab(Lab):
+    def __init__(self, full_control):
+        super().__init__()
+        self.full_control = full_control
+
+    def data(self, path, params):
+        if path == "/cluster/mapping/dir":
+            return []
+        return super().data(path, params)
+
+    def look(self, *args):
+        return {"full_control": self.full_control, "guests": []}
+
+    def same(self, label, actual, expected):
+        super().same(label, actual, expected)
+        if label == "G04/F83 leaf: missing Disk actually denied" and actual == expected:
+            raise FolderProbeComplete()
 
 
 class DiskConsoleTests(unittest.TestCase):
@@ -425,6 +477,84 @@ class DiskConsoleTests(unittest.TestCase):
         self.assertIsNone(fixture.error, fixture.output + repr(fixture.error))
         self.assertTrue(all(got == expected for _, got, expected in fixture.results))
         self.assert_clean(fixture)
+
+    def test_ve8_pool_restore_and_ve9_no_restore_complete_all_scopes(self):
+        for legacy in (True, False):
+            with self.subTest(legacy_pool_restore=legacy):
+                fixture = RestoreReportLab(legacy_restore=legacy, command_delay=1).run()
+                self.assertIsNone(fixture.error, fixture.output + repr(fixture.error))
+                self.assertEqual(len(fixture.sent), 3)
+                self.assertEqual(len(fixture.reports), 6)
+                pool_ways = fixture.ways(fixture.reports[4], 835121)
+                self.assertEqual(len(pool_ways), int(legacy))
+                if legacy:
+                    self.assertTrue(pool_ways[0].startswith(
+                        "restore its backup over itself in the pool qg03offline2pool,"))
+                for scope in ("leaf", "global", "pool"):
+                    for check, value in (("missing Disk not claimed", False),
+                                         ("missing Disk actually denied", True),
+                                         ("actual console reads marker", True), ("cleanup", [])):
+                        self.assertIn((f"G03 {scope}: {check}", value, value), fixture.results)
+                self.assert_clean(fixture)
+
+    def test_missing_disk_rejects_every_attachment_destination(self):
+        attachments = ("attach its disk read-only to the new guest {helper}",
+                       "attach its disk to the new guest {helper}",
+                       "attach its disk read-only to guest 999999")
+        for scope in ("leaf", "global", "pool"):
+            for how in attachments:
+                with self.subTest(scope=scope, how=how):
+                    fixture = RestoreReportLab(unwanted_attach=how).run((scope,))
+                    self.assertIsInstance(fixture.error, AssertionError)
+                    self.assertEqual(str(fixture.error), f"G03 {scope}: missing Disk not claimed")
+                    self.assertIn((f"G03 {scope}: missing Disk not claimed", True, False),
+                                  fixture.results)
+                    self.assertEqual(fixture.sent, [])
+                    self.assert_clean(fixture)
+
+    def test_restore_route_does_not_replace_actual_import_denial(self):
+        class UnexpectedImportLab(RestoreReportLab):
+            def task(self, method, path, params):
+                if path == "/nodes/pve/qemu" and "VM.Config.Disk" not in self.make_rights():
+                    number = params["vmid"]
+                    self.vms[number] = {"ide0": f"disks:{number}/vm-{number}-disk-0.raw"}
+                    return "OK"
+                return super().task(method, path, params)
+
+        fixture = UnexpectedImportLab().run(("pool",))
+        self.assertIsInstance(fixture.error, AssertionError)
+        self.assertEqual(str(fixture.error), "G03 pool: missing Disk actually denied")
+        self.assertIn(("G03 pool: missing Disk actually denied", False, True), fixture.results)
+        self.assertEqual(fixture.sent, [])
+        self.assert_clean(fixture)
+
+    def test_folder_missing_disk_ignores_other_full_control_evidence(self):
+        unrelated = {"how": "change another role into a role with every privilege"}
+        for full_control in ([], [unrelated]):
+            with self.subTest(full_control=full_control):
+                fixture = FolderReportLab(full_control).run(folder_variant=True)
+                self.assertIsInstance(fixture.error, FolderProbeComplete)
+                self.assertIn(("G04/F83 leaf: missing Disk not claimed", False, False),
+                              fixture.results)
+                self.assertIn(("G04/F83 leaf: missing Disk actually denied", True, True),
+                              fixture.results)
+                imports = [call for call in fixture.calls
+                           if call[:3] == ("actor", "POST", "/nodes/pve/qemu")]
+                self.assertEqual(len(imports), 1)
+                self.assertEqual(fixture.sent, [])
+                self.assert_clean(fixture)
+
+    def test_folder_missing_disk_still_rejects_folder_route(self):
+        for destination in ("the new guest 835202", "guest 999999"):
+            with self.subTest(destination=destination):
+                how = "share a folder of node pve, such as /etc, with " + destination
+                fixture = FolderReportLab([{"how": how}]).run(folder_variant=True)
+                self.assertIsInstance(fixture.error, AssertionError)
+                self.assertEqual(str(fixture.error), "G04/F83 leaf: missing Disk not claimed")
+                self.assertIn(("G04/F83 leaf: missing Disk not claimed", True, False),
+                              fixture.results)
+                self.assertEqual(fixture.sent, [])
+                self.assert_clean(fixture)
 
     def test_available_legacy_driver_control(self):
         fixture = Lab(lsi_driver=True, command_delay=1).run(("leaf",))

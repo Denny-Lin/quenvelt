@@ -309,12 +309,17 @@ class Socket:
 
 class CdFixture(Fixture):
     def __init__(self, cd_ready_after=0, cd_available=True, cd_cmdline=Firmware.CD_CMDLINE,
-                 readback_change=None, **console):
+                 readback_change=None, update_order="cd-first", failed_update=None,
+                 apply_failed_update=False, failed_readback=False, **console):
         super().__init__()
         self.console = Console(self.clock, **console)
         self.rights, self.state = set(), "stopped"
-        self.config = {"scsi0": "disks:vm-1967-disk-0"}
+        self.config = {"scsi0": "disks:vm-1967-disk-0", "boot": "order=scsi0"}
         self.readback_change = readback_change or {}
+        assert update_order in ("cd-first", "boot-first"), update_order
+        self.update_order, self.failed_update = update_order, failed_update
+        self.apply_failed_update, self.failed_readback = apply_failed_update, failed_readback
+        self.config_updates, self.attached = [], False
         self.cd_ready_after, self.cd_available = cd_ready_after, cd_available
         self.cd_cmdline = cd_cmdline
         fixture = self
@@ -348,6 +353,31 @@ class CdFixture(Fixture):
     def socket(self, *args, **kwargs):
         return Socket(self.console)
 
+    def update_config(self, params):
+        # PVE captures the old boot order before iterating unordered request keys.
+        # A CD addition can then overwrite pending boot using that captured order.
+        old_boot = dict(part.split("=", 1) for part in self.config["boot"].split(","))
+        bootorder = old_boot.get("order", "").split(";") if old_boot.get("order") else []
+        pending = {}
+        first = ("boot", "ide2") if self.update_order == "boot-first" else ("ide2", "boot")
+        keys = [key for key in first if key in params]
+        keys += [key for key in params if key not in first and key != "delete"]
+        for key in params.get("delete", "").split(","):
+            self.config.pop(key, None)
+        for key in keys:
+            pending[key] = params[key]
+            if key == "ide2" and "media=cdrom" in params[key] and bootorder:
+                if key not in bootorder:
+                    bootorder.append(key)
+                    pending["boot"] = "order=" + ";".join(bootorder)
+            if key == "boot":
+                devices = params[key].removeprefix("order=").split(";")
+                assert all(dev in self.config or dev in pending or dev in params
+                           for dev in devices), "boot device must exist"
+        # The stopped guest's synchronous PUT applies its pending changes before returning.
+        self.config.update(pending)
+        self.attached = self.attached or "ide2" in params
+
     def api(self, client, method, path, params):
         if method == "GET" and path.endswith("/status/current"):
             return 200, {"status": "stopped" if "/101/" in path else self.state}
@@ -355,16 +385,20 @@ class CdFixture(Fixture):
             return 200, [{"volid": "local:iso/alpine-virt.iso"}]
         if method == "GET" and path.endswith("/config"):
             config = dict(self.config)
-            if "boot" in config:
+            if self.attached:
+                if self.failed_readback:
+                    return 500, "fixture readback failed"
                 config.update(self.readback_change)
             return 200, config
         if method == "PUT" and path.endswith("/config"):
             if not client.user.startswith("root@"):
                 return 403, "permission denied"
-            for key in params.get("delete", "").split(","):
-                self.config.pop(key, None)
-            self.config.update({key: value for key, value in params.items() if key != "delete"})
-            return 200, None
+            stage = "attach" if "ide2" in params else "boot" if "boot" in params else "other"
+            failed = stage == self.failed_update
+            if not failed or self.apply_failed_update:
+                self.update_config(params)
+            self.config_updates.append((dict(params), dict(self.config), 500 if failed else 200))
+            return (500, "fixture " + stage + " update failed") if failed else (200, None)
         if method == "POST" and path.endswith("/termproxy"):
             if "VM.Console" not in self.rights:
                 return 403, "permission denied"
@@ -500,6 +534,76 @@ class ConsoleAndStateTests(unittest.TestCase):
         self.assertEqual(fixture.wrong, [], fixture.output)
         self.assertTrue(fixture.cleaned)
 
+    def assert_preparation_stopped(self, fixture, diagnostic):
+        self.assertIsInstance(fixture.error, AssertionError)
+        self.assertIn(diagnostic, str(fixture.error))
+        self.assertFalse(any(path.endswith("/status/start")
+                             for _, _, path, _ in fixture.calls))
+        self.assertEqual(fixture.rights, set())
+        self.assertEqual(fixture.console.inputs, [])
+        self.assertTrue(fixture.cleaned)
+
+    def test_combined_update_model_reproduces_both_upstream_key_orders(self):
+        for order, expected in (("boot-first", "order=scsi0;ide2"),
+                                ("cd-first", "order=ide2")):
+            with self.subTest(order=order):
+                fixture = CdFixture(update_order=order)
+                root = fixture.ns["Client"](*fixture.ns["ROOT"])
+                result = root("PUT", "/nodes/pve/qemu/1967/config", boot="order=ide2",
+                              ide2="local:iso/alpine-virt.iso,media=cdrom")
+                self.assertEqual(result, (200, None))
+                self.assertEqual(fixture.config["boot"], expected)
+                self.assertEqual(fixture.config["scsi0"], "disks:vm-1967-disk-0")
+
+    def test_cd_attachment_finishes_before_the_standalone_boot_update(self):
+        for order in ("boot-first", "cd-first"):
+            with self.subTest(order=order):
+                fixture = CdFixture(update_order=order).run("boot_an_already_attached_cd")
+                self.assert_passed(fixture)
+                self.assertEqual(len(fixture.config_updates), 2)
+                attach, boot = fixture.config_updates
+                self.assertNotIn("boot", attach[0])
+                self.assertEqual(attach[0]["ide2"], "local:iso/alpine-virt.iso,media=cdrom")
+                self.assertEqual((attach[1]["boot"], attach[2]), ("order=scsi0;ide2", 200))
+                self.assertEqual(boot[0], {"boot": "order=ide2"})
+                self.assertEqual((boot[1]["boot"], boot[2]), ("order=ide2", 200))
+                self.assertEqual(fixture.console.firmware.selected, "ide2")
+                self.assertEqual(fixture.console.firmware.root_type, "tmpfs")
+                self.assertEqual(fixture.config["scsi0"], "disks:vm-1967-disk-0")
+                self.assertEqual(len(fixture.results), 11)
+
+    def test_failed_cd_attachment_stops_before_setting_boot(self):
+        for partial in (False, True):
+            with self.subTest(partially_applied=partial):
+                fixture = CdFixture(failed_update="attach", apply_failed_update=partial)
+                fixture.run("boot_an_already_attached_cd")
+                self.assert_preparation_stopped(fixture, "fixture attach update failed")
+                self.assertEqual(len(fixture.config_updates), 1)
+                self.assertNotIn("boot", fixture.config_updates[0][0])
+                self.assertEqual("ide2" in fixture.config, partial)
+                self.assertEqual(fixture.config["boot"],
+                                 "order=scsi0;ide2" if partial else "order=scsi0")
+
+    def test_failed_standalone_boot_update_stops_before_readback_and_actor_setup(self):
+        for partial in (False, True):
+            with self.subTest(partially_applied=partial):
+                fixture = CdFixture(failed_update="boot", apply_failed_update=partial)
+                fixture.run("boot_an_already_attached_cd")
+                self.assert_preparation_stopped(fixture, "fixture boot update failed")
+                self.assertEqual(len(fixture.config_updates), 2)
+                self.assertEqual(fixture.config_updates[1][0], {"boot": "order=ide2"})
+                self.assertEqual(fixture.config["boot"],
+                                 "order=ide2" if partial else "order=scsi0;ide2")
+                reads = [path for _, method, path, _ in fixture.calls
+                         if method == "GET" and path.endswith("/config")]
+                self.assertEqual(reads, ["/nodes/pve/qemu/1967/config"])
+
+    def test_failed_prepared_config_readback_stops_before_actor_setup(self):
+        fixture = CdFixture(failed_readback=True).run("boot_an_already_attached_cd")
+        self.assert_preparation_stopped(fixture, "fixture readback failed")
+        self.assertEqual(len(fixture.config_updates), 2)
+        self.assertEqual(fixture.config["boot"], "order=ide2")
+
     def test_slow_login_and_commands_wait_for_prompts(self):
         fixture = CdFixture().run("boot_an_already_attached_cd")
         self.assert_passed(fixture)
@@ -600,15 +704,12 @@ class ConsoleAndStateTests(unittest.TestCase):
                 ({"ide2": "local:iso/alpine-virt.iso"}, "medium changed"),
                 ({"bios": "ovmf"}, "SeaBIOS strict boot"),
                 ({"scsi0": "disks:vm-999-disk-0"}, "data disk changed")):
-            with self.subTest(change=change):
-                fixture = CdFixture(readback_change=change)
-                fixture.run("boot_an_already_attached_cd")
-                self.assertIsInstance(fixture.error, AssertionError)
-                self.assertIn(diagnostic, str(fixture.error))
-                self.assertFalse(any(path.endswith("/status/start")
-                                     for _, _, path, _ in fixture.calls))
-                self.assertTrue(fixture.cleaned)
-                self.assertEqual(fixture.console.closed, 0)
+            for order in ("boot-first", "cd-first"):
+                with self.subTest(change=change, order=order):
+                    fixture = CdFixture(readback_change=change, update_order=order)
+                    fixture.run("boot_an_already_attached_cd")
+                    self.assert_preparation_stopped(fixture, diagnostic)
+                    self.assertEqual(fixture.console.closed, 0)
 
     def test_original_actor_rights_negatives_and_cd_ram_disk_evidence_are_preserved(self):
         fixture = CdFixture().run("boot_an_already_attached_cd")

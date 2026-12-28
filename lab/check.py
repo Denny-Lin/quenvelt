@@ -5035,9 +5035,14 @@ def boot_an_already_attached_cd():
         # The Windows hint removes the unrelated Linux disk boot-menu candidate from the report.
         # The cloned disk is still the lab's Alpine fixture; the test boots the separate ISO.
         # PVE uses strict boot indexes: leave the data disk attached but never boot from it.
-        assert root("PUT", base_path + "/config", agent=0, ostype="win11",
-                    kvm=0, cpu="qemu64", serial0="socket",
-                    ide2=image + ",media=cdrom", boot="order=ide2")[0] == 200
+        status, result = root("PUT", base_path + "/config", agent=0, ostype="win11",
+                              kvm=0, cpu="qemu64", serial0="socket",
+                              ide2=image + ",media=cdrom")
+        assert status == 200, ("attach CD", status, result)
+        # Adding a CD can append it to the old boot order after processing a boot key.
+        # Complete that synchronous update before setting the boot order by itself.
+        status, result = root("PUT", base_path + "/config", boot="order=ide2")
+        assert status == 200, ("set CD-only boot", status, result)
         status, prepared = root("GET", base_path + "/config")
         assert status == 200, (status, prepared)
         print("    G07 prepared boot: " + json.dumps({

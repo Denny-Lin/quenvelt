@@ -250,9 +250,12 @@ def disk_helper_gap_cases(lab, *, tag=None, first_vmid=835100,
                 given["pool"] = pool
             lab.settle()
             report = lab.look(actor, secret)
+            # VE8 can report a separate pool restore that does not require Disk.
+            disk_claimed = (any("share a folder of node" in w["how"]
+                                for w in report["full_control"]) if folder_variant else
+                            any("attach its disk" in how for how in lab.ways(report, victim)))
             must(label + ": missing Disk not claimed",
-                 bool(report["full_control"]) if folder_variant
-                 else bool(lab.ways(report, victim)), False)
+                 disk_claimed, False)
             helper_attempted = True
             refused = c.task("POST", "/nodes/pve/qemu", **given)
             if refused == "OK":
