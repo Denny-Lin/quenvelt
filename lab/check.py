@@ -2103,6 +2103,16 @@ def bpg_guide():
     same("bpg: full control", len(r["full_control"]), 1)
     same("bpg: gives itself all", c("PUT", "/access/acl", path="/", users="terraform@pve", roles="Administrator")[0], 200)
     same("bpg: is admin", admin_now(c), True)
+    # What closes it: less on /access alone is not enough, as long as the role can give rights.
+    node("pveum aclmod / -user terraform@pve -role Terraform; pveum acl delete / --users terraform@pve --roles Administrator")
+    node("pveum aclmod /access -user terraform@pve -role PVEAuditor")
+    same("bpg, read only on /access: full control", len(look(*t)["full_control"]) > 0, True)
+    same("bpg, read only on /access: gives itself all", c("PUT", "/access/acl", path="/", users="terraform@pve", roles="Administrator")[0], 200)
+    node("pveum acl delete / --users terraform@pve --roles Administrator")
+    node(f'pveum role modify Terraform -privs "{BPG.replace(", Permissions.Modify", "")}"')
+    same("bpg, without Permissions.Modify too: full control", full(look(*t)), [])
+    same("bpg, without Permissions.Modify too: refused", c("PUT", "/access/acl", path="/", users="terraform@pve", roles="Administrator")[0], 403)
+    same("bpg, without Permissions.Modify too: its role", c("PUT", "/access/roles/Terraform", privs="Permissions.Modify", append=1)[0], 403)
     node("pveum user delete terraform@pve; pveum role delete Terraform", check=False)
 
 
