@@ -10484,6 +10484,44 @@ class WholeAnswers(unittest.TestCase):
                 "move it into the pool new and switch its console to a root shell and restart it"
             ] * kept)
 
+    def test_a_snapshot_or_backup_replaces_what_it_changed_before(self):
+        """Only what it may change in the new pool is still there when it gets into the guest."""
+        pool = ["Pool.Allocate", "Pool.Audit", "VM.Audit"]
+        old = {"ostype": "l26", "scsi0": "disks:vm-100-disk-0"}
+        now, qemu = {**old, "ostype": "win11"}, "/nodes/one/qemu"
+        for right, bring in (("VM.Snapshot.Rollback", {
+            f"{qemu}/100/snapshot": [{"name": "old", "snaptime": 5}],
+            f"{qemu}/100/snapshot/old/config": old,
+        }), ("VM.Backup", {
+            "/nodes/one/storage/bk/content?backup": [backup(100, 1)],
+            SAVED: "".join(f"{name}: {value}\n" for name, value in old.items()),
+        })):
+            for before, after in ((1, 0), (0, 1), (1, 1), (0, 0)):
+                disk = ["VM.Config.Disk"]
+                roles = {
+                    "Old": [*pool, "VM.Allocate", *disk * before], "Disk": ["VM.Audit", *disk],
+                    "New": [*pool, "VM.Console", "VM.PowerMgmt", right, *disk * after],
+                    "Folder": ["Mapping.Modify", "Mapping.Use"], "Space": [*SPACE, AUDIT],
+                    "Read": ["Datastore.Allocate", AUDIT]}
+                entries = {"/pool/old": "Old", "/pool/new": "New", "/mapping/dir": "Folder",
+                           "/vms/101": "Disk", "/storage/disks": "Space", "/storage/bk": "Read"}
+                found = self.look(entries, roles, {"old": ["/vms/100"], "new": []}, **{
+                    "/cluster/resources": [guest(100, pool="old", status="stopped"), guest(101)],
+                    "/nodes/one/storage": [DISKS, BACKUPS], f"{qemu}/100/config": now,
+                    f"{qemu}/101/config": {"scsi0": "disks:vm-101-disk-0"}, **bring})
+                here = (right, before, after)
+                self.assertTrue(found["guests"][0]["ways"], here)
+                self.assertEqual(len(found["full_control"]), after, here)
+                others = [step for step in found["guests"][1]["ways"] if "guest 100" in step["how"]]
+                self.assertEqual(len(others), after, here)
+                for step in found["full_control"] + others:
+                    place = ("/pool/new" if right == "VM.Snapshot.Rollback" else
+                             "guest 100 in the pool new")
+                    text = "; ".join(step["needs"])
+                    if not before:  # otherwise, it has the right in both pools
+                        self.assertRegex(text, rf"VM\.Config\.Disk on {place}(;|$)", here)
+                    self.assertEqual(text.count("VM.PowerMgmt"), 1, here)
+
     def test_a_member_with_an_entry_of_its_own(self):
         """It says nothing about the pool, and nothing about an entry on /vms."""
         make = ["VM.Allocate", "VM.Console", "VM.PowerMgmt", "VM.Audit"]

@@ -231,7 +231,7 @@ TWICE = re.compile(  # a condition that a later one says more precisely
 )
 # What a way has only for the program: if it leads into a copy, this copy as a machine, the settings
 # that the guest has afterwards, None if nobody knows them, if it is only there for the disks of
-# other guests, as there is a better one, and after a move into a pool, the rights on the guest,
+# other guests, as there is a better one, and once it is in another pool, the rights on the guest,
 # and those that come from the pool with their path.
 INSIDE = ("copy", "machine", "then", "spare", "after")
 DISK_ELSEWHERE = (
@@ -4586,6 +4586,10 @@ class Guests:
                 condition = also(place.known, since, free, free_too, sent, has, condition)
                 if config is None and UNREAD not in condition:
                     condition = also(condition, UNREAD)
+                if replace == "itself" and place.name != "it":  # the rights in its new pool count
+                    pool = place.name.replace("it", stops, 1)
+                    brings = place.rights - guest["mine"]
+                    then["after"] = place.rights, {name: f"{name} on {pool}" for name in brings}
                 known, needed = also(only, condition), [*needs, target, *devices, *more]
                 if never(known if node == home else condition):
                     continue
@@ -5805,8 +5809,9 @@ class Guests:
                     users = None if then is None else users_of(then)
                 after, brings = step.get("after") or (before, {})
                 # It can change the disks before a move into a pool, or with other rights after it.
-                # If it does that before, it can still start the guest after it.
-                for mine in (after,) if before <= after else (after, before):
+                # If it does that before, it can still start the guest after it. But a snapshot or
+                # backup brings its own settings.
+                for mine in (after,) if before <= after or "then" in step else (after, before):
                     placed = {
                         name: words for name, words in brings.items()
                         if mine is after or name == "VM.PowerMgmt"
@@ -5863,11 +5868,12 @@ class Guests:
 
         mine are the rights on it before a move into a pool.
         """
-        return [
-            step
-            for step in self.inside(ways)
-            if any(held(m, "VM.Config.Disk") for m in (mine, *step.get("after", ())[:1]))
-        ]
+        def changes_disks(step):
+            after = step.get("after", (mine,))[0]
+            times = (after,) if "then" in step else (after, mine)  # other settings replace its own
+            return any(held(privs, "VM.Config.Disk") for privs in times)
+
+        return [step for step in self.inside(ways) if changes_disks(step)]
 
     @staticmethod
     def tools(rights):
@@ -5882,7 +5888,9 @@ class Guests:
         chosen = []
         for step in sorted(self.stones(ways, mine), key=rank):
             has = self.tools(step.get("after", [mine])[0])
-            if not any(has <= others for others, _ in chosen):
+            # One that brings other settings, such as a snapshot, is no better than one without.
+            if not any(has <= others and ("then" not in one or "then" in step)
+                       for others, one in chosen):
                 chosen.append((has, step))
         return [step for _, step in chosen]
 
@@ -5890,7 +5898,10 @@ class Guests:
     def through(machine, *rights):
         """What it takes to use this guest, with more rights on it. Some can come from a pool."""
         rights, placed = dict.fromkeys([*machine.rights, *rights]), machine.placed
-        more = dict.fromkeys([*machine.more, *(placed[need] for need in rights if need in placed)])
+        named = {f"{name} on {place}" for names, _, place in
+                 (need.partition(" on ") for need in machine.more) for name in names.split(", ")}
+        added = [placed[need] for need in rights if need in placed and placed[need] not in named]
+        more = dict.fromkeys([*machine.more, *added])
         rights = [need for need in rights if need not in placed]
         return [*more, *([f"{', '.join(rights)} on {machine.name}"] if rights else [])]
 
@@ -6559,7 +6570,7 @@ class Guests:
         for guest, ways in self.found if self.folder()[0] else ():
             before = {name for name in FOLDER_SETTINGS if held(guest["mine"], name)}
             for step in self.stones(ways + guest.get("spare", []), guest["mine"]):
-                after = step.get("after", [()])[0]
+                after = step.get("after", [()])[0] if "then" not in step else ()
                 after = {name for name in FOLDER_SETTINGS if held(after, name)}
                 if after and guest["type"] == "qemu" and not (before <= after or after <= before):
                     numbers.append(str(guest["vmid"]))
