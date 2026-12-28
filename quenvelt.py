@@ -901,6 +901,13 @@ class World:
             here["token", who] = {"Administrator": True}
         return self.changed(acl={**self.acl, path: {**self.acl.get(path, {}), **here}})
 
+    def without_group(self, name):
+        """Deleting a group also removes its permissions, but leaves its users in place."""
+        acl = {path: {owner: here[owner] for owner in here if owner != ("group", name)}
+               for path, here in self.acl.items()}
+        return self.changed(acl=acl, groups={**self.groups, name: set()},
+                            gone=self.gone | {("group", name)})
+
     def owners(self, who, groups=None):
         """The entries that count for an account: its own, and those of its groups."""
         if groups is None:
@@ -1831,14 +1838,33 @@ class Climb:
             if gifts and new.who != state.who:  # the other account may not have the same limits
                 yield from self.with_gifts(new, gifts)
 
+    def remove_groups(self, state, names):
+        """Remove these groups before a login, keeping the right to remove the next one."""
+        left, top = sorted(names), "/access/groups"
+        while left:
+            right = held(rights_in(self.api, state.world, state.who).ask(top),
+                         "Group.Allocate", top)
+            if not right:
+                return None
+            for name in left:
+                after = state.world.without_group(name)
+                remains = held(rights_in(self.api, after, state.who).ask(top), "Group.Allocate")
+                if len(left) == 1 or remains:
+                    state = self.next(state, f'delete the group "{name}"', right, world=after)
+                    left.remove(name)
+                    break
+            else:
+                return None
+        return state
+
     def gifts(self, state):
         """The roles that it can give to another account on a path, and by which right, if it does
-        not get all of these rights itself on everything below that path.
+        not get all of these rights itself below that path, or the other account has more to add.
         """
         world, who, found = state.world, state.who, []
         paths = world.paths()
-        pools = {path for path in paths if path.startswith("/pool/")}
-        for path in sorted(world.tops() | pools):
+        accounts = self.users.union(*(world.groups[name] for name in self.strong))
+        for path in sorted(world.tops() | paths):
             mine, after = world.privs(who, path), world
             right = "Permissions.Modify" if "Permissions.Modify" in mine else None
             if right:
@@ -1858,11 +1884,22 @@ class Climb:
                 below += [member] if pools else []
             if path.startswith("/pool/"):
                 below += [p for p, pools in world.pools.items() if path[len("/pool/") :] in pools]
-            if any(
+            bypasses = any(
                 {name for name in what if asked(p, name)} - after.privs(who, p).keys()
                 for p in below
                 if p not in world.wrong
-            ):
+            )
+            complementary = False
+            if roles and self.USEFUL.match(path):
+                useful = {name for name in what if asked(path, name)}
+                own = after.privs(who, path).keys()
+                for account in accounts - {user_of(who)}:
+                    theirs = world.privs(account, path).keys()
+                    if useful - theirs and {name for name in theirs - own
+                                            if asked(path, name)}:
+                        complementary = True
+                        break
+            if bypasses or complementary:
                 found.append((path, roles, right))
         return found
 
@@ -2007,12 +2044,7 @@ class Climb:
                 yield self.next(state, did, *needs, only=only, world=after)
         for name in sorted(self.strong) if makes else ():  # its permissions go with a group
             if me in world.groups[name]:
-                acl = {
-                    path: {owner: here[owner] for owner in here if owner != ("group", name)}
-                    for path, here in world.acl.items()
-                }
-                groups, gone = {**world.groups, name: set()}, world.gone | {("group", name)}
-                after = world.changed(acl=acl, groups=groups, gone=gone)
+                after = world.without_group(name)
                 yield self.next(state, f'delete the group "{name}"', makes, world=after)
 
         passwords = {}  # the realms with passwords of their own in which it may change users
@@ -2093,6 +2125,17 @@ class Climb:
                 if password:
                     (did, only), needs = self.passwords.new(name, off), [right, passwords[realm]]
                     yield self.next(before, did, *needs, only=only, who=name, no_password=False)
+                    # Setting the password need not log out the account that set it. It can
+                    # remove a group first, even if that removes its right to change this user.
+                    groups = {group for group in self.strong
+                              if name in before.world.groups[group]}
+                    blocked = self.taking_away(before.world, groups, name)
+                    for chosen in self.mixes(before.world, blocked, name) if makes else ():
+                        prepared = self.next(before, did, *needs, only=only)
+                        prepared = self.remove_groups(prepared, chosen)
+                        if prepared:
+                            yield self.next(prepared, f"log in as {name}", who=name,
+                                            no_password=False)
 
         def asks(name):
             """May this user change others? Proxmox asks for the password of the user then."""

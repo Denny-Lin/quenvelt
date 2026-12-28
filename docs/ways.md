@@ -166,6 +166,11 @@ account. `quenvelt` works out what it may do after each of these changes, withou
 adds what it can take over then. This needs `Sys.Audit` on `/access`. It tries up to about 4,000
 changes, looks at the guests and backups after up to 200 of them, and says so if there are more.
 
+The account can pass on a role it holds where it may change those permissions. This can combine
+rights with another account on the same guest. It can also set another user's password, delete
+a group that holds that user back, and then log in. Each group deletion still needs
+`Group.Allocate` on `/access/groups` from the account making that change.
+
 ## Tested with
 
 Many of the ways in the tables were carried out on test nodes with Proxmox VE 8.4.21 and 9.3.1, but
