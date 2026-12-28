@@ -26,7 +26,8 @@ class DiskReassignment(unittest.TestCase):
             b = {"agent": 1, "ostype": "l26", "scsi0": "private:101/vm-101-disk-0.raw"}
         else:
             a = {"cmode": "console", "ostype": "debian", "unprivileged": 1,
-                 "rootfs": "private:subvol-100-disk-0", slot: volume + (",mp=/data" if slot.startswith("mp") else "")}
+                 "rootfs": "private:subvol-100-disk-0",
+                 slot: volume + (",mp=/data" if slot.startswith("mp") else "")}
             b = {"cmode": "shell", "ostype": "debian", "unprivileged": 1,
                  "rootfs": "private:subvol-101-disk-0"}
         a.update(source or {})
@@ -70,8 +71,10 @@ class DiskReassignment(unittest.TestCase):
     def test_same_node_is_required_even_for_shared_storage(self):
         self.assertFalse(self.examine(target_node="two", answers={
             "/nodes": [{"node": n, "status": "online"} for n in ("one", "two")],
-            "/nodes/two/storage": [{"storage": "disks", "type": "dir", "content": "images", "shared": 1}],
-            "/nodes/one/storage": [{"storage": "disks", "type": "dir", "content": "images", "shared": 1}]}))
+            "/nodes/two/storage": [{"storage": "disks", "type": "dir",
+                                   "content": "images", "shared": 1}],
+            "/nodes/one/storage": [{"storage": "disks", "type": "dir",
+                                   "content": "images", "shared": 1}]}))
 
     def test_source_templates_cannot_be_reassigned(self):
         for kind in ("qemu", "lxc"):
@@ -118,7 +121,8 @@ class DiskReassignment(unittest.TestCase):
                 with self.subTest(kind=kind, installed=installed):
                     found = self.examine(kind, "9.1.0", source={"protection": 1},
                         add={"/nodes/one": ["Sys.Audit"]}, answers={
-                            "/nodes/one/apt/versions": [{"Package": package, "OldVersion": installed}]})
+                            "/nodes/one/apt/versions": [
+                                {"Package": package, "OldVersion": installed}]})
                     self.assertEqual(bool(found), expected)
 
     def test_locks_are_retained_as_conditions(self):
@@ -146,8 +150,10 @@ class DiskReassignment(unittest.TestCase):
 
     def test_current_duplicate_and_unknown_path_alias(self):
         self.assertFalse(self.examine(source={"scsi2": "disks:100/vm-100-disk-0.qcow2"}))
-        self.assertIn("another path", self.examine(source={"scsi2": "/mnt/disks/same.raw"})[0]["only"])
-        self.assertIn("another path", self.examine(source={"scsi2": "alias:100/other.qcow2"})[0]["only"])
+        self.assertIn("another path",
+                      self.examine(source={"scsi2": "/mnt/disks/same.raw"})[0]["only"])
+        self.assertIn("another path",
+                      self.examine(source={"scsi2": "alias:100/other.qcow2"})[0]["only"])
 
     def test_rename_storage_features(self):
         cases = [("dir", "disks:100/vm-100-disk-0.raw", True),
@@ -163,7 +169,8 @@ class DiskReassignment(unittest.TestCase):
             with self.subTest(store=store, volume=volume):
                 self.assertEqual(bool(self.examine(store=store, volume=volume)), allowed)
         for store in ("dir", "btrfs"):
-            self.assertFalse(self.examine("lxc", store=store, volume="disks:100/vm-100-disk-0.subvol"))
+            self.assertFalse(self.examine(
+                "lxc", store=store, volume="disks:100/vm-100-disk-0.subvol"))
         self.assertTrue(self.examine("lxc", store="zfspool", volume="disks:subvol-100-disk-0"))
         self.assertIn("storage supports reassigning", self.examine(store="custom")[0]["only"])
 
@@ -175,8 +182,10 @@ class DiskReassignment(unittest.TestCase):
             "/cluster/replication": quenvelt.Refused(403, "Permission check failed")})[0]["only"])
 
     def test_no_free_target_slot(self):
-        self.assertFalse(self.examine(target={f"scsi{i}": f"private:101/vm-101-disk-{i}.raw" for i in range(31)}))
-        self.assertFalse(self.examine("lxc", target={f"unused{i}": f"private:subvol-101-disk-{i+1}" for i in range(256)}))
+        self.assertFalse(self.examine(
+            target={f"scsi{i}": f"private:101/vm-101-disk-{i}.raw" for i in range(31)}))
+        self.assertFalse(self.examine(
+            "lxc", target={f"unused{i}": f"private:subvol-101-disk-{i+1}" for i in range(256)}))
 
     def test_target_with_unknown_config_is_not_assumed_unprotected_or_roomy(self):
         # With only Console, an unread destination config does not establish a root shell.
@@ -185,7 +194,8 @@ class DiskReassignment(unittest.TestCase):
 
     def test_pending_source_disk_cannot_be_assumed_to_survive_stop(self):
         found = self.examine(status="running", add={"/vms/100": ["VM.PowerMgmt"]}, answers={
-            "/nodes/one/qemu/100/pending": [{"key": "scsi0", "value": "disks:100/vm-100-disk-0.qcow2",
+            "/nodes/one/qemu/100/pending": [{"key": "scsi0",
+                                             "value": "disks:100/vm-100-disk-0.qcow2",
                                              "pending": "disks:100/vm-100-disk-2.qcow2"}]})[0]
         self.assertIn("still in this disk slot after stopping", found["only"])
 
