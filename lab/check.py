@@ -1994,6 +1994,7 @@ variable "text" {}
 provider "proxmox" {
   pm_api_url      = "https://127.0.0.1:8006/api2/json"
   pm_tls_insecure = true
+  EXTRA
 }
 resource "proxmox_vm_qemu" "test" {
   name                   = "from-terraform"
@@ -2030,7 +2031,7 @@ resource "proxmox_vm_qemu" "test" {
 """
 
 
-def terraform_itself(title, name, secret):
+def terraform_itself(title, name, secret, extra="", refused=""):
     """Terraform clones a guest and starts it, changes the copy and deletes it."""
     if not shutil.which("terraform"):
         print("  Terraform is not installed here")
@@ -2038,16 +2039,21 @@ def terraform_itself(title, name, secret):
     os.makedirs("work/terraform", exist_ok=True)
     size = re.search(r"scsi0:.*size=(\w+)", node("qm config 101"))[1]
     with open("work/terraform/main.tf", "w") as file:
-        file.write(MACHINE.replace("SIZE", size))
+        file.write(MACHINE.replace("SIZE", size).replace("EXTRA", extra))
 
     def run(*words):
         done = subprocess.run(["terraform", "-chdir=work/terraform", *words, "-no-color"], capture_output=True, text=True, timeout=900,
                               env={**os.environ, "PM_API_TOKEN_ID": name, "PM_API_TOKEN_SECRET": secret})
         lines = (done.stdout + done.stderr).strip().split("\n")
         print("   ", f"terraform {words[0]}: exit {done.returncode}", *lines[-(3 if done.returncode == 0 else 30):], sep="\n    ")
+        said.append(done.stdout + done.stderr)
         return done.returncode
 
+    said = []
     same(f"{title}: init", run("init"), 0)
+    if refused:
+        same(f"{title}: refused", (run("apply", "-auto-approve", "-var=text=first") != 0, refused in said[-1]), (True, True))
+        return
     # The description, because the test node is too slow to restart a guest in time for another change.
     for text in ("first", "second"):
         same(f"{title}: apply, {text}", run("apply", "-auto-approve", f"-var=text={text}"), 0)
@@ -2077,6 +2083,18 @@ def terraform_guide():
     same("guide, closed: refused", c("PUT", "/access/roles/TerraformProv", privs=names.replace(" ", ","))[0], 403)
     same("guide, closed: still sees all guests", [g["id"] for g in r["guests"]], [100, 101, 102, 200, 201])
     terraform_itself("terraform after", *t)
+    # A token with a role of its own is held back by what its user may do.
+    own = token("terraform-prov@pve", "own", 1, ("/", "TerraformProv"))
+    same("guide, closed, limited token: full control that is left", full(look(*own)), left)
+    same("guide, closed, limited token: refused", Client(*own)("PUT", "/access/roles/TerraformProv", privs="Sys.Audit", append=1)[0], 403)
+    # The other way: a role without Sys.Modify and nothing special on /access
+    node("pveum acl delete /access -user terraform-prov@pve -role PVEAuditor")
+    node(f'pveum role modify TerraformProv -privs "{names.replace("Sys.Modify ", "")}"')
+    r = look(*t)
+    same("guide, without Sys.Modify: full control", full(r), [])
+    same("guide, without Sys.Modify: refused", c("PUT", "/access/roles/TerraformProv", privs="Sys.Modify", append=1)[0], 403)
+    terraform_itself("terraform without Sys.Modify", *t, refused="Sys.Modify")
+    terraform_itself("terraform without Sys.Modify and its check", *t, "pm_minimum_permission_check = false")
     node("pveum user delete terraform-prov@pve; pveum role delete TerraformProv", check=False)
 
 
