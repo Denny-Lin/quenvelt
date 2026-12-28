@@ -53,7 +53,7 @@ list`, and you have to look up what they may do.
 | restore a container with a new root password or SSH key, then log in with it | over itself: `VM.Backup` or `VM.Allocate`, since pve-container 6.1.16. As a new guest, see [Copies](#copies) |
 | restore a guest over itself, if the settings in the backup let the account in, for example because the guest agent is on | `VM.Backup` or `VM.Allocate`, see [Starts](#starts) |
 | go back to a snapshot, if the settings in it let the account in | `VM.Snapshot.Rollback` or `VM.Snapshot`, see [Starts](#starts) |
-| revert a pending change of a virtual machine, such as one that switches the guest agent off | any `VM.Config.*`, but not for drives, networks and devices |
+| withdraw a waiting change of a virtual machine, such as one that switches the guest agent off (Revert in the web interface) | any `VM.Config.*`, but not for drives, networks and devices |
 | restart it without `VM.PowerMgmt` | `VM.Backup` and space for a backup, `VM.Snapshot` in some versions, see [Starts](#starts), or `VM.Migrate` for a container in a cluster |
 | copy it and open the copy: clone, also to another node, snapshot, backup, or a backup job of the cluster | one to make the copy and one to place it, see [Copies](#copies) |
 | attach its disk to another guest and open it there, or copy it into that one. This can also be a new guest or a clone | `VM.Config.Disk` on the guest that gets the disk, and one of these: `Datastore.Allocate` on the storage; `VM.Config.Disk` on the guest that the disk belongs to and `Datastore.Audit` on the storage; for a copy, `VM.Clone` on the guest that the disk belongs to. If the name of the disk has the number of the guest that gets it, `VM.Config.Disk` on that guest is enough |

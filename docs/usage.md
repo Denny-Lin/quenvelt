@@ -101,13 +101,13 @@ Exit code: 0 done, whatever it found, 1 error, 2 wrong usage, 130 stopped with C
 - The line that starts with **`with`** below a way lists the privileges that this way needs. If the
   way logs in as another account, the privileges of your account come first, then those of the other
   account. If your account gets `Sys.Modify` on `/access` only by taking over a group or user, the
-  line of a way to full control does not list it.
+  line of a way to full control does not always list it.
 - **Conditions** are in brackets after a way. `if` is something that `quenvelt` could not find out,
   or that you have to do, such as connecting to another node. `with`, in brackets, is the package
   version that is needed. `once` and `after` are things that have not happened yet, such as somebody
   starting the guest. `somebody` can also be your own account, if it has the privilege for that.
-  `it` is mostly the guest. In `if it knows ...`, `if it gets into ...`, `if it gets past ...`,
-  `if it also has ...` and `if it connects to ...`, it is the account.
+  `it` is mostly the guest. Where the text is about knowing, listing, connecting, getting into
+  something, or having an entry or a privilege, it is the account.
 - Two texts in brackets are hints, not conditions. `the account is switched off, but it can switch
   it on` is one. The other is `for more than its files once somebody starts it`: the account can
   open the files on the disk now, but it controls the running guest only after somebody starts it.
@@ -126,9 +126,11 @@ Exit code: 0 done, whatever it found, 1 error, 2 wrong usage, 130 stopped with C
 - **`MAYBE`**: all ways to full control have a condition, or there are only leads, such as a group
   that the account can join without seeing what the group may do.
 - **`Guests it can take over`** counts every guest with at least one way in, even if all its ways
-  have a condition. Look for a way without a condition to find the certain ones. The number after
-  `of` is how many guests this account can find. Deleted guests count too, if a backup is left, or a
-  disk that the account can open. The cluster can have more guests.
+  have a condition. Look for a way without a condition to find the certain ones. Opening a copy of
+  the guest or of its disk counts too. The account has the data then, but does not control the guest
+  that is running. The number after `of` is how many guests this account can find. Deleted guests
+  count too, if a backup is left, or a disk that the account can open. The cluster can have more
+  guests.
 - **`Guests where ways may be missing`**: `quenvelt` could not check everything for these guests.
   The line below them says why. A guest that is only in this list is not in the number of those that
   the account can take over, but it may be able to.
@@ -153,7 +155,7 @@ These conditions are common:
 | Text | Meaning |
 |---|---|
 | `if its settings, which could not be read, neither prevent it nor need another right` | `quenvelt` could not read the settings of this guest or of its backup, for example because the account has no `VM.Audit` on it or the node did not answer. Ask an administrator for them |
-| `if no waiting change of it prevents it` | the changes that wait for its next restart could not be read |
+| `if no waiting change of it prevents it` | the changes that wait for its next restart could not be read, or one of them takes this way away. An administrator can look them up in the settings of the guest |
 | `if the agent runs in the guest and allows it`, or `is installed` | the QEMU guest agent has to be there, and its own settings must not block the command. `quenvelt` could not find that out |
 | `if cloud-init is installed in it` | only cloud-init in the guest makes use of the new password or key. A cloud-init drive does not mean that it is installed, and `quenvelt` cannot look into the guest. In Windows, it is Cloudbase-Init |
 | `if it gets into guest 101` | the disk or folder is opened in guest 101. So one of the ways into guest 101 itself has to work, or you need a login there. A way that opens a copy of it, or moves it to another Proxmox VE, does not count |
@@ -161,7 +163,7 @@ These conditions are common:
 | `if ann@ldap is not in the group "hold"` | a permission of this group takes rights away, and the account cannot see who is in the group. An administrator can look it up under Datacenter > Permissions > Groups |
 | `if the pool lab is still there` | only a permission names this pool. The account cannot see if there is such a pool |
 | `if vmbr1 is a bridge of the node and not a network of a zone` | the account cannot see which of the two this name is. If it is a network of a zone, the account needs `SDN.Use` on that zone. It can also be neither, for example a bridge that somebody deleted. Then the way does not work. An administrator can look up the networks of zones under Datacenter > SDN > VNets, and the bridges under System > Network of the node |
-| `if the network web is in the zone green` | `quenvelt` could not see in which zone this network is. An administrator can look it up in the same place. `in another zone` means one that is in none of the permissions that the account can see |
+| `if the network web is in the zone green` | `quenvelt` could not see in which zone this network is. An administrator can look it up under Datacenter > SDN > VNets. `in another zone` means one that is in none of the permissions that the account can see, and `in a zone` that no permission names one |
 | `if the network web is still in the zone green`, or `is still there` | only a permission names this network. The account cannot see if it is still there |
 | `if no change of the network web waits to be applied` | somebody may have moved or deleted the network under SDN without applying that yet. The account cannot see such a change, and it can need another right then |
 | `if the network web is about to be deleted`, or `to be moved` | the account does not see this network in the new settings, so perhaps such a change waits. It cannot see which of the two it is, or to which zone the network goes |
@@ -170,7 +172,7 @@ These conditions are common:
 | `if node two can run it` | `quenvelt` only compares the storages and networks that the account can see. It does not know if the container starts on this node |
 | `if node two has local:iso/cd.iso` | the guest has this file in its settings (a CD image, a script or a file for cloud-init), and it does not start on a node where the file is missing, such as a CD image that somebody deleted. `if node two has vmbr1 too` is the same for a network |
 | `once storage disks works on node one` | a disk or file that the guest needs is in a storage that is disabled or does not work on this node, or that somebody removed. Before pve-container 6.1.11, it is also needed when a backup replaces a container, as the node deletes the old disks |
-| `once storage disks is for disks of virtual machines again` | the settings of this storage do not allow `Disk image` as content now. A virtual machine with a disk there does not start |
+| `once storage disks is for disks of virtual machines again` | the settings of this storage do not allow `Disk image` as content now, or `VM Disk` in newer versions. A virtual machine with a disk there does not start |
 | `once node one has the device gpu again` | the virtual machine uses this mapped device or folder. It does not start, because the mapping has no entry for this node, or a wrong one, for example after a change of the hardware |
 | `if it has no linked clones` | since qemu-server 9.2.25, the template of a virtual machine cannot be turned back while it has linked clones |
 
@@ -180,7 +182,7 @@ These words can also be in the answer:
 |---|---|
 | `(name not visible)` | the server does not list this guest for the account, or its node is off and the server does not know the name |
 | `(deleted)` | the guest is gone, but a backup or disk of it is left |
-| `open that`, `open it there` | get into the new guest or the other guest with one of the ways in [ways.md](ways.md#guests). The privileges at the end of the line show which one. After a migration to a Proxmox VE of your own, you are its administrator |
+| `open that`, `open it there` | get into the guest of this step with one of the ways in [ways.md](ways.md#guests). It is the copy, the other guest, or the same guest after it was restored. The privileges at the end of the line show which one. After a migration to a Proxmox VE of your own, you are its administrator |
 | `a CD image that opens the disk by itself`, or `a disk image` | the image has to do its work without any input, for example because the account cannot use the console while the guest starts from it |
 | `a new pool with a name before lab` | the name of the new pool has to come before `lab` in the order of the characters, where capital letters come before small ones |
 | `prune, which leaves the newest backup of every guest` | the account can delete the older backups, but not the newest one. `remove the protection of the newest backups` comes first if one of those is protected, as the server does not count it and keeps one more then |
@@ -188,10 +190,11 @@ These words can also be in the answer:
 | `1 protected, but it can remove the protection` | one of the backups in the number above is protected |
 | `can read the files inside 1 backup` | only for a Proxmox Backup Server: the account can read single files out of this backup, without restoring it. In the backup of a virtual machine, Proxmox VE only opens the file systems that it knows, and none that is encrypted |
 | `This is for what it can do if it does this first` | this line is only about what the account can do after that step, not about now |
-| `reset it` | use Reset, not stop and start. The guest goes on with the settings that it runs with. After a stop, perhaps it does not start again, for example because a CD image is missing, or it starts with the changes that wait |
+| `reset it` | use Reset, not stop and start. The guest goes on with the settings that it runs with. After a stop, perhaps it does not start again, for example because a CD image is missing, or it starts with the changes that wait. If the line has `with the monitor of QEMU`, the reset is a command there too |
+| `restart it` | if the guest is off, start it |
 | `restart it with a backup` | make a backup in the mode `stop`, which stops the guest and starts it again |
 | `restart it with a snapshot` | take a snapshot and go back to it at once, see [Starts](ways.md#starts) |
-| `take out its CD` | the CD image in the settings of the guest is not on the node, or `quenvelt` could not see it. The guest does not start with it, so the account empties the drive first |
+| `take out its CD` | the CD image in the settings of the guest is not on the node, or `quenvelt` could not see it. The guest does not start with it, so the account empties the drive first. After `clone it` or `restore it`, this is the drive of the copy |
 | `withdraw its waiting change of agent`, `with revert=hotplug` | undo a change that waits for the next restart, Revert in the web interface |
 | `which applies its waiting changes` | the restart also puts these changes into effect |
 | `resume it` | start a virtual machine that is suspended to disk |
