@@ -6232,11 +6232,21 @@ class Guests:
         if key not in self.made:
             self.made[key] = found = []
             for node in self.nodes.names:
+                version, rule = self.release(node), STARTS_WITH_A_RIGHT[kind]
                 for source, own, only, wants in self.systems(kind, node):
-                    # Known gap: some of these need no VM.PowerMgmt, see STARTS_WITH_A_RIGHT.
-                    wants = ["VM.Config.Disk", *wants, "VM.PowerMgmt"]
+                    wants = ["VM.Config.Disk", *wants]
                     for more, inside, place in self.new_machine(*wants):
-                        known, name = also(place.known, None if own else only), place.name
+                        power = held(place.rights, "VM.PowerMgmt")
+                        if not power and version.has(rule):
+                            continue
+                        if power and power not in inside:
+                            inside = [*inside, power]
+                        # The older create operation can start it once. This grants no right
+                        # to stop or restart an existing guest, or a subsequent clone.
+                        known = also(
+                            place.known, None if own else only, None if power else version.before(rule)
+                        )
+                        name = place.name
                         first = Machine(
                             *(name, kind, node, inside, [*more, *source], known),
                             *(USERS if kind == "lxc" else None, place.rights, {}),

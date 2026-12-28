@@ -9173,6 +9173,56 @@ class Disks(unittest.TestCase):
         self.assertEqual(how(found), ["copy its disk scsi1 to a new guest and open it there"])
         self.assertTrue(found[0]["reads"])
 
+    def test_new_guests_start_with_the_rules_of_their_node(self):
+        """Creation can start an older guest, without granting power over existing guests."""
+        files = {"storage": "files", "type": "dir", "content": "vztmpl", "shared": 0}
+        for kind, package, older, boundary in (
+            ("qemu", "qemu-server", "9.1.9", "9.1.10"),
+            ("lxc", "pve-container", "6.1.11", "6.1.12"),
+        ):
+            needs = ["VM.Allocate", "VM.Config.Disk"]
+            if kind == "qemu":
+                needs.append("VM.Config.CDROM")
+
+            def ask(rights, version, installed=None):
+                more = {"version": version, "kinds": ("lxc", "qemu"), "new": rights}
+                if installed is not None:
+                    more["/nodes/one/apt/versions"] = [
+                        {"Package": package, "OldVersion": installed}]
+                if kind == "lxc":
+                    more.update(
+                        more=[files], storage=[*WHOLE_STORAGE, *SPACE],
+                        store={"type": "zfspool", "content": "rootdir"},
+                        config={"rootfs": "disks:subvol-100-disk-0", "unprivileged": 1},
+                        rights={"/storage/files": [AUDIT, "Datastore.AllocateTemplate"]},
+                    )
+                if installed is not None:
+                    more.setdefault("rights", {})["/nodes/one"] = ["Sys.Audit"]
+                return self.in_new(**more)
+
+            for version, installed, possible, conditional in (
+                ("8.4.1", None, True, False),
+                ("9.0.1", older, True, False),
+                ("9.0.1", boundary, False, False),
+                ("9.0.1", None, True, True),
+                ("9.3.1", None, False, False),
+            ):
+                with self.subTest(kind=kind, version=version, installed=installed):
+                    found = ask(needs, version, installed)
+                    self.assertEqual(bool(found), possible, found)
+                    for step in found:
+                        self.assertIn("attach its disk", step["how"])
+                        self.assertNotIn("VM.PowerMgmt", str(step["needs"]))
+                        condition = f"with {package} older than {boundary}"
+                        self.assertEqual(condition in step.get("only", ""), conditional)
+                    # Explicit power works on both sides of the package boundary.
+                    powered = ask([*needs, "VM.PowerMgmt"], version, installed)
+                    self.assertTrue(powered)
+                    self.assertNotIn("older than", powered[0].get("only", ""))
+            for missing in needs:
+                with self.subTest(kind=kind, missing=missing):
+                    self.assertEqual(ask([need for need in needs if need != missing], "8.4.1"), [])
+
     def test_a_disk_from_which_nothing_starts(self):
         """A system of its own can open one that is not the first, or that no guest uses."""
         want = "attach its disk{} to a new guest and open it there"

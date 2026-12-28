@@ -79,6 +79,11 @@ list`, and you have to look up what they may do.
   changes that wait for the next restart. All disks of the guest have to be able to have snapshots.
   In a folder, for example, only qcow2 files can.
 
+Creating a guest can also start it in the same step without `VM.PowerMgmt` before
+qemu-server 9.1.10 or pve-container 6.1.12. This counts when a new guest opens disks
+or a folder. It does not grant permission to restart that guest later or start a
+clone. If the package version cannot be read, the report states the version it needs.
+
 ### Copies
 
 - To make a copy: `VM.Clone` or `VM.Backup` on the guest, or `Datastore.Allocate` on the storage
