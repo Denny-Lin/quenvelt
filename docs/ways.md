@@ -16,7 +16,7 @@ one for containers. If a row names both, only the one for this kind of guest cou
 | Way | Privileges |
 |---|---|
 | give itself any role | `Permissions.Modify` on `/` |
-| put every right into its own role | `Sys.Modify` on `/access`, and a role on `/` that is not a built-in one |
+| put every right into its own role | `Sys.Modify` on `/access`, and a role on `/` that is not a built-in one. If it only has such a role on `/access`, this is the first step of other ways |
 | join a group that can do everything, or create a user in it | `User.Modify` on `/access/groups`. Or `User.Modify` on this group and one more right: `User.Modify` on a group that the account is in already, or `Realm.AllocateUser` on a realm of the type `pve`, to create a user for the group |
 | make a group or user again that is gone, but whose permissions are still there | for a group, `Group.Allocate` on `/access/groups` and what the row above says, to join it. For a user, `Realm.AllocateUser` on the realm, of the type `pve`, and `User.Modify` on a group or on `/access/groups`. Or `Realm.Allocate` on `/access/realm`, for users of an LDAP, Active Directory or OpenID Connect realm, and for groups with a name of the form `name-realm` (since libpve-access-control 8.2.1) |
 | log in as a user who can do everything, with a new password | `User.Modify` on a group of the user or on `/access/groups`, and `Realm.AllocateUser` on the realm, which has to be of the type `pve`. This is also enough to remove or replace a second factor. Not with a token |

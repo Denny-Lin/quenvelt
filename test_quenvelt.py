@@ -234,11 +234,15 @@ class FullControl(unittest.TestCase):
             one, both = f"{only}on /access/groups", f"{only}under /access"
             for step, only in zip(found, [None] * 3 if spread else [one, one, both]):
                 self.assertEqual(step.get("only", "").partition(" and if ")[0], only or "")
-            put, right = "put every right into the role ", "Sys.Modify on /access"
+            put, right = "put every right into ", "Sys.Modify on /access"
+            # If it does not go down to the groups, the role is the one on the path above them.
+            own = f"its own role on /access{'/groups' if spread else ''}"
+            too = " and on /access/realm/pve" if spread else ""
             self.assertEqual(how(found), [
-                'add bob@pve to the group "both", which can do everything',
-                f'{put}Deploy and add bob@pve to the group "ops"',
-                f"set a new password for eve@pve and {put}of this user on /",
+                f'{put}{own} and add bob@pve to the group "both", which can do everything',
+                f'{put}the role Deploy and {own} and add bob@pve to the group "ops"',
+                f"{put}{own}{too} and set a new password for eve@pve and "
+                f"{put}the role of this user on /",
             ])
             self.assertEqual([step["needs"] for step in found], [[right]] * 3)
 
@@ -415,7 +419,9 @@ class FullControl(unittest.TestCase):
     def test_version_8_and_a_role_that_it_can_change(self):
         found = self.find(Fake({"/access": ["Sys.Modify"]}, {"/access": ["Sys.Modify"]}),
                           version=OLD)[0]
-        self.assertEqual(how(found), ["make an API token for root@pam"])
+        self.assertEqual(how(found), [
+            "put every right into its own role on /access/groups and make an API token for root@pam"
+        ])
         self.assertEqual(found[0]["needs"], ["Sys.Modify on /access"])
 
     def blind(self, **more):
@@ -8757,6 +8763,23 @@ class Mapped(unittest.TestCase):
                    for n, other in enumerate(others)}})
             found = quenvelt.examine(fake, "bob@pve")["guests"][0]["ways"]
             self.assertEqual([step["only"] for step in found], [quenvelt.also(CLOUD, want)], others)
+        # Without a place for each of them, it does not start, even if nobody else uses one.
+        for first, second, places, name in (
+            ("mapping=x", "mapping=x", [x], "x"), ("mapping=x", "mapping=x", [x, y], None),
+            ("mapping=x", "01:00.0", [x], "01:00.0"), ("mapping=x", "02:00.0", [x], None),
+            ("01:00", "0000:01:00.1", [], "0000:01:00.1"), ("01:00.0", "02:00.0", [], None),
+        ):
+            for status in ("stopped", "running"):  # it would not run now with both
+                fake = Fake(mine, mine, answers={
+                    "/cluster/resources": [guest(100, status=status)],
+                    "/cluster/mapping/pci": [{"id": "x", "map": places}],
+                    "/nodes/one/qemu/100/config": {
+                        "hostpci0": first, "hostpci1": second,
+                        "ide2": "disks:vm-100-cloudinit,media=cdrom"}})
+                found = quenvelt.examine(fake, "bob@pve")["guests"][0]["ways"]
+                want = f"if the device {name} is free" if name and status == "stopped" else None
+                self.assertEqual([step["only"] for step in found], [quenvelt.also(CLOUD, want)],
+                                 (first, second, places, status))
 
     def test_a_device_that_waits_for_a_restart(self):
         """A restart needs what the settings ask for then. What it has now, nobody else has."""
@@ -12474,18 +12497,84 @@ class Changes(unittest.TestCase):
 
     def test_a_user_with_only_an_entry_left(self):
         """The list does not have this one, but it may also be one that the account cannot see."""
-        roles = {"All": [ADMIN, "Group.Allocate"]}  # with this one, it sees who is in a group
+        # With this one, it sees who is in a group, but not if these users are still there.
+        roles, still = {"All": [ADMIN, "Group.Allocate"]}, "if the account eve@pve is still there"
         acl = [entry("bob@pve", "PVEAuditor", "/access"), entry("eve@pve", "Administrator"),
                entry("bob@pve", "All", "/access/groups"),
                entry("bob@pve", "PVEUserAdmin", "/access/realm/pve")]
         for listed, groups, only in (
-            (("bob@pve",), {}, "if the account eve@pve is still there"),
-            (("bob@pve", "eve@pve"), {}, None), (("bob@pve",), {"a": {"eve@pve"}}, None),
+            (("bob@pve",), {}, still), (("bob@pve", "eve@pve"), {}, None),
+            (("bob@pve",), {"a": {"eve@pve"}}, still),
         ):
             found = self.cluster(*acl, who=(), roles=roles, groups=groups, **{
                 "/access/users": [{"userid": name} for name in listed]}).examine()
             ways = [step for step in found["full_control"] if "set a new password" in step["how"]]
             self.assertEqual([step.get("only") for step in ways], [only], (listed, groups))
+
+    def test_a_member_of_a_group_who_is_gone(self):
+        """The sync of a realm can remove a user, but not from the groups. Nobody can use it."""
+        roles = {"Users": ["User.Modify"], "Realms": ["Realm.Allocate"]}
+        sees = entry("bob@pve", "PVEAuditor", "/access")
+        for blocked in (False, True):  # it sees all users, or only those in this group
+            more = [sees, entry("bob@pve", "Users", "/access/groups/ops")]
+            if blocked:
+                more.append(entry("bob@pve", "NoAccess", "/access/groups"))
+            for name, version, listed in itertools.product(
+                ("amy@corp", "amy@pve"), ("8.4.21", "9.1.2", "9.3.1"), (True, False)
+            ):
+                there = ["bob@pve", *([name] if listed else [])]
+                report = self.cluster(
+                    *more, entry("ops", "Administrator"), who=(), roles=roles,
+                    groups={"ops": {name}}, **{
+                        "/version": {"version": version},
+                        "/access/users": [{"userid": one} for one in there],
+                        "/access/domains": [{"realm": "pve", "type": "pve"},
+                                            {"realm": "corp", "type": "ldap"}]}).examine()
+                want = [f"make an API token for {name}, who can do everything"]
+                want = want if listed and version == "8.4.21" else []
+                self.assertEqual(how(report["full_control"]), want, (name, version, blocked))
+                told = [text for text in report["unknown"] if f"for {name}" in text]
+                self.assertEqual(len(told), int(listed and version == "9.1.2"), told)
+        # An OpenID provider lets the server create this user again, who is still in the group.
+        for listed in (True, False):
+            there = ["bob@pve", *(["amy@sso"] if listed else [])]
+            report = self.cluster(
+                sees, entry("bob@pve", "Realms", "/access/realm"), entry("ops", "Administrator"),
+                who=(), roles=roles, groups={"ops": {"amy@sso"}}, **{
+                    "/access/users": [{"userid": one} for one in there],
+                    "/access/domains": [{"realm": "sso", "type": "openid"}]}).examine()
+            again = "log in as amy@sso" if listed else "let it create amy@sso again and log in as "
+            step = report["full_control"][0]
+            self.assertIn(again, step["how"])
+            self.assertIsNone(step.get("only"))
+
+    def test_the_role_that_it_changes_first(self):
+        """Without this step, the server refuses the rest."""
+        roles = {"Edit": ["Sys.Modify", "Sys.Audit"], "Other": ["VM.Audit"]}
+        root, first = "make an API token for root@pam", "put every right into the role Edit and "
+        ops = 'add bob@pve to the group "ops"'
+        top = [entry("bob@pve", "Edit", "/access")]
+        beside = [*top, entry("bob@pve", "Users", "/access/groups")]
+        roles["Users"] = ["User.Modify"]
+        for acl, version, want in (
+            (top, "8.4.21", first + root),
+            (beside, "8.4.21", root),
+            (top, "9.3.1", f"{first}{ops}, which can do everything"),
+            (beside, "9.3.1", f"{ops}, which can do everything"),
+        ):
+            found = self.cluster(*acl, entry("ops", "Administrator"), who=(), roles=roles,
+                                 groups={"ops": set()},
+                                 **{"/version": {"version": version}}).examine()
+            self.assertEqual(found["full_control"][0]["how"], want)
+            if acl is top:  # the same if this entry does not go down to the groups
+                here = {**top[0], "propagate": 0}
+                found = self.cluster(here, entry("ops", "Administrator"), who=(), roles=roles,
+                                     groups={"ops": set()},
+                                     **{"/version": {"version": version}}).examine()
+                self.assertEqual(found["full_control"][0]["how"], want)
+        found = self.cluster(*top, entry("ops", "Other"), who=(), roles=roles,
+                             groups={"ops": set()}).examine()["full_control"][0]
+        self.assertEqual(found["how"], f"{first}the role Other and {ops}")
 
     def test_which_groups_a_user_leaves(self):
         """A move to other groups says so, even if the user only has to leave one."""
