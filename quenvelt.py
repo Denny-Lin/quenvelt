@@ -3805,7 +3805,7 @@ class Guests:
             names = used & others - self.here.get(node, set()) if node else set()
             if node in self.here:  # nor may other nodes that did not answer be the only ones
                 names |= used - self.here[node] - self.entered - self.waiting
-            return f"if node {node} has {' and '.join(sorted(names))} too" if names else None
+            return f"if node {node} has {' and '.join(sorted(names))}" if names else None
         what = "is a bridge" if len(names) == 1 else "are bridges"
         return BRIDGE.format(" and ".join(sorted(names)), what)
 
@@ -4078,6 +4078,7 @@ class Guests:
                 yield Source("clone it", clone, only, nodes, False)
         if not template:
             nodes = set(self.nodes.names)
+            locked = also(lock_of(guest), self.off(guest)) or None  # it has disks of its own
             yield Source("clone its snapshot", [], locked, nodes, False, snapshots=True)
 
     @staticmethod
@@ -4161,6 +4162,12 @@ class Guests:
             for name, value in config.items()
         ):
             clone.append(held(self.rights.ask("/"), "Sys.Console", "/"))  # the real drive
+        # It copies no CD, but asks for the settings of its storage. A disabled one still has them.
+        drives = [volume_in(value) for name, value in config.items()
+                  if re.fullmatch(DRIVE, name) and (is_cd(value) or is_cloud_init(value))]
+        names = sorted({volume.partition(":")[0] for volume in filter(None, drives)})
+        gone = [WORKS.format(name, guest["node"]) for name in names if self.removed(name)]
+        only = also(only, *gone) or None
         return (None, None) if None in clone else (clone, only)
 
     def saved_in_snapshots(self, guest):
@@ -4209,7 +4216,8 @@ class Guests:
             needs, known = self.clone_needs(guest, saved)
             copies = self.copies_snapshots(guest["type"], guest["node"], saved) if needs else False
             if copies is not False:
-                how, only = f"{source.how} {name}", also(only, copies, known)
+                only = also(only, copies, known, self.without_disks(guest, saved))
+                how, only = f"{source.how} {name}", only or None
                 nodes = self.clone_nodes(guest, saved)
                 yield source._replace(how=how, needs=needs, only=only, nodes=nodes), saved
 
@@ -4477,6 +4485,7 @@ class Guests:
         node, asker = guest["node"], self.rights.now or self.rights
         if node not in self.here:
             return None
+        others = set().union(*self.here.values())
         names = {name for name, *_ in networks(config) if name} - self.here[node]
         names -= guest.get("networks", set()) if guest.get("status") == "running" else set()
         gone, waits = [], []
@@ -4484,7 +4493,7 @@ class Guests:
             sees = {"SDN.Audit", "SDN.Use"} & asker.ask(f"/sdn/zones/localnetwork/{name}")
             if name in self.waiting:
                 waits.append(APPLIED.format(name))
-            elif sees and not any(self.hiding(name)):
+            elif sees and (name in others or not any(self.hiding(name))):
                 gone.append(name)
         return also(*waits, f"if node {node} has {' and '.join(gone)}" if gone else None) or None
 
@@ -4531,7 +4540,9 @@ class Guests:
 
     def wait_for_disks(self, guest, config, mine, ways):
         """Add these conditions to the ways that read the disks or start the guest."""
-        off, runs = self.without_disks(guest, config), guest.get("status") == "running"
+        # A reset touches no storage, but the machine then starts from this disk.
+        disk, runs = system_disk(config or {}), guest.get("status") == "running"
+        first = self.without_disks(guest, {disk: config[disk]} if disk else config)
         boots = f"restart it and {BOOT_SHELL}", f"reset it and {BOOT_SHELL}", ATTACHED_CD
         reads = {"VM.PowerMgmt", "VM.Migrate", "VM.Backup", "VM.Snapshot", "VM.Snapshot.Rollback"}
         for step in ways:
@@ -4539,7 +4550,8 @@ class Guests:
             goes_on = runs and reads.isdisjoint(needs) and LATER not in only
             goes_on = goes_on and not step.get("copy")
             # Backups and snapshots have their own settings, see sources and rollback_ways.
-            own = RESTORE in how or "restore it" in how or "go back to" in how
+            others = RESTORE, "restore it", "go back to", "clone its snapshot"
+            own = any(words in how for words in others)
             if goes_on or own or how.endswith(GIVES_ITSELF):
                 continue
             its, moves = [step.get("boot", config)], "migrate it" in how or "moving it" in how
@@ -4551,17 +4563,19 @@ class Guests:
             if NO_CUSTOM in how:
                 its = [{**each, "cicustom": ""} for each in its if each]
             blocks = also(*(self.without_disks(guest, each, moves=moves) for each in its)) or None
+            if how.startswith("reset it"):
+                blocks = first
             if not starts:
                 if blocks:
                     step["only"] = also(only, blocks)
                 continue
             files = also(*(self.without_files(guest, each) for each in its)) or None
             current = "boot" not in step or step["boot"] == config
-            if runs and current and how.endswith(boots) and (files or blocks and blocks != off):
+            if runs and current and how.endswith(boots) and (files or blocks and blocks != first):
                 if not any("VM.Config." in need for need in needs):  # no change waits for a start
                     step["how"] = f"reset it and {how}" if how == ATTACHED_CD else how.replace(
                         "restart it", "reset it")
-                    blocks, files = off, None
+                    blocks, files = first, None
             if files and TAKE_OUT not in how:
                 takes_out = [self.without_cd(guest, each, mine) for each in its]
                 right = next((right for right, _ in takes_out if right), None)
@@ -4749,8 +4763,9 @@ class Guests:
         needed_now = needed_now and needed_now in (only or "")
         if template and restored and kind == "lxc" and replace:
             return []
-        # The node where it is has the networks that it uses now. The others may not have them.
+        # The node where it runs has the networks that it uses now. The others may not have them.
         older = has_other_networks(guest, config)
+        older = older or home in self.here and guest.get("status") != "running"
         new = {node: not guest["visible"] or node != home or older for node in nodes}
         if less and kind == "qemu" and system_disk(config) in missing:
             return []  # nothing starts from what is left
@@ -4876,7 +4891,8 @@ class Guests:
                     inside = list(dict.fromkeys([*inside, *final_inside]))
                 copies.append(
                     way(
-                        f"{how}{changed} {place.words}{out} and {last}"
+                        f"{how}{changed} {place.words.rstrip(',') if out else place.words}{out}"
+                        f" and {last}"
                         f"{f' as {second}' * bool(second)}",
                         *needed,
                         *([f"{', '.join(inside)} on {place.name}"] if inside else []),
