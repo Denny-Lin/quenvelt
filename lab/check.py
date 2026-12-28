@@ -4528,6 +4528,782 @@ def permissions_of_the_gone():
     node("pveum user delete maker@pve; pveum group delete shut", check=False)
 
 
+
+"""Additional cases for lab/check.py, using its disposable-node fixtures and helpers."""
+
+
+class _PriorGap:
+    """Exclusive names, successful-create tracking and checked cleanup for these drafts."""
+
+    def __init__(self, root, numbers, username, roles, stores=("disks",)):
+        self.root, self.guests, self.accounts, self.roles = root, {}, [], []
+        self.username, self.allowed_roles = username, set(roles)
+        userid = username + "@pve"
+        for path, field, reserved in (("/access/users", "userid", {userid}),
+                                      ("/access/roles", "roleid", set(roles))):
+            status, values = root("GET", path)
+            assert status == 200 and not reserved & {v[field] for v in values}, (path, reserved)
+        status, values = root("GET", "/access/acl")
+        assert status == 200, (status, values)
+        assert not any(v.get("ugid") == userid or v.get("roleid") in roles
+                       or v.get("path") in {f"/vms/{n}" for n in numbers} for v in values), "reserved ACL already exists"
+        status, values = root("GET", "/cluster/resources", type="vm")
+        assert status == 200 and not set(numbers) & {int(v["vmid"]) for v in values}, "fixture VMID occupied"
+        for number in numbers:
+            status, available = root("GET", "/cluster/nextid", vmid=number)
+            assert status == 200 and int(available) == number, (number, status, available)
+            for storage in stores:
+                status, volumes = root("GET", f"/nodes/pve/storage/{storage}/content", vmid=number)
+                assert status == 200 and not volumes, (number, storage, status, volumes)
+
+    def role(self, name, privileges):
+        assert name in self.allowed_roles, name
+        method, path = ("PUT", f"/access/roles/{name}") if name in self.roles else ("POST", "/access/roles")
+        args = {} if name in self.roles else {"roleid": name}
+        status, value = self.root(method, path, privs=privileges, **args)
+        assert status == 200, (name, status, value)
+        if name not in self.roles:
+            self.roles.append(name)
+
+    def user(self, name, *rights):
+        import uuid
+        assert name == self.username, name
+        userid, secret = name + "@pve", "lab-" + uuid.uuid4().hex
+        status, value = self.root("POST", "/access/users", userid=userid, password=secret)
+        assert status == 200, (status, value)
+        self.accounts.append(userid)
+        for path, roles in rights:
+            status, value = self.root("PUT", "/access/acl", path=path, users=userid, roles=roles, propagate=1)
+            assert status == 200, (path, status, value)
+        return userid, secret
+
+    @staticmethod
+    def identity(config):
+        # These cases never change their system disk or guest name after create.
+        return {k: str(config[k]).split(",", 1)[0] for k in ("name", "hostname", "rootfs", "scsi0") if k in config}
+
+    def task(self, actor, method, path, kind, number, **params):
+        result = actor.task(method, path, **params)
+        if result == "OK":
+            status, config = self.root("GET", f"/nodes/pve/{kind}/{number}/config")
+            assert status == 200, (number, status, config)
+            self.guests[kind, number] = self.identity(config)
+        return result
+
+    def remove(self, kind, number):
+        base = f"/nodes/pve/{kind}/{number}"
+        status, config = self.root("GET", base + "/config")
+        if status in (404, 500) and "does not exist" in str(config):
+            self.guests.pop((kind, number), None)
+            return
+        assert status == 200, (number, status, config)
+        assert (kind, number) in self.guests, f"unclaimed/partial guest {number}; preserve for manual inspection"
+        assert self.identity(config) == self.guests[kind, number], f"guest {number} changed identity"
+        status, state = self.root("GET", base + "/status/current")
+        assert status == 200, (number, status, state)
+        if state["status"] != "stopped":
+            assert self.root.task("POST", base + "/status/stop") == "OK", number
+        assert self.root.task("DELETE", base, purge=1) == "OK", number
+        self.guests.pop((kind, number), None)
+
+    def finish(self, remove_guests, archive=None, image=None):
+        import shlex
+        from urllib.parse import quote
+        errors = []
+        try:
+            remove_guests()
+        except Exception as error:
+            errors.append(str(error))
+        # Keep dependent fixture files if guest cleanup failed; do not hide the failure.
+        if not errors:
+            for command in (["pvesm", "free", archive] if archive else None,
+                            ["rm", "-f", "--", image] if image else None):
+                if command:
+                    try:
+                        node(shlex.join(command))
+                    except Exception as error:
+                        errors.append(str(error))
+        for kind, values in (("users", self.accounts), ("roles", self.roles)):
+            for value in reversed(values):
+                try:
+                    status, result = self.root("DELETE", f"/access/{kind}/{quote(value, safe='')}")
+                    assert status == 200, (status, result)
+                except Exception as error:
+                    errors.append(f"{kind}/{value}: {error}")
+        assert not errors, "cleanup incomplete: " + "; ".join(errors)
+
+
+def split_template_destinations():
+    """Restore a template and start its clone with different rights at each destination."""
+    import shlex
+
+    root = Client(*ROOT)
+    source, restored, final = 1960, 1961, 1962
+    ids = {source, restored, final}
+    gap = _PriorGap(root, ids, "split-template", ("SplitSource", "SplitRestore", "SplitFinal"),
+                    stores=("disks", "nightly"))
+    status, templates = root("GET", "/nodes/pve/storage/local/content", content="vztmpl")
+    assert status == 200 and templates, "the lab needs a container template"
+    template = templates[0]["volid"]
+    source_rights = "VM.Audit VM.Backup"
+    first_rights = {"VM.Audit", "VM.Allocate", "VM.Clone"}
+    last_rights = {"VM.Audit", "VM.Allocate", "VM.PowerMgmt", "VM.Console"}
+    archive = None
+
+    def remove_targets():
+        for number in (final, restored):
+            gap.remove("lxc", number)
+
+    try:
+        made = gap.task(root, "POST", "/nodes/pve/lxc", "lxc", source, vmid=source, ostemplate=template,
+                         rootfs="disks:1", unprivileged=1, cmode="shell", hostname="split-template")
+        assert made == "OK", made
+        node(f"pct template {source}")
+        status, config = root("GET", f"/nodes/pve/lxc/{source}/config")
+        assert status == 200 and config.get("template"), (status, config)
+        gap.guests["lxc", source] = gap.identity(config)  # template conversion renamed the volume
+        gap.role("SplitSource", source_rights)
+        gap.role("SplitRestore", " ".join(sorted(first_rights)))
+        gap.role("SplitFinal", " ".join(sorted(last_rights)))
+        me = gap.user("split-template", (f"/vms/{source}", "SplitSource"),
+                  (f"/vms/{restored}", "SplitRestore"), (f"/vms/{final}", "SplitFinal"),
+                  ("/storage/disks", "PVEDatastoreUser"),
+                  ("/storage/nightly", "PVEDatastoreUser"))
+        c = Client(*me)
+        assert c.task("POST", "/nodes/pve/vzdump", vmid=source,
+                      storage="nightly", mode="stop") == "OK"
+        archive = newest_backup(c, source)
+        for stage, missing in ((None, None), ("restore", "VM.Clone"),
+                               ("restore", "VM.Allocate"), ("final", "VM.Allocate"),
+                               ("final", "VM.PowerMgmt"), ("final", "VM.Console")):
+            remove_targets()
+            gap.role("SplitRestore", " ".join(sorted(first_rights - {missing if stage == "restore" else None})))
+            gap.role("SplitFinal", " ".join(sorted(last_rights - {missing if stage == "final" else None})))
+            # Deleting a guest removes its ACL entry, including an entry for its next use.
+            for number, name in ((restored, "SplitRestore"), (final, "SplitFinal")):
+                node(f"pveum acl modify /vms/{number} --users split-template@pve --roles {name}")
+            label = f"split template: {stage or 'complete'} {missing or ''}".strip()
+            report = look(*me)
+            claimed = any("restore" in how and "clone" in how for how in ways(report, source))
+            same(label + ": reported", claimed, missing is None)
+            result = gap.task(c, "POST", "/nodes/pve/lxc", "lxc", restored, vmid=restored, restore=1,
+                            ostemplate=archive, storage="disks")
+            if stage == "restore" and missing == "VM.Allocate":
+                same(label + ": restore refused", result.startswith("403 "), True)
+                continue
+            assert result == "OK", result
+            # Restoring the template does not require a console or power at this VMID.
+            same(label + ": first destination has no power",
+                 c("POST", f"/nodes/pve/lxc/{restored}/status/start")[0], 403)
+            result = gap.task(c, "POST", f"/nodes/pve/lxc/{restored}/clone", "lxc", final,
+                            newid=final, full=1, storage="disks")
+            if missing in ("VM.Clone", "VM.Allocate"):
+                same(label + ": clone refused", result.startswith("403 "), True)
+                continue
+            assert result == "OK", result
+            result = c.task("POST", f"/nodes/pve/lxc/{final}/status/start")
+            if missing == "VM.PowerMgmt":
+                same(label + ": start refused", result.startswith("403 "), True)
+                continue
+            assert result == "OK", result
+            if missing == "VM.Console":
+                same(label + ": console refused",
+                     c("POST", f"/nodes/pve/lxc/{final}/termproxy")[0], 403)
+                continue
+            shown = c.shell(f"/nodes/pve/lxc/{final}", [("\n", 3), ("id\n", 5)])
+            same(label + ": root in the final clone", "uid=0(root)" in shown, True)
+    finally:
+        def cleanup_guests():
+            remove_targets()
+            gap.remove("lxc", source)
+        gap.finish(cleanup_guests, archive=archive)
+
+
+def creation_starts_a_container():
+    """Check the older create-and-start permission against a real readable fixture disk."""
+    import shlex
+
+    root = Client(*ROOT)
+    source, target = 1963, 1964
+    gap = _PriorGap(root, {source, target}, "creation-start", ("CreationSource", "CreationStore", "CreationTarget"))
+    status, templates = root("GET", "/nodes/pve/storage/local/content", content="vztmpl")
+    assert status == 200 and templates, "the lab needs a container template"
+    template = templates[0]["volid"]
+    package = node("dpkg-query -W -f='${Version}' pve-container").strip()
+    old = node("if dpkg --compare-versions " + shlex.quote(package) +
+               " lt 6.1.12; then printf old; else printf new; fi").strip() == "old"
+    print("    pve-container:", package)
+    base = {"VM.Audit", "VM.Allocate", "VM.Config.Disk", "VM.Console"}
+
+    def remove_target():
+        # Proxmox's delete_mountpoint_volume checks the volume's owner and
+        # leaves a foreign source volume intact; no raw /etc/pve edit is needed.
+        gap.remove("lxc", target)
+
+    try:
+        result = gap.task(root, "POST", "/nodes/pve/lxc", "lxc", source, vmid=source, ostemplate=template,
+                           rootfs="disks:1", unprivileged=1, hostname="creation-source", start=1)
+        assert result == "OK", result
+        node(f"pct exec {source} -- sh -c 'printf creation-stage-fixture > /root/creation-marker; "
+             "chmod 600 /root/creation-marker'")
+        assert root.task("POST", f"/nodes/pve/lxc/{source}/status/stop") == "OK"
+        status, config = root("GET", f"/nodes/pve/lxc/{source}/config")
+        assert status == 200
+        volume = config["rootfs"].split(",")[0]
+        gap.role("CreationSource", "VM.Audit")
+        gap.role("CreationStore", "Datastore.Audit Datastore.Allocate Datastore.AllocateSpace")
+        gap.role("CreationTarget", " ".join(sorted(base)))
+        me = gap.user("creation-start", (f"/vms/{source}", "CreationSource"),
+                  ("/storage/disks", "CreationStore"), ("/storage/local", "PVEAuditor"))
+        c = Client(*me)
+        cases = [("without power", base, old), ("with power", base | {"VM.PowerMgmt"}, True)]
+        cases += [(f"without {missing}", (base | {"VM.PowerMgmt"}) - {missing}, False)
+                  for missing in ("VM.Allocate", "VM.Config.Disk", "VM.Console")]
+        for label, rights, possible in cases:
+            remove_target()
+            gap.role("CreationTarget", " ".join(sorted(rights)))
+            node(f"pveum acl modify /vms/{target} --users creation-start@pve --roles CreationTarget")
+            report = look(*me)
+            claimed = any("attach its disk" in how and str(target) in how
+                          for how in ways(report, source))
+            same(f"creation: {label}: reported", claimed, possible)
+            result = gap.task(c, "POST", "/nodes/pve/lxc", "lxc", target, vmid=target, ostemplate=template,
+                            rootfs="disks:1", mp0=f"{volume},mp=/mnt/source",
+                            password="creation-fixture-password", unprivileged=int(NINE), start=1)
+            refused = (not old and "VM.PowerMgmt" not in rights) or not {
+                "VM.Allocate", "VM.Config.Disk"} <= rights
+            if refused:
+                same(f"creation: {label}: create refused", result.startswith("403 "), True)
+                continue
+            assert result == "OK", result
+            status, state = c("GET", f"/nodes/pve/lxc/{target}/status/current")
+            same(f"creation: {label}: started in create", (status, state.get("status")), (200, "running"))
+            if "VM.Console" not in rights:
+                same(f"creation: {label}: console refused",
+                     c("POST", f"/nodes/pve/lxc/{target}/termproxy")[0], 403)
+                continue
+            shown = c.shell(f"/nodes/pve/lxc/{target}", [
+                ("\n", 3), ("root\n", 3), ("creation-fixture-password\n", 4),
+                ("cat /mnt/source/root/creation-marker\n", 4)])
+            same(f"creation: {label}: read the fixture", "creation-stage-fixture" in shown, True)
+            if "VM.PowerMgmt" not in rights:
+                same("creation: old exception grants no later power",
+                     c("POST", f"/nodes/pve/lxc/{target}/status/stop")[0], 403)
+                assert root.task("POST", f"/nodes/pve/lxc/{target}/status/stop") == "OK"
+                same("creation: old exception grants no later start",
+                     c("POST", f"/nodes/pve/lxc/{target}/status/start")[0], 403)
+    finally:
+        def cleanup_guests():
+            remove_target()
+            gap.remove("lxc", source)
+        gap.finish(cleanup_guests)
+
+
+def restore_without_a_missing_cd():
+    """Restore a disposable Linux backup, remove its lost CD, and explicitly start it."""
+    import shlex
+    import uuid
+    import time
+
+    root = Client(*ROOT)
+    source, target = 1965, 1966
+    roles = ("RestoreMediaSource", "RestoreMediaTarget", "RestoreMediaBackup")
+    gap = _PriorGap(root, {source, target}, "restore-media", roles, stores=("disks", "nightly"))
+    status, original = root("GET", "/nodes/pve/qemu/101/status/current")
+    assert status == 200 and original.get("status") == "stopped", "lab source 101 must be stopped; it is not changed here"
+    image = "local:iso/qvg05-" + uuid.uuid4().hex + ".iso"
+    path = node("pvesm path " + shlex.quote(image)).strip()
+    assert path.startswith("/") and "\n" not in path
+    quoted = shlex.quote(path)
+    node(f"test ! -e {quoted}")
+    archive = None
+    image_owned = False
+    base = {"VM.Audit", "VM.Allocate", "VM.Console", "VM.PowerMgmt", "VM.Config.CDROM"}
+
+    def remove(number):
+        gap.remove("qemu", number)
+
+    try:
+        # Only clone the existing Alpine fixture; all changes are on reserved disposable IDs.
+        assert gap.task(root, "POST", "/nodes/pve/qemu/101/clone", "qemu", source, newid=source,
+                         full=1, storage="disks") == "OK"
+        status, cfg = root("GET", f"/nodes/pve/qemu/{source}/config")
+        assert status == 200
+        deleted = [key for key in cfg if key.startswith("net") and key[3:].isdigit()]
+        deleted += [key for key, value in cfg.items()
+                    if key.startswith(("ide", "sata", "scsi")) and "cloudinit" in str(value)]
+        if deleted:
+            assert root("PUT", f"/nodes/pve/qemu/{source}/config",
+                        delete=",".join(deleted))[0] == 200
+        node("mkdir -p " + shlex.quote(path.rsplit("/", 1)[0]))
+        node(shlex.join(["python3", "-c", "import sys; f=open(sys.argv[1],'xb'); f.truncate(1048576); f.close()", path]))
+        image_owned = True
+        assert root("PUT", f"/nodes/pve/qemu/{source}/config", agent=0,
+                    kvm=0, cpu="qemu64", serial0="socket", ostype="l26", ide2=image + ",media=cdrom")[0] == 200
+        assert root.task("POST", "/nodes/pve/vzdump", vmid=source,
+                         storage="nightly", mode="stop") == "OK"
+        archive = newest_backup(root, source)
+        node("rm -- " + quoted)
+        image_owned = False
+        gap.role(roles[0], "VM.Audit")
+        gap.role(roles[1], " ".join(sorted(base)))
+        gap.role(roles[2], "Datastore.Audit Datastore.Allocate")
+        me = gap.user("restore-media", (f"/vms/{source}", roles[0]),
+                  (f"/vms/{target}", roles[1]), ("/storage/nightly", roles[2]),
+                  ("/storage/disks", "PVEDatastoreUser"), ("/storage/local", "PVEAuditor"))
+        c = Client(*me)
+        for missing in (None, "VM.Allocate", "VM.Config.CDROM", "VM.PowerMgmt", "VM.Console"):
+            remove(target)
+            rights = base - {missing}
+            gap.role(roles[1], " ".join(sorted(rights)))
+            node(f"pveum acl modify /vms/{target} --users restore-media@pve --roles {roles[1]}")
+            label = "restore media: " + ("all rights" if missing is None else "without " + missing)
+            report = look(*me)
+            claimed = any("restore" in how and "take out its CD" in how
+                          and str(target) in how for how in ways(report, source))
+            same(label + ": reported", claimed, missing is None)
+            result = gap.task(c, "POST", "/nodes/pve/qemu", "qemu", target, vmid=target,
+                            archive=archive, storage="disks", unique=1)
+            if missing == "VM.Allocate":
+                same(label + ": restore refused", result.startswith("403 "), True)
+                continue
+            assert result == "OK", result
+            status, _ = c("PUT", f"/nodes/pve/qemu/{target}/config", ide2="none,media=cdrom")
+            if missing == "VM.Config.CDROM":
+                same(label + ": cannot take out the medium", status, 403)
+                continue
+            same(label + ": takes out the medium", status, 200)
+            result = c.task("POST", f"/nodes/pve/qemu/{target}/status/start")
+            if missing == "VM.PowerMgmt":
+                same(label + ": separate start refused", result.startswith("403 "), True)
+                continue
+            assert result == "OK", result
+            if missing == "VM.Console":
+                same(label + ": console refused",
+                     c("POST", f"/nodes/pve/qemu/{target}/termproxy")[0], 403)
+                continue
+            # Verify the report's boot-menu condition in the owned Alpine guest.
+            base_path = f"/nodes/pve/qemu/{target}"
+            shown = ""
+            for attempt in range(4):
+                assert c.task("POST", base_path + "/status/stop") == "OK"
+                assert c.task("POST", base_path + "/status/start") == "OK"
+                for _ in range(30 + 20 * attempt):
+                    c("PUT", base_path + "/sendkey", key="esc")
+                    time.sleep(0.2)
+                shown = c.shell(base_path, [("\x15", 1), ("virt init=/bin/sh\r", 90),
+                                             ("\r", 3), ("id\r", 8)])
+                if "uid=0" in shown:
+                    break
+            same(label + ": root in restored Linux", "uid=0" in shown, True)
+    finally:
+        def cleanup_guests():
+            remove(target)
+            remove(source)
+        gap.finish(cleanup_guests, archive=archive, image=path if image_owned else None)
+
+
+def boot_an_already_attached_cd():
+    """Boot the lab ISO without granting image access or permission to replace the CD."""
+    import re
+    import time
+    root = Client(*ROOT)
+    number = 1967
+    gap = _PriorGap(root, {number}, "attached-cd", ("AttachedCd",))
+    status, original = root("GET", "/nodes/pve/qemu/101/status/current")
+    assert status == 200 and original.get("status") == "stopped", "lab source 101 must be stopped; it is not changed here"
+    image = "local:iso/alpine-virt.iso"
+    status, images = root("GET", "/nodes/pve/storage/local/content", content="iso")
+    assert status == 200 and any(entry["volid"] == image for entry in images)
+    base_path = f"/nodes/pve/qemu/{number}"
+    rights = {"VM.Audit", "VM.Console", "VM.PowerMgmt"}
+    try:
+        assert gap.task(root, "POST", "/nodes/pve/qemu/101/clone", "qemu", number, newid=number,
+                         full=1, storage="disks") == "OK"
+        status, cfg = root("GET", base_path + "/config")
+        assert status == 200
+        assert cfg.get("scsi0") and "cloudinit" not in cfg["scsi0"], "the fixture needs its real system disk on scsi0"
+        deleted = [key for key in cfg if key.startswith("net") and key[3:].isdigit()]
+        deleted += [key for key, value in cfg.items()
+                    if key.startswith(("ide", "sata", "scsi")) and "cloudinit" in str(value)]
+        if deleted:
+            assert root("PUT", base_path + "/config", delete=",".join(deleted))[0] == 200
+        # The Windows hint removes the unrelated Linux disk boot-menu candidate from the report.
+        # The cloned disk is still the lab's Alpine fixture; the test boots the separate ISO.
+        assert root("PUT", base_path + "/config", agent=0, ostype="win11",
+                    kvm=0, cpu="qemu64", serial0="socket",
+                    ide2=image + ",media=cdrom", boot="order=ide2;scsi0")[0] == 200
+        gap.role("AttachedCd", " ".join(sorted(rights)))
+        me = gap.user("attached-cd", (f"/vms/{number}", "AttachedCd"))
+        c = Client(*me)
+        for missing in ("VM.PowerMgmt", "VM.Console", None):
+            status, state = root("GET", base_path + "/status/current")
+            assert status == 200, (status, state)
+            if state.get("status") != "stopped":
+                assert root.task("POST", base_path + "/status/stop") == "OK"
+            gap.role("AttachedCd", " ".join(sorted(rights - {missing})))
+            settle()
+            label = "attached CD: " + ("all rights" if missing is None else "without " + missing)
+            report = look(*me)
+            claim = any("start it from an attached CD" in how for how in ways(report, number))
+            same(label + ": reported", claim, missing is None)
+            same(label + ": cannot replace medium",
+                 c("PUT", base_path + "/config", ide2="none,media=cdrom")[0], 403)
+            result = c.task("POST", base_path + "/status/start")
+            if missing == "VM.PowerMgmt":
+                same(label + ": start refused", result.startswith("403 "), True)
+                continue
+            assert result == "OK", result
+            if missing == "VM.Console":
+                same(label + ": console refused", c("POST", base_path + "/termproxy")[0], 403)
+                continue
+            # A stopped guest starts from its existing boot order; no setting is changed by c.
+            shown, end = "", time.time() + 300
+            while "login:" not in shown and time.time() < end:
+                shown = c.shell(base_path, [("\n", 10)])
+            assert "login:" in shown, "the attached ISO did not reach its console"
+            commands = ("printf 'ISO_ROOT='; awk '$2==\"/\"{print $3; exit}' /proc/mounts; "
+                        "ls -d /media/*/apks; modprobe ext4; mkdir -p /disk; "
+                        "for d in /dev/sda /dev/sda[1-9]; do "
+                        "mount -o ro,noload $d /disk 2>/dev/null || continue; "
+                        "cat /disk/etc/passwd; umount /disk; done\n")
+            shown = c.shell(base_path, [("root\n", 8), (commands, 15)])
+            same(label + ": CD system is running", "/apks" in shown.replace("/*/apks", ""), True)
+            # An inserted CD can also be mounted by an installed disk system.
+            # Require the live Alpine system's in-memory root, not only /apks.
+            same(label + ": live system has a RAM root",
+                 bool(re.search(r"(?:^|[\r\n])ISO_ROOT=(?:rootfs|tmpfs)[\r\n]", shown)), True)
+            same(label + ": reads its own fixture disk", "root:x:0:0" in shown, True)
+    finally:
+        gap.finish(lambda: gap.remove("qemu", number))
+
+
+"""Draft cases for lab-check.py's disposable node; defining these functions runs nothing.
+
+Load with the existing Client, ROOT, node, role, user, look and same helpers after review.
+These cases use new names and VM IDs only. G11 checks cloud-init API configuration, not
+Windows or Cloudbase-Init inside a real guest. G12 checks login and effective API rights,
+not a guest-agent command. Neither function is called by this file.
+"""
+
+
+def _access_gap_free(root, prefix, number):
+    """Abort before any write if the reserved namespace or VM ID already exists."""
+    for path, field in (("/access/users", "userid"), ("/access/groups", "groupid"),
+                        ("/access/roles", "roleid")):
+        status, entries = root("GET", path)
+        assert status == 200, (path, status, entries)
+        assert not any(entry[field].startswith(prefix) for entry in entries), (path, prefix)
+    status, entries = root("GET", "/access/acl")
+    assert status == 200, (status, entries)
+    assert not any(entry.get("ugid", "").startswith(prefix)
+                   or entry.get("roleid", "").startswith(prefix)
+                   or prefix in entry.get("path", "")
+                   or entry.get("path") == f"/vms/{number}" for entry in entries), prefix
+    status, entries = root("GET", "/cluster/resources", type="vm")
+    assert status == 200 and number not in {int(entry["vmid"]) for entry in entries}, number
+    status, available = root("GET", "/cluster/nextid", vmid=number)
+    assert status == 200 and int(available) == number, (number, status, available)
+    status, volumes = root("GET", "/nodes/pve/storage/disks/content", vmid=number)
+    assert status == 200 and not volumes, (number, status, volumes)
+
+
+def _access_gap_role(root, name, privileges, owned):
+    method, path = ("PUT", f"/access/roles/{name}") if name in owned else ("POST", "/access/roles")
+    params = {} if name in owned else {"roleid": name}
+    status, data = root(method, path, privs=" ".join(sorted(privileges)), **params)
+    assert status == 200, (name, status, data)
+    if name not in owned:
+        owned.append(name)
+
+
+def _access_gap_user(root, name, owned, *rights, groups=""):
+    import uuid
+    userid, secret = name + "@pve", "lab-" + uuid.uuid4().hex
+    status, data = root("POST", "/access/users", userid=userid, password=secret, groups=groups)
+    assert status == 200, (userid, status, data)
+    owned.append(userid)
+    for path, role_name in rights:
+        _access_gap_acl(root, path, userid, role_name)
+    return userid, secret
+
+
+def _access_gap_group(root, name, owned):
+    status, data = root("POST", "/access/groups", groupid=name)
+    assert status == 200, (name, status, data)
+    if name not in owned:
+        owned.append(name)
+
+
+def _access_gap_reset_password(userid):
+    # change_password has allowtoken=0, including the runner's ROOT token.
+    # Root's local CLI performs fixture reset, never the tested actor's change.
+    import shlex
+    import uuid
+    node(shlex.join(["pvesh", "set", "/access/password", "--userid", userid,
+                     "--password", "reset-" + uuid.uuid4().hex]))
+
+
+def _access_gap_acl(root, path, owner, name, group=False):
+    params = {"groups" if group else "users": owner, "roles": name, "propagate": 1}
+    status, data = root("PUT", "/access/acl", path=path, **params)
+    assert status == 200, (path, owner, name, status, data)
+
+
+def _access_gap_remove_vm(root, number, name):
+    """Only remove the VM created by this case; check its name before cleanup."""
+    base = f"/nodes/pve/qemu/{number}"
+    status, data = root("GET", base + "/config")
+    if status in (404, 500) and "does not exist" in str(data):
+        return
+    assert status == 200 and data.get("name") == name, (number, status, data)
+    status, state = root("GET", base + "/status/current")
+    assert status == 200, (status, state)
+    if state["status"] != "stopped":
+        assert root.task("POST", base + "/status/stop") == "OK"
+    # Unreferenced volumes sharing this number may predate this case.
+    assert root.task("DELETE", base, purge=1) == "OK"
+
+
+def _access_gap_cleanup(root, number, name, users, groups, roles):
+    """Try every cleanup step even if another one fails, then report all errors."""
+    from urllib.parse import quote
+
+    errors = []
+    try:
+        _access_gap_remove_vm(root, number, name)
+    except Exception as error:
+        errors.append(str(error))
+    for kind, names in (("users", users), ("groups", groups), ("roles", roles)):
+        for item in names:
+            try:
+                status, data = root("DELETE", f"/access/{kind}/{quote(item, safe='')}")
+                if status != 200 and "does not exist" not in str(data):
+                    errors.append(f"remove {kind}/{item}: {status} {data}")
+            except Exception as error:
+                errors.append(f"remove {kind}/{item}: {error}")
+    assert not errors, "\n".join(errors)
+
+
+def complementary_guest_permissions():
+    """G11 candidate: one cloud-init API request needs both accounts' combined rights."""
+    prefix, number = "qvg11", 1984
+    root = Client(*ROOT)
+    _access_gap_free(root, prefix, number)
+    actor_name, target_name, team = prefix + "-actor", prefix + "-target", prefix + "-team"
+    owned = {"users": [], "groups": [], "roles": []}
+    names = {name: prefix + name for name in ("Users", "Realm", "Cloud", "Media")}
+    rights = {"Users": {"User.Modify"}, "Realm": {"Realm.AllocateUser"},
+              "Cloud": {"VM.Audit", "VM.Allocate", "VM.Config.Cloudinit"},
+              "Media": {"VM.Audit", "VM.Config.CDROM", "VM.PowerMgmt"}}
+    vm_name = prefix + "-api-only"
+    base = f"/nodes/pve/qemu/{number}"
+    # Older access-control permits an unlimited token for another group member.
+    # Missing Realm.AllocateUser is then only a password-route negative.
+    import shlex
+    package = node("dpkg-query -W -f='${Version}' libpve-access-control").strip()
+    legacy_tokens = node("if dpkg --compare-versions " + shlex.quote(package) +
+                         " lt 9.2.1; then printf old; else printf new; fi").strip() == "old"
+    print("    libpve-access-control:", package)
+    try:
+        status, data = root("GET", "/nodes/pve/storage/disks/status")
+        assert status == 200 and data.get("active"), (status, data)
+        _access_gap_group(root, team, owned["groups"])
+        for name, privileges in rights.items():
+            _access_gap_role(root, names[name], privileges, owned["roles"])
+        actor = _access_gap_user(root, actor_name, owned["users"], ("/access", "PVEAuditor"),
+                     (f"/access/groups/{team}", names["Users"]),
+                     ("/access/realm/pve", names["Realm"]))
+        target = _access_gap_user(root, target_name, owned["users"], groups=team)
+        c = Client(*actor)
+        cases = ((None, None), ("Cloud", "VM.Allocate"), ("Cloud", "VM.Config.Cloudinit"),
+                 ("Media", "VM.Config.CDROM"), ("Media", "VM.PowerMgmt"),
+                 ("Users", "User.Modify"), ("Realm", "Realm.AllocateUser"))
+        for which, missing in cases:
+            import uuid
+            # A successful earlier case must not leave the next case a known password.
+            _access_gap_reset_password(target[0])
+            for name, privileges in rights.items():
+                _access_gap_role(root, names[name], privileges - {missing if name == which else None}, owned["roles"])
+            result = root.task("POST", "/nodes/pve/qemu", vmid=number, name=vm_name,
+                               memory=512, kvm=0, cpu="qemu64", ostype="win11", ide2="none,media=cdrom")
+            assert result == "OK", result
+            try:
+                _access_gap_acl(root, f"/vms/{number}", actor[0], names["Cloud"])
+                _access_gap_acl(root, f"/vms/{number}", target[0], names["Media"])
+                label = "G11 " + (missing or "complete")
+                report = look(*actor)
+                found = [step for guest in report["guests"] if guest["id"] == number
+                         for step in guest["ways"] if "cloud-init drive" in step["how"]]
+                complete = any("once somebody" not in step.get("only", "") for step in found)
+                token_alternative = missing == "Realm.AllocateUser" and legacy_tokens
+                same(label + ": reported complete sequence", complete, missing is None or token_alternative)
+                for step in found:
+                    same(label + ": keeps Cloudbase-Init condition",
+                         "Cloudbase-Init" in step.get("only", ""), True)
+                secret = "changed-" + uuid.uuid4().hex
+                status, data = c("PUT", "/access/password", userid=target[0], password=secret,
+                                 confirmation_password=actor[1])
+                if missing in ("User.Modify", "Realm.AllocateUser"):
+                    same(label + ": password change refused", status, 403)
+                    if not token_alternative:
+                        continue
+                    status, created = c("POST", f"/access/users/{target[0]}/token/legacy", privsep=0)
+                    assert status == 200, (status, created)
+                    recipient = Client(target[0] + "!legacy", created["value"])
+                else:
+                    assert status == 200, (status, data)
+                    recipient = Client(target[0], secret)
+                status, data = c("PUT", "/access/acl", path=f"/vms/{number}", users=target[0],
+                                 roles=names["Cloud"], propagate=1)
+                if missing == "VM.Allocate":
+                    same(label + ": delegation refused", status, 403)
+                    continue
+                assert status == 200, (status, data)
+                status, data = recipient("PUT", base + "/config", ide2="disks:cloudinit")
+                if missing in ("VM.Config.Cloudinit", "VM.Config.CDROM"):
+                    same(label + ": cloud-init drive rejected", status, 403)
+                    continue
+                assert status == 200, (status, data)
+                same(label + ": sets cloud-init credentials",
+                     recipient("PUT", base + "/config", cipassword="G11-owned-fixture-password")[0], 200)
+                status, config = root("GET", base + "/config")
+                assert status == 200, (status, config)
+                same(label + ": cloud-init drive configured", "cloudinit" in config.get("ide2", ""), True)
+                status, data = recipient("GET", "/access/permissions", path=f"/vms/{number}")
+                assert status == 200, (status, data)
+                same(label + ": separate start privilege",
+                     "VM.PowerMgmt" in data.get(f"/vms/{number}", {}), missing != "VM.PowerMgmt")
+                if missing == "VM.PowerMgmt":
+                    same(label + ": start request refused", recipient("POST", base + "/status/start")[0], 403)
+                else:
+                    # The VM intentionally has no Windows system disk. This
+                    # checks API power permission, not Cloudbase-Init execution.
+                    same(label + ": start request accepted", recipient.task("POST", base + "/status/start"), "OK")
+                print("    G11 checks API configuration only; no Windows guest or Cloudbase-Init execution.")
+            finally:
+                _access_gap_remove_vm(root, number, vm_name)
+    finally:
+        # Cleanup also checks the VM name if creation failed after leaving a configuration.
+        _access_gap_cleanup(root, number, vm_name, owned["users"], owned["groups"], owned["roles"])
+
+
+def password_before_group_deletion():
+    """G12 candidate: retain the original account through preparation, then use the new login."""
+    prefix, number = "qvg12", 1985
+    root = Client(*ROOT)
+    _access_gap_free(root, prefix, number)
+    actor_name, target_name, deny = prefix + "-actor", prefix + "-target", prefix + "-deny"
+    owned = {"users": [], "groups": [], "roles": []}
+    names = {name: prefix + name for name in ("Users", "Realm", "Groups", "See", "Agent")}
+    agent = "VM.GuestAgent.Unrestricted" if NINE else "VM.Monitor"
+    rights = {"Users": {"User.Modify"}, "Realm": {"Realm.AllocateUser"},
+              "Groups": {"Group.Allocate"}, "See": {"VM.Audit"}, "Agent": {"VM.Audit", agent}}
+    vm_name = prefix + "-permissions-only"
+    try:
+        result = root.task("POST", "/nodes/pve/qemu", vmid=number, name=vm_name,
+                           memory=512, kvm=0, cpu="qemu64", ostype="win11", agent=1)
+        assert result == "OK", result
+        # Running firmware is enough for permission discovery; there is no OS
+        # or agent, so every reported guest-agent operation remains conditional.
+        assert root.task("POST", f"/nodes/pve/qemu/{number}/status/start") == "OK"
+        settle()
+        for name, privileges in rights.items():
+            _access_gap_role(root, names[name], privileges, owned["roles"])
+        actor = _access_gap_user(root, actor_name, owned["users"], ("/access", "PVEAuditor"),
+                     (f"/access/groups/{deny}", names["Users"]),
+                     ("/access/realm/pve", names["Realm"]),
+                     ("/access/groups", names["Groups"]), (f"/vms/{number}", names["See"]))
+        target = _access_gap_user(root, target_name, owned["users"])
+        _access_gap_acl(root, "/vms", target[0], names["Agent"])
+        c = Client(*actor)
+        cases = ((None, None), ("Groups", "Group.Allocate"), ("Users", "User.Modify"),
+                 ("Realm", "Realm.AllocateUser"), ("Agent", agent), (None, "own NoAccess"))
+        for which, missing in cases:
+            import uuid
+            _access_gap_reset_password(target[0])
+            for name, privileges in rights.items():
+                _access_gap_role(root, names[name], privileges - {missing if name == which else None}, owned["roles"])
+            _access_gap_group(root, deny, owned["groups"])
+            try:
+                status, data = root("PUT", "/access/users/" + target[0], groups=deny)
+                assert status == 200, (status, data)
+                _access_gap_acl(root, f"/vms/{number}", deny, "NoAccess", group=True)
+                if missing == "own NoAccess":
+                    _access_gap_acl(root, f"/vms/{number}", target[0], "NoAccess")
+                label = "G12 " + (missing or "complete")
+                report = look(*actor)
+                found = [step for guest in report["guests"] if guest["id"] == number
+                         for step in guest["ways"] if "guest agent" in step["how"]
+                         and "set a new password" in step["how"] and "delete the group" in step["how"]]
+                same(label + ": reported sequence", bool(found), missing is None)
+                same(label + ": clearing groups is not an alternative",
+                     c("PUT", "/access/users/" + target[0], groups="")[0], 403)
+                secret = "changed-" + uuid.uuid4().hex
+                status, data = c("PUT", "/access/password", userid=target[0], password=secret,
+                                 confirmation_password=actor[1])
+                if missing in ("User.Modify", "Realm.AllocateUser"):
+                    same(label + ": password change refused", status, 403)
+                    continue
+                assert status == 200, (status, data)
+                before = Client(target[0], secret)
+                status, prior = before("GET", "/access/permissions", path=f"/vms/{number}")
+                assert status == 200, (status, prior)
+                same(label + ": target blocked before group deletion", agent in prior.get(f"/vms/{number}", {}), False)
+                status, data = c("DELETE", "/access/groups/" + deny)
+                if missing == "Group.Allocate":
+                    same(label + ": deletion refused", status, 403)
+                    continue
+                assert status == 200, (status, data)
+                same(label + ": password change after deletion is no longer allowed",
+                     c("PUT", "/access/password", userid=target[0], password=secret,
+                       confirmation_password=actor[1])[0], 403)
+                recipient = Client(target[0], secret)
+                status, data = recipient("GET", "/access/permissions", path=f"/vms/{number}")
+                assert status == 200, (status, data)
+                same(label + ": rights after actual login",
+                     agent in data.get(f"/vms/{number}", {}), missing is None)
+                print("    G12 checks password preparation, deletion, login and API rights; no guest-agent execution.")
+            finally:
+                status, data = root("DELETE", "/access/groups/" + deny)
+                assert status == 200 or "does not exist" in str(data), (status, data)
+                if missing == "own NoAccess":
+                    status, data = root("PUT", "/access/acl", path=f"/vms/{number}", users=target[0],
+                                        roles="NoAccess", delete=1)
+                    assert status == 200, (status, data)
+    finally:
+        _access_gap_cleanup(root, number, vm_name, owned["users"], owned["groups"], owned["roles"])
+
+
+# Extra acceptance cases share the runner's existing clients and fixtures.
+def missing_realm_accounts():
+    from lab.gap_realms import realm_gap_cases_with_provider
+    realm_gap_cases_with_provider(sys.modules[__name__])
+
+
+def disk_reassignment_paths():
+    from lab.gap_reassignment import disk_reassignment_with_storage
+    disk_reassignment_with_storage(sys.modules[__name__], Client(*ROOT), qemu_seed=102)
+
+
+def fixed_disk_helpers():
+    from lab.gap_disk_helpers import disk_helper_gap_cases
+    disk_helper_gap_cases(sys.modules[__name__])
+
+
+def settings_across_pools():
+    from lab.gap_pool_settings import pool_setting_stages
+    pool_setting_stages(sys.modules[__name__])
+
+
+def disk_copy_folder_helper():
+    from lab.gap_disk_helpers import disk_folder_helper_gap_cases
+    disk_folder_helper_gap_cases(sys.modules[__name__])
+
+
+ISOLATED_CASES = frozenset(['missing_realm_accounts', 'disk_reassignment_paths', 'fixed_disk_helpers', 'disk_copy_folder_helper', 'settings_across_pools', 'split_template_destinations', 'creation_starts_a_container', 'restore_without_a_missing_cd', 'boot_an_already_attached_cd', 'complementary_guest_permissions', 'password_before_group_deletion'])
+
+
 ROOT = None  # a token of root@pam, only to look things up
 
 
@@ -4547,7 +5323,8 @@ def main():
     same("guest 100 is up", agent_up(100), True)
     same("guest 102 is up", agent_up(102), True)
     only, part = sys.argv[1:], os.environ.get("PART")
-    cases = (withdrawn_change, back_to_a_snapshot, folder_and_memory, folder_with_a_new_guest, copy_opens_all, containers_open_disks, new_guest_opens_a_disk, monitor_keys, passing_on, groups_of_a_provider, permissions_of_the_gone, example, auditor, user_manager, user_manager_seeing, helpdesk, permission_editor, roles_that_can_change, groups_that_change_their_role, groups_on_the_same_path, hotplug_switched_off,
+    cases = (missing_realm_accounts, disk_reassignment_paths, fixed_disk_helpers, disk_copy_folder_helper, settings_across_pools, split_template_destinations, creation_starts_a_container, restore_without_a_missing_cd, boot_an_already_attached_cd, complementary_guest_permissions, password_before_group_deletion,
+                 withdrawn_change, back_to_a_snapshot, folder_and_memory, folder_with_a_new_guest, copy_opens_all, containers_open_disks, new_guest_opens_a_disk, monitor_keys, passing_on, groups_of_a_provider, permissions_of_the_gone, example, auditor, user_manager, user_manager_seeing, helpdesk, permission_editor, roles_that_can_change, groups_that_change_their_role, groups_on_the_same_path, hotplug_switched_off,
                  terraform,
                  monitoring, tenant, customer_without_new_guests, backup_server, commvault, pool_and_group, vm_user, vm_admin, cloud_init_by_network, hidden_guest,
                  container_shell, backup_user, store_admin, entries_of_one, backups_of_the_same_time, pool_in_a_pool, backup_token, copier, renewer, container_cloner,
@@ -4574,8 +5351,9 @@ def main():
             traceback.print_exc(file=sys.stdout)
             failed.append(case.__name__)
             # so that the next cases find the guest 101 as they expect it
-            node("qm unlock 101; qm stop 101; qm set 101 --delete usb0,rng0,ide2,cpu; "
-                 "qm set 101 --cpu qemu64 --net0 virtio,bridge=vmbr0", check=False)
+            if case.__name__ not in ISOLATED_CASES:
+                node("qm unlock 101; qm stop 101; qm set 101 --delete usb0,rng0,ide2,cpu; "
+                     "qm set 101 --cpu qemu64 --net0 virtio,bridge=vmbr0", check=False)
         print(f"  ({int(time.time() - began)} seconds)")
     print(f"\n{len(failed)} wrong: {failed}")
     sys.exit(bool(failed))
