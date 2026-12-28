@@ -3459,6 +3459,19 @@ class Guests:
                     )
         return list(found.values())
 
+    def disk_numbers(self, numbers):
+        """Keep useful disk owners as destinations even if a general ACL covers them."""
+        represented = {place_number(place) for place in self.numbers}
+        for number in sorted(numbers - represented - {None}):
+            mine = self.rights.ask(f"/vms/{number}")
+            if number < 100 or not held(mine, "VM.Allocate") or self.refusal(number):
+                continue
+            name = f"the new guest {number}"
+            self.numbers.append(Place(
+                f"as {name}", name, mine, ["VM.Allocate"], None, False, mine,
+            ))
+            self.made.clear()  # earlier candidates did not include this destination
+
     def seconds(self, place, places):
         """Destinations for a clone, distinct from a restored template's fixed number.
 
@@ -6642,6 +6655,7 @@ class Guests:
                 guest.update(status="deleted")
             entries.append((guest, [], disks))
         disk_owners = {owner_of(disk.volume) for _, _, disks in entries for disk in disks}
+        self.disk_numbers(disk_owners)
         fixed_helpers = any(place_number(place) in disk_owners for place in self.numbers)
         while True:  # a guest that it gets into with a disk can open the disks of others
             machines = self.machines(found)
