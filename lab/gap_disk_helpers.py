@@ -18,7 +18,7 @@ import uuid
 
 
 def _data_disk_command(serial, finished):
-    """Read the uniquely labelled 8 MiB fixture, without relying on udev or disk order."""
+    """Read the labelled virtio 8 MiB fixture, without relying on udev or disk order."""
     if not re.fullmatch(r"[a-z0-9]{1,20}", serial):
         raise ValueError("Invalid fixture disk serial")
     if not re.fullmatch(r"[a-f0-9]{32}", finished):
@@ -26,13 +26,13 @@ def _data_disk_command(serial, finished):
     command = (
         "( test -r /proc/partitions || mount -t proc proc /proc || exit 78; "
         "test -d /sys/class/block || mount -t sysfs sysfs /sys || exit 78; "
-        "for m in sd_mod virtio_scsi sym53c8xx; do modprobe \"$m\" 2>&1 || true; done; "
+        "for m in virtio_pci virtio_blk; do modprobe \"$m\" 2>&1 || true; done; "
         "printf '\\nG03 block inventory\\n'; cat /proc/partitions; "
         "ls -l /sys/class/block /dev/disk/by-id 2>&1; "
         "n=0; hits=0; while test \"$n\" -lt 30; do hits=0; chosen=; "
         "for x in /sys/class/block/*; do test -f \"$x/partition\" && continue; "
-        "test -r \"$x/device/vpd_pg80\" || continue; "
-        "sn=$(dd if=\"$x/device/vpd_pg80\" bs=1 skip=4 2>/dev/null | tr -d '\\000'); "
+        "test -r \"$x/serial\" || continue; "
+        "sn=$(cat \"$x/serial\") || continue; "
         f"test \"$sn\" = {shlex.quote(serial)} || continue; "
         "hits=$((hits+1)); chosen=$x; done; "
         "test \"$hits\" -ne 0 && break; n=$((n+1)); sleep 1; done; "
@@ -361,9 +361,11 @@ def disk_helper_gap_cases(lab, *, tag=None, first_vmid=835100,
             # an ACL, boot the VM, or read a marker on behalf of the actor.
             node("qm", "set", helper, "--kvm", 0, "--cpu", "qemu64", "--serial0", "socket")
             if not folder_variant:
+                # The small Alpine kernel has virtio_blk, but lacks the default LSI driver.
+                # A virtio disk needs the same Disk right and no controller/HWType change.
                 attached = volume + ",ro=1,serial=" + disk_serial
                 must(label + ": actor attaches same-owner data",
-                     c("PUT", helper_path + "/config", scsi1=attached)[0], 200)
+                     c("PUT", helper_path + "/config", virtio1=attached)[0], 200)
 
             def restart():
                 status = data(helper_path + "/status/current")["status"]

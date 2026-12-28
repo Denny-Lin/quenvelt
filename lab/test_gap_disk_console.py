@@ -1,8 +1,10 @@
 """Execute the G03 lab case offline, including its real websocket console reader.
 
 The guest command runs in /bin/sh against temporary regular-file devices and
-sysfs fixtures. Mounts, modules and mknod are local shell stand-ins. No PVE, real
-block device or lab runner is used. QUENVELT_DISK_TEST_REF selects an old revision.
+sysfs fixtures. A disk appears only after its available bus driver is loaded;
+virtio exposes block/serial while SCSI exposes device/vpd_pg80. Mounts, modules
+and mknod are local shell stand-ins. No PVE, real block device or lab runner is
+used. QUENVELT_DISK_TEST_REF selects an old revision.
 """
 
 import contextlib
@@ -40,30 +42,43 @@ def module():
 
 class DiskTree:
     """Real temporary file reads validate the selector instead of returning a fake marker."""
-    def __init__(self, marker, serial, *, missing_node=False, unmounted=False,
+    def __init__(self, marker, serial, *, bus, missing_node=False, unmounted=False,
                  duplicate=False, wrong_size=False, no_serial=False, wrong_marker=False,
-                 partition=False):
+                 partition=False, lsi_driver=False, virtio_driver=True, pci_driver=True,
+                 vpd_only=False, misplaced_serial=False):
         self.temp = tempfile.TemporaryDirectory(prefix="g03-console-")
         self.root = Path(self.temp.name)
-        for path in ("dev", "proc", "backing", "template/class/block"):
+        self.bus, self.lsi_driver = bus, lsi_driver
+        self.virtio_driver, self.pci_driver = virtio_driver, pci_driver
+        for path in ("dev", "proc", "backing", "template/class/block", "pending", "nodes"):
             (self.root / path).mkdir(parents=True, exist_ok=True)
         self.operations = self.root / "operations"
         self.operations.write_text("")
-        self.add("sda", "boot", 32768, "BOOT_ONLY", True)
+        self.add("sda", "boot", 32768, "BOOT_ONLY", True, bus="scsi", pending=False)
         data_serial = "unrelated" if no_serial else serial
-        self.add("sdq", data_serial, 8192 if wrong_size else 16384,
-                 "WRONG_DATA" if wrong_marker else marker, not missing_node, partition)
+        self.data_name = "vdq" if bus == "virtio" else "sdq"
+        serial_bus = "misplaced" if misplaced_serial else "scsi" if vpd_only else bus
+        self.add(self.data_name, data_serial, 8192 if wrong_size else 16384,
+                 "WRONG_DATA" if wrong_marker else marker, not missing_node, partition,
+                 bus=serial_bus)
         if duplicate:
-            self.add("sdr", serial, 16384, marker, True)
+            self.add("vdr" if bus == "virtio" else "sdr", serial, 16384, marker, True, bus=bus)
         if not unmounted:
             subprocess.run(["cp", "-R", str(self.root / "template"), str(self.root / "sys")],
                            check=True)
             (self.root / "proc/partitions").write_text("major minor blocks name\n")
 
-    def add(self, name, serial, sectors, marker, node, partition=False):
-        entry = self.root / "template/class/block" / name
+    def add(self, name, serial, sectors, marker, node, partition=False, *, bus, pending=True):
+        entry = self.root / ("pending" if pending else "template/class/block") / name
         (entry / "device").mkdir(parents=True)
-        (entry / "device/vpd_pg80").write_bytes(bytes([0, 128, 0, len(serial)]) + serial.encode())
+        if bus == "virtio":
+            # Linux virtio_blk returns the ID directly, without a VPD header or final LF.
+            (entry / "serial").write_text(serial)
+        elif bus == "misplaced":
+            (entry / "device/serial").write_text(serial)
+        else:
+            page = bytes([0, 128, 0, len(serial)]) + serial.encode()
+            (entry / "device/vpd_pg80").write_bytes(page)
         (entry / "size").write_text(str(sectors) + "\n")
         (entry / "ro").write_text("1\n")
         (entry / "dev").write_text("8:240\n")
@@ -75,19 +90,34 @@ class DiskTree:
             file.seek(1048576)
             file.write(marker.encode())
         if node:
-            subprocess.run(["cp", str(backing), str(self.root / "dev" / name)], check=True)
+            nodes = "nodes" if pending else "dev"
+            subprocess.run(["cp", str(backing), str(self.root / nodes / name)], check=True)
 
     def run(self, command):
         folder = shlex.quote(str(self.root))
         # test -b is the sole type substitution: fixture "devices" are safe regular files.
         prelude = (
-            f"fixture={folder}; "
+            f"fixture={folder}; bus={shlex.quote(self.bus)}; "
+            f"have_lsi={int(self.lsi_driver)}; have_virtio={int(self.virtio_driver)}; "
+            f"have_pci={int(self.pci_driver)}; "
             "test() { if [ \"$1\" = -b ]; then command test -f \"$2\"; "
             "else command test \"$@\"; fi; }; "
             "mount() { printf 'mount %s\\n' \"$*\" >> \"$fixture/operations\"; "
             "if [ \"$2\" = sysfs ]; then cp -R \"$fixture/template\" \"$fixture/sys\"; "
             "else printf 'partitions\\n' > \"$fixture/proc/partitions\"; fi; }; "
-            "modprobe() { printf 'modprobe %s\\n' \"$*\" >> \"$fixture/operations\"; }; "
+            "publish_disk() { cp -R \"$fixture/pending/.\" \"$fixture/sys/class/block/\"; "
+            "cp -R \"$fixture/nodes/.\" \"$fixture/dev/\"; }; "
+            "unavailable() { printf 'modprobe: FATAL: Module %s not found\\n' \"$1\" >&2; }; "
+            "modprobe() { printf 'modprobe %s\\n' \"$*\" >> \"$fixture/operations\"; "
+            "case \"$1\" in sym53c8xx) if [ \"$have_lsi\" != 1 ]; then "
+            "unavailable \"$1\"; return 1; fi; "
+            "[ \"$bus\" != scsi ] || publish_disk;; "
+            "virtio_pci) if [ \"$have_pci\" != 1 ]; then "
+            "unavailable \"$1\"; return 1; fi; : > \"$fixture/pci-loaded\";; "
+            "virtio_blk) if [ \"$have_virtio\" != 1 ]; then "
+            "unavailable \"$1\"; return 1; fi; "
+            "if [ \"$bus\" = virtio ] && [ -f \"$fixture/pci-loaded\" ]; then "
+            "publish_disk; fi;; esac; }; "
             "mknod() { printf 'mknod %s\\n' \"$*\" >> \"$fixture/operations\"; "
             "cp \"$fixture/backing/${1##*/}\" \"$1\"; }; "
             "sleep() { :; }; "
@@ -138,6 +168,7 @@ class Lab:
         self.vms = {101: {"name": "seed", "scsi0": "disks:101/boot.raw", "net0": "virtio"}}
         self.states, self.storages, self.roles, self.users, self.pools = {}, {}, {}, {}, {}
         self.acls, self.calls, self.results, self.sent, self.consoles = [], [], [], [], []
+        self.buses = []
         self.markers, self.volumes, self.destroyed, self.trees = {}, set(), [], []
         self.ns = definitions()
         fixture, shell_client = self, self.ns["Client"]
@@ -318,10 +349,16 @@ class Lab:
         return "OK"
 
     def socket(self, *args, **kwargs):
-        config = self.vms[self.active_helper]["scsi1"]
+        drives = [(key, value) for key, value in self.vms[self.active_helper].items()
+                  if key in ("scsi1", "virtio1")]
+        assert len(drives) == 1, drives
+        slot, config = drives[0]
+        assert ",ro=1" in config, config
+        bus = "virtio" if slot == "virtio1" else "scsi"
+        self.buses.append(bus)
         serial = re.search(r",serial=([^,]+)", config)
         tree = DiskTree(self.markers[self.active_helper], serial[1] if serial else "unlabelled",
-                        **self.tree_options)
+                        bus=bus, **self.tree_options)
         console = DiskConsole(self, tree)
         self.trees.append(tree)
         self.consoles.append(console)
@@ -340,6 +377,9 @@ class Lab:
                 self.error = error
         self.output = output.getvalue()
         self.operations = [tree.operations.read_text() for tree in self.trees]
+        self.block_files = [sorted(str(path.relative_to(tree.root / "sys/class/block"))
+                                   for path in (tree.root / "sys/class/block").rglob("*")
+                                   if path.is_file()) for tree in self.trees]
         for tree in self.trees:
             tree.close()
         return self
@@ -359,6 +399,10 @@ class DiskConsoleTests(unittest.TestCase):
         self.assertIsNone(fixture.error, fixture.output + repr(fixture.error))
         self.assertTrue(all(got == expected for _, got, expected in fixture.results))
         self.assertEqual(len(fixture.sent), 3)
+        self.assertEqual(fixture.buses, ["virtio"] * 3)
+        for files in fixture.block_files:
+            self.assertIn("vdq/serial", files)
+            self.assertNotIn("vdq/device/vpd_pg80", files)
         for scope in ("leaf", "global", "pool"):
             labels = {label for label, got, expected in fixture.results if got == expected}
             self.assertIn(f"G03 {scope}: missing Disk actually denied", labels)
@@ -378,6 +422,37 @@ class DiskConsoleTests(unittest.TestCase):
         self.assertTrue(all(got == expected for _, got, expected in fixture.results))
         self.assert_clean(fixture)
 
+    def test_available_legacy_driver_control(self):
+        fixture = Lab(lsi_driver=True, command_delay=1).run(("leaf",))
+        self.assertIsNone(fixture.error, fixture.output + repr(fixture.error))
+        self.assertIn(("G03 leaf: actual console reads marker", True, True), fixture.results)
+        self.assert_clean(fixture)
+
+    def test_missing_virtio_driver_does_not_publish_a_disk(self):
+        for options, module_name in (({"virtio_driver": False}, "virtio_blk"),
+                                     ({"pci_driver": False}, "virtio_pci")):
+            with self.subTest(module=module_name):
+                fixture = Lab(command_delay=1, **options).run(("leaf",))
+                self.assertIsInstance(fixture.error, AssertionError)
+                self.assertIn(f"FATAL: Module {module_name} not found", fixture.output)
+                self.assertIn("matching whole disks: 0", fixture.output)
+                self.assertNotIn("vdq/serial", fixture.block_files[0])
+                self.assertFalse(any(line.startswith("if=")
+                                     for line in fixture.operations[0].splitlines()))
+                self.assert_clean(fixture)
+
+    def test_virtio_uses_block_serial_not_a_device_attribute(self):
+        for options in ({"vpd_only": True}, {"misplaced_serial": True}):
+            with self.subTest(options=options):
+                fixture = Lab(command_delay=1, **options).run(("leaf",))
+                self.assertIsInstance(fixture.error, AssertionError)
+                self.assertIn("matching whole disks: 0", fixture.output)
+                self.assertIn("vdq/size", fixture.block_files[0])
+                self.assertNotIn("vdq/serial", fixture.block_files[0])
+                self.assertFalse(any(line.startswith("if=")
+                                     for line in fixture.operations[0].splitlines()))
+                self.assert_clean(fixture)
+
     def test_no_udev_and_missing_sysfs_or_device_node(self):
         fixture = Lab(unmounted=True, missing_node=True).run(("leaf",))
         self.assertIsNone(fixture.error, fixture.output + repr(fixture.error))
@@ -385,7 +460,7 @@ class DiskConsoleTests(unittest.TestCase):
         self.assertIn("mknod ", fixture.operations[0])
         reads = [line for line in fixture.operations[0].splitlines() if line.startswith("if=")]
         self.assertEqual(len(reads), 1)
-        self.assertTrue(reads[0].endswith("/dev/sdq"))
+        self.assertTrue(reads[0].endswith("/dev/vdq"))
         self.assert_clean(fixture)
 
     def test_wrong_marker_remains_a_failure(self):

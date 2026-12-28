@@ -85,6 +85,7 @@ class Client:
 
         A regex step must finish before the next input is sent. trace prints all
         console output, including partial output on a timeout or a broken connection.
+        An empty first regex step passively checks output already received on connection.
         """
         import socket
 
@@ -146,8 +147,8 @@ class Client:
 
         captured = []
 
-        def read_prompt(wait, prompt):
-            end, parts = time.monotonic() + wait, []
+        def read_prompt(wait, prompt, initial=""):
+            end, parts = time.monotonic() + wait, [initial]
             while True:
                 part = messages().decode("utf-8", "replace")
                 parts.append(part)
@@ -173,14 +174,16 @@ class Client:
             send(f"{data['user']}:{data['ticket']}\n")
             shown = read(4)
             captured.append(shown)
-            for step in commands:
+            for index, step in enumerate(commands):
                 text, wait, *prompt = step
                 if trace:
                     print(f"    {trace}: waiting up to {wait}s for " +
                           (repr(prompt[0]) if prompt else "console output"), flush=True)
-                send(f"0:{len(text.encode())}:{text}")
+                if text or not prompt:
+                    send(f"0:{len(text.encode())}:{text}")
                 if prompt:
-                    shown += read_prompt(wait, prompt[0])
+                    initial = shown if index == 0 and not text else ""
+                    shown += read_prompt(wait, prompt[0], initial)[len(initial):]
                 else:
                     part = read(wait)
                     captured.append(part)
@@ -5066,10 +5069,11 @@ def boot_an_already_attached_cd():
                         "mount -o ro,noload $d /disk 2>/dev/null || continue; "
                         "cat /disk/etc/passwd; umount /disk; done; "
                         f"printf '\\n%s%s\\n' 'G07_DONE_' '{finished}'\n")
+            # Input during the ISO countdown stops automatic boot. Wait passively for login.
             # Keep one connection and send each input once, only after its preceding prompt.
             # The completion line is assembled by printf: an echoed command cannot match it.
             shown = c.shell(base_path, [
-                ("\n", 300, r"(?:^|[\r\n])[^\r\n]*login:\s*$"),
+                ("", 300, r"(?:^|[\r\n])[^\r\n]*login:\s*$"),
                 ("root\n", 180, r"(?:^|[\r\n])[^\r\n]*[~/:][^\r\n]*# ?$"),
                 (commands, 180, rf"(?:^|[\r\n])G07_DONE_{finished}\r?\n"),
             ], trace="G07 attached CD")

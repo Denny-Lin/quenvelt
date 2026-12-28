@@ -105,15 +105,24 @@ class Fixture:
 
 
 class Console:
-    """A serial guest with delayed login and command output on a fake websocket."""
+    """A serial guest whose boot countdown completes unless terminal input interrupts it."""
     def __init__(self, clock, login_delay=26, command_delay=45, echo_only=False,
-                 no_prompt=False, fragment=False, disconnect=False):
+                 no_prompt=False, fragment=False, disconnect=False, boot_countdown=0,
+                 no_login=False, prompt_split_delay=0):
         self.clock, self.login_delay, self.command_delay = clock, login_delay, command_delay
         self.echo_only, self.no_prompt = echo_only, no_prompt
         self.fragment, self.disconnect = fragment, disconnect
-        self.events, self.inputs = [], []
+        self.boot_countdown, self.no_login = boot_countdown, no_login
+        self.prompt_split_delay = prompt_split_delay
+        self.events, self.inputs, self.input_frames = [], [], []
         self.order, self.login_at = 0, 0
         self.closed, self.disconnect_now = 0, False
+        self.boot_state, self.interrupted = "detached", False
+        self.attached_at = None
+
+    def schedule(self, delay, event):
+        self.order += 1
+        heapq.heappush(self.events, (self.clock.now + delay, self.order, event))
 
     def emit(self, delay, text):
         payload = text.encode()
@@ -122,13 +131,46 @@ class Console:
         frame += payload
         pieces = [frame[i:i + 7] for i in range(0, len(frame), 7)] if self.fragment else [frame]
         for part in pieces:
-            self.order += 1
-            heapq.heappush(self.events, (self.clock.now + delay, self.order, part))
+            self.schedule(delay, part)
+
+    def login_prompt(self):
+        if self.no_login:
+            self.emit(0, "\r\nBoot completed; login service unavailable\r\n")
+        elif self.prompt_split_delay:
+            self.emit(0, "\r\nlocal")
+            self.emit(self.prompt_split_delay, "host login: ")
+        else:
+            self.emit(0, "\r\nlocalhost login: ")
+
+    def attach(self):
+        self.attached_at = self.clock.now
+        self.emit(0, "OKstarting serial terminal on interface serial0\r\n")
+        if self.boot_countdown:
+            self.boot_state = "countdown"
+            self.emit(0, "Alpine will be booted automatically in "
+                      f"{self.boot_countdown} seconds.\r\n")
+            def complete_boot():
+                if self.boot_state == "countdown":
+                    self.boot_state = "login"
+                    self.login_prompt()
+            self.schedule(self.boot_countdown, complete_boot)
+        else:
+            self.boot_state = "login"
+            self.login_prompt()
 
     def input(self, text):
+        # A zero-length termproxy data frame does not type a character in the guest.
+        if not text:
+            return
         self.inputs.append(text)
+        if self.boot_state == "countdown":
+            self.boot_state, self.interrupted = "menu", True
+            self.emit(0, "\r\nAlpine/Linux Boot Menu\r\nPress [Tab] to edit options\r\n")
+            return
+        if self.boot_state == "menu":
+            return
         if text == "\n":
-            self.emit(0, "\r\nlocalhost login: ")
+            self.login_prompt()
         elif text == "root\n":
             self.login_at = self.clock.now + self.login_delay
             self.emit(0, "root\r\nStarting the login session...\r\n")
@@ -168,21 +210,26 @@ class Socket:
         if text.startswith("0:"):
             _, count, command = text.split(":", 2)
             assert len(command.encode()) == int(count)
+            self.console.input_frames.append(command)
             self.console.input(command)
         else:
-            self.console.emit(0, "OK\r\nlocalhost login: ")
+            self.console.attach()
 
     def recv(self, size):
         if self.headers:
             return self.headers.pop(0)
         console = self.console
-        if console.events and console.events[0][0] <= console.clock.now + self.timeout:
+        end = console.clock.now + self.timeout
+        while console.events and console.events[0][0] <= end:
             when, _, payload = heapq.heappop(console.events)
             console.clock.now = max(console.clock.now, when)
+            if callable(payload):
+                payload()
+                continue
             return payload
         if console.disconnect_now:
             return b""
-        console.clock.now += self.timeout
+        console.clock.now = end
         raise TimeoutError()
 
     def close(self):
@@ -382,6 +429,97 @@ class ConsoleAndStateTests(unittest.TestCase):
     def test_fragmented_frames_and_fast_login(self):
         fixture = CdFixture(login_delay=1, command_delay=1, fragment=True)
         self.assert_passed(fixture.run("boot_an_already_attached_cd"))
+
+    def test_boot_countdown_finishes_before_any_guest_input(self):
+        fixture = CdFixture(boot_countdown=8).run("boot_an_already_attached_cd")
+        self.assert_passed(fixture)
+        self.assertFalse(fixture.console.interrupted)
+        self.assertEqual(fixture.console.boot_state, "login")
+        self.assertEqual(fixture.console.inputs[0], "root\n")
+        self.assertEqual(fixture.console.inputs.count("root\n"), 1)
+        self.assertEqual(len(fixture.console.inputs), 2)
+        self.assertEqual(fixture.console.input_frames, fixture.console.inputs)
+        self.assertIn("Alpine will be booted automatically", fixture.output)
+        self.assertIn("G07_DONE_", fixture.output)
+        self.assertEqual(fixture.console.closed, 1)
+
+    def test_boot_finishing_during_connection_preread_needs_no_input(self):
+        fixture = CdFixture(boot_countdown=2).run("boot_an_already_attached_cd")
+        self.assert_passed(fixture)
+        self.assertEqual(fixture.console.inputs[0], "root\n")
+        self.assertEqual(fixture.output.count("localhost login:"), 1)
+
+    def test_missing_login_times_out_without_enter_or_commands(self):
+        fixture = CdFixture(boot_countdown=8, no_login=True)
+        fixture.run("boot_an_already_attached_cd")
+        self.assertIsInstance(fixture.error, AssertionError)
+        self.assertIn("login:", str(fixture.error))
+        self.assertIn("within 300 seconds", str(fixture.error))
+        self.assertEqual(fixture.console.inputs, [])
+        self.assertEqual(fixture.console.input_frames, [])
+        self.assertIn("Boot completed; login service unavailable", fixture.output)
+        self.assertEqual(fixture.clock.now - fixture.console.attached_at, 304)
+        self.assertTrue(fixture.cleaned)
+        self.assertEqual(fixture.console.closed, 1)
+
+    def direct_shell(self, fixture, commands, trace="passive fixture"):
+        fixture.rights = {"VM.Console"}
+        shown = []
+        def run_steps():
+            client = fixture.ns["Client"]("attached-cd@pve", "unused")
+            shown.append(client.shell("/nodes/pve/qemu/1967", commands, trace=trace))
+        fixture.ns["run_steps"] = run_steps
+        fixture.run("run_steps")
+        return shown
+
+    def test_enter_during_countdown_really_interrupts_the_independent_guest_model(self):
+        fixture = CdFixture(boot_countdown=8)
+        self.direct_shell(fixture, [("\n", 300, r"localhost login: $")])
+        self.assertIsInstance(fixture.error, AssertionError)
+        self.assertIn("within 300 seconds", str(fixture.error))
+        self.assertTrue(fixture.console.interrupted)
+        self.assertEqual(fixture.console.boot_state, "menu")
+        self.assertEqual(fixture.console.inputs, ["\n"])
+        self.assertIn("Alpine/Linux Boot Menu", fixture.output)
+        self.assertIn("Press [Tab] to edit options", fixture.output)
+        self.assertNotIn("localhost login:", fixture.output.split("full console output ")[1])
+
+    def test_passive_wait_matches_already_received_login_without_repeating_trace(self):
+        fixture = CdFixture()
+        shown = self.direct_shell(fixture, [("", 300, r"localhost login: $")])
+        self.assertIsNone(fixture.error, fixture.output)
+        self.assertEqual(fixture.console.inputs, [])
+        self.assertEqual(fixture.console.input_frames, [])
+        self.assertEqual(shown[0].count("localhost login:"), 1)
+        self.assertEqual(fixture.output.count("\\r\\nlocalhost login:"), 1)
+        self.assertEqual(fixture.clock.now, 6)
+
+    def test_passive_wait_matches_prompt_split_across_preread_and_new_frames(self):
+        fixture = CdFixture(prompt_split_delay=6, fragment=True)
+        shown = self.direct_shell(fixture, [("", 300, r"localhost login: $")])
+        self.assertIsNone(fixture.error, fixture.output)
+        self.assertIn("localhost login:", shown[0])
+        self.assertEqual(shown[0].count("localhost login:"), 1)
+        self.assertEqual(fixture.console.input_frames, [])
+        self.assertEqual(fixture.clock.now, 8)
+
+    def test_empty_two_item_step_still_waits_and_returns_prior_output(self):
+        fixture = CdFixture()
+        shown = self.direct_shell(fixture, [("", 10)], trace=None)
+        self.assertIsNone(fixture.error, fixture.output)
+        self.assertIn("localhost login:", shown[0])
+        self.assertEqual(fixture.console.inputs, [])
+        self.assertEqual(fixture.console.input_frames, [""])
+        self.assertEqual(fixture.clock.now, 16)
+        self.assertEqual(fixture.output, "")
+
+    def test_nonempty_regex_step_cannot_reuse_an_old_login_prompt(self):
+        fixture = CdFixture(echo_only=True)
+        self.direct_shell(fixture, [("not-a-login-command\n", 5, r"localhost login: $")])
+        self.assertIsInstance(fixture.error, AssertionError)
+        self.assertIn("within 5 seconds", str(fixture.error))
+        self.assertEqual(fixture.console.inputs, ["not-a-login-command\n"])
+        self.assertEqual(fixture.clock.now, 11)
 
     def test_existing_two_item_steps_keep_their_waits_and_output(self):
         fixture = CdFixture(login_delay=1, command_delay=1)
