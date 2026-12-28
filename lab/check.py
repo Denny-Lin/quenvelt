@@ -2110,9 +2110,12 @@ def bpg_guide():
     same("bpg, read only on /access: gives itself all", c("PUT", "/access/acl", path="/", users="terraform@pve", roles="Administrator")[0], 200)
     node("pveum acl delete / --users terraform@pve --roles Administrator")
     node(f'pveum role modify Terraform -privs "{BPG.replace(", Permissions.Modify", "")}"')
-    same("bpg, without Permissions.Modify too: full control", full(look(*t)), [])
+    same("bpg, without Permissions.Modify too: full control", full(look(*t)),
+         ["share a folder of node pve, such as /etc, with guest 100, restart it and change it as root in there"])
     same("bpg, without Permissions.Modify too: refused", c("PUT", "/access/acl", path="/", users="terraform@pve", roles="Administrator")[0], 403)
     same("bpg, without Permissions.Modify too: its role", c("PUT", "/access/roles/Terraform", privs="Permissions.Modify", append=1)[0], 403)
+    node(f'pveum role modify Terraform -privs "{BPG.replace(", Permissions.Modify", "").replace("Mapping.Modify, ", "")}"')
+    same("bpg, without Mapping.Modify too: full control", full(look(*t)), [])
     node("pveum user delete terraform@pve; pveum role delete Terraform", check=False)
 
 
