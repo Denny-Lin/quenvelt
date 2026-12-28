@@ -4532,6 +4532,46 @@ def passing_on():
     node("pveum user delete eve@pve; pveum user delete passer@pve; pveum group delete team; pveum group delete shut", check=False)
 
 
+def groups_that_a_token_does_not_see():
+    """A token does not see the groups of its user, but their permissions count for it as well."""
+    role("Moder", "Sys.Modify")
+    role("Giver", "Permissions.Modify")
+    node("pveum group add hiders", check=False)
+    # Without limits. The group takes the right to change a role away on /access.
+    user("maker", ("/", "Moder"), groups="hiders")
+    node("pveum acl modify /access --groups hiders --roles PVEAuditor --propagate 0")
+    me = token("maker@pve", "own", 0)
+    r, c = look(*me), Client(*me)
+    same("own role: not claimed", full(r), [])
+    same("own role: refused", c("PUT", "/access/roles/Moder", privs="Sys.Modify,Sys.Audit")[0], 403)
+    node("pveum acl delete /access --groups hiders --roles PVEAuditor")
+    # A group that takes all rights on a guest away.
+    node("pveum acl modify /vms/101 --groups hiders --roles NoAccess")
+    first = "give itself every right on /vms and give itself every right on it"
+    for privsep in (0, 1):
+        for groups in ("hiders", ""):
+            user("maker", groups=groups)
+            me = token("maker@pve", "own", privsep)
+            for path, name in (("/vms", "Giver"), ("/access", "PVEAuditor")):
+                node(f"pveum acl modify {path} --users maker@pve --roles {name} --propagate 0")
+                if privsep:
+                    node(f"pveum acl modify {path} --tokens '{me[0]}' --roles {name} --propagate 0")
+            r, c = look(*me), Client(*me)
+            title = f"token, privsep {privsep}, {'in' if groups else 'not in'} the group"
+            found = [w for guest in r["guests"] if guest["id"] == 101 for w in guest["ways"]]
+            same(f"{title}: claimed", [(w["how"], w.get("only")) for w in found],
+                 [(first, 'if maker@pve is not in the group "hiders"')])
+            status, answer = c("PUT", "/access/acl", path="/vms", roles="Administrator", users="maker@pve")
+            same(f"{title}: its user", status, 200)
+            if privsep:
+                status, answer = c("PUT", "/access/acl", path="/vms", roles="Administrator", tokens=me[0])
+                same(f"{title}: itself", status, 200)
+            rights = (c("GET", "/access/permissions", path="/vms/101")[1] or {}).get("/vms/101", {})
+            same(f"{title}: every right on the guest", "Permissions.Modify" in rights, not groups)
+            node("pveum acl delete /vms --users maker@pve --roles Administrator", check=False)
+    node("pveum user delete maker@pve; pveum group delete hiders", check=False)
+
+
 def permissions_of_the_gone():
     """A group and a user that are gone, but whose permissions stay in the file."""
     # Without this group, which can do everything: to join it is easier.
@@ -5418,7 +5458,7 @@ def main():
     same("guest 102 is up", agent_up(102), True)
     only, part = sys.argv[1:], os.environ.get("PART")
     cases = (missing_realm_accounts, disk_reassignment_paths, fixed_disk_helpers, disk_copy_folder_helper, settings_across_pools, split_template_destinations, creation_starts_a_container, restore_without_a_missing_cd, boot_an_already_attached_cd, complementary_guest_permissions, password_before_group_deletion,
-                 withdrawn_change, back_to_a_snapshot, folder_and_memory, folder_with_a_new_guest, copy_opens_all, containers_open_disks, new_guest_opens_a_disk, monitor_keys, passing_on, groups_of_a_provider, permissions_of_the_gone, example, auditor, user_manager, user_manager_seeing, helpdesk, permission_editor, roles_that_can_change, groups_that_change_their_role, groups_on_the_same_path, hotplug_switched_off,
+                 withdrawn_change, back_to_a_snapshot, folder_and_memory, folder_with_a_new_guest, copy_opens_all, containers_open_disks, new_guest_opens_a_disk, monitor_keys, passing_on, groups_of_a_provider, permissions_of_the_gone, groups_that_a_token_does_not_see, example, auditor, user_manager, user_manager_seeing, helpdesk, permission_editor, roles_that_can_change, groups_that_change_their_role, groups_on_the_same_path, hotplug_switched_off,
                  terraform,
                  monitoring, tenant, customer_without_new_guests, backup_server, commvault, pool_and_group, vm_user, vm_admin, cloud_init_by_network, hidden_guest,
                  container_shell, backup_user, store_admin, entries_of_one, backups_of_the_same_time, pool_in_a_pool, backup_token, copier, renewer, container_cloner,
