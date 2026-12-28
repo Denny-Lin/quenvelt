@@ -1827,6 +1827,8 @@ class Guests(unittest.TestCase):
             ({"/sdn/zones": use, blue: use, f"{campus}/office": use}, {f"{campus}/office/5": []},
              both),
             ({blue: use, f"{campus}/office": ["SDN.Audit"]}, {}, waits),
+            # A node also lists a network of which it may only see a VLAN.
+            ({blue: use, f"{campus}/office/7": ["SDN.Audit"]}, {}, both),
         ):
             found = self.network("bridge=office,tag=5", {**rights, **denied}, inherited=rights)
             self.assertEqual(found, [f"SDN.Use on {blue}/office/5", want])
@@ -8747,6 +8749,30 @@ class Mapped(unittest.TestCase):
             self.assertEqual(quenvelt.all_taken(places, [other] * count), want)
             self.assertFalse(quenvelt.all_taken(places, [places] * (count - 1)))  # one is left
 
+    def test_a_device_that_only_a_snapshot_has(self):
+        """The machine does not start with a device that its node does not have any more."""
+        agent, both = {"agent": 1, "ostype": "l26"}, "if the agent runs in the guest and allows it"
+        for name, value, kind in (("hostpci0", "mapping=x", "pci"), ("usb0", "mapping=x", "usb"),
+                                  ("virtiofs0", "dirid=x", "dir")):
+            for now, has, want in (
+                ({}, None, f"if node one still has the device x and {both}"),
+                ({name: value}, None, both),  # it runs with this one now
+                ({}, "one", both),
+                ({}, "two", f"once node one has the device x again and {both}"),
+            ):
+                rights = {"/vms/100": ["VM.Audit", AGENT_RIGHT, "VM.PowerMgmt",
+                                       "VM.Snapshot.Rollback"]}
+                rights.update({f"/mapping/{kind}/x": ["Mapping.Audit"]} if has else {})
+                lists = {f"/cluster/mapping/{kind}": [{"id": "x", "map": [f"node={has},path=/x"]}]}
+                fake = Fake(rights, answers={
+                    "/version": {"version": "9.3.1"}, **(lists if has else {}),
+                    "/cluster/resources": [guest(100, status="stopped")],
+                    "/nodes/one/qemu/100/config": {"ostype": "l26", **now, "parent": "old"},
+                    "/nodes/one/qemu/100/snapshot": [{"name": "old", "snaptime": 5}],
+                    "/nodes/one/qemu/100/snapshot/old/config": {**agent, name: value}})
+                ways = quenvelt.examine(fake, "bob@pve")["guests"][0]["ways"]
+                self.assertEqual([step.get("only") for step in ways], [want], (name, now, has))
+
     def test_two_devices_of_one_machine(self):
         """The second one cannot be in the place of the first."""
         x, y = "node=one,path=0000:01:00.0", "node=one,path=0000:02:00.0"
@@ -12575,6 +12601,90 @@ class Changes(unittest.TestCase):
         found = self.cluster(*top, entry("ops", "Other"), who=(), roles=roles,
                              groups={"ops": set()}).examine()["full_control"][0]
         self.assertEqual(found["how"], f"{first}the role Other and {ops}")
+
+    def test_a_role_in_a_group_that_nobody_sees(self):
+        """A group that it cannot see can take a right away again, from it or from another user."""
+        roles = {"Mod": ["Sys.Modify"], "Audit": ["Sys.Audit"], "Realms": ["Realm.AllocateUser"]}
+        for version, sep, stays in itertools.product(("8.4.21", "9.3.1"), (0, 1), (0, 1)):
+            token = "bob@pve!backup"
+            acl = [entry("bob@pve", "Mod", "/"), entry("staff", "PVEAuditor", "/access", stays)]
+            if stays:
+                acl.append(entry("staff", "See", "/access/groups"))
+            if sep:
+                acl += [entry(token, "Mod", "/"), entry(token, "PVEAuditor", "/access", stays)]
+            report = self.cluster(*acl, who=(), roles=roles, groups={"staff": {"bob@pve"}},
+                                  user=token, limited={token: sep},
+                                  **{"/version": {"version": version}}).examine()
+            self.assertEqual(report["full_control"], [])
+            self.assertIn("Full control of Proxmox: ", quenvelt.show(report))
+        # The server says that eve@pve has no Sys.Modify on /access, although it does on /.
+        acl = [entry("bob@pve", "Audit", "/access", 0), entry("eve@pve", "Mod"),
+               entry("bob@pve", "PVEUserAdmin", "/access/groups/desk"),
+               entry("bob@pve", "Realms", "/access/realm/pve"), entry("staff", "Audit", "/access")]
+        users = [{"userid": "bob@pve"}, {"userid": "eve@pve", "groups": "desk,staff"}]
+        for version, seen in itertools.product(("8.4.21", "9.3.1"), (True, False)):
+            some = acl if seen else acl[:-1]
+            found = self.cluster(*some, who=(), roles=roles, **{
+                "/version": {"version": version}, "/access/users": users,
+                "/access/domains": [{"realm": "pve", "type": "pve"}],
+            }, groups={"desk": {"eve@pve"}, "staff": {"eve@pve"}}).examine()["full_control"]
+            leaves = found[0]["how"].startswith('take eve@pve out of the group "staff" and ')
+            self.assertEqual([leaves, len(found)], [seen, 1], found)
+
+    def test_a_token_whose_user_is_in_a_group(self):
+        """The groups of its user also count for a token, but it may not see them."""
+        token = "bob@pve!backup"
+        roles = {"Edit": ["Sys.Modify", "Sys.Audit"], "Audit": ["Sys.Audit"], "Give": [ADMIN],
+                 "Users": ["User.Modify"]}
+        for sep, stays, role, member in itertools.product(
+            (0, 1), (0, 1), ("See", "NoAccess"), (True, False)
+        ):
+            both = ("bob@pve", token)[: 1 + sep]
+            given = {"who": (), "roles": roles, "user": token, "limited": {token: sep},
+                     "groups": {"staff": {"bob@pve"} if member else set()}}
+            # Only the entries that do not go down leave the question open.
+            hidden = not stays and (sep or role == "NoAccess")
+            acl = [entry(who, name, path, stays) for who in both
+                   for name, path in (("Give", "/vms"), ("Audit", "/access"))]
+            acl.append(entry("staff", role, "/vms/100"))
+            ways, case = self.ways(*acl, **given), (sep, stays, role, member)
+            want = ['if bob@pve is not in the group "staff"' if hidden else None]
+            self.assertEqual([step.get("only") for step in ways],
+                             want if hidden or not member else [], case)
+
+            acl = [entry(who, "Edit", "/access", stays) for who in both]
+            acl.append(entry("staff", role, "/access/groups"))
+            old = {"/version": {"version": "8.4.21"}}
+            cluster = self.cluster(*acl, **given, **old)
+            found = cluster.examine()["full_control"]
+            only = "if it and its groups have no entry on /access/groups" if hidden else None
+            root = [step.get("only") for step in found if step["how"].endswith("root@pam")]
+            works = not member or role == "See" and not sep  # it changes this role as well
+            self.assertEqual(root, [only] if hidden or works else [], (case, found))
+            self.assertEqual(len(found), len(root), found)
+            if sep:  # an own entry of the token further down does not help its user
+                more = entry(token, "Users", "/access/groups")
+                found = self.cluster(*acl, more, **given, **old).examine()["full_control"]
+                self.assertTrue(not member or all(step.get("only") for step in found), found)
+        # A user sees its own groups, and an entry on the same path does not beat its own one.
+        for who, path in (("bob@pve", "/access/groups"), (token, "/access")):
+            acl = [entry(name, "Edit", "/access", 0) for name in ("bob@pve", token)]
+            found = self.cluster(*acl, entry("staff", "NoAccess", path), who=(), roles=roles,
+                                 groups={"staff": set()}, user=who, limited={token: 1},
+                                 **{"/version": {"version": "8.4.21"}}).examine()["full_control"]
+            self.assertEqual([step.get("only") for step in found], [None], found)
+
+    def test_a_login_into_a_group_that_may_be_gone(self):
+        roles = {"Audit": ["Sys.Audit"], "Realms": ["Realm.Allocate"]}
+        acl = [entry("bob@pve", "Realms", "/access/realm"), entry("x-corp", "Administrator")]
+        for stays in (0, 1):  # with 0, it does not see if the group is there
+            found = self.cluster(
+                entry("bob@pve", "Audit", "/access", stays), *acl, who=(), roles=roles, groups={},
+                **{"/access/domains": [{"realm": "corp", "type": "openid"}],
+                   "/access/users": [{"userid": "bob@pve"}]}).examine()["full_control"]
+            how = found[0]["how"]
+            self.assertIn(f'let it create the group "x-corp" {"again" if stays else "if missing"} '
+                          'and log in as a new user in the group "x-corp"', how)
 
     def test_which_groups_a_user_leaves(self):
         """A move to other groups says so, even if the user only has to leave one."""
