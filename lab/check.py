@@ -1980,6 +1980,24 @@ def terraform():
     same("terraform 2: is admin", admin_now(c), True)
 
 
+def terraform_guide():
+    """The role from the documentation of the Terraform provider, set up with the commands there."""
+    names = TERRAFORM.replace("Pool.Allocate ", "Pool.Allocate Pool.Audit ") if NINE else TERRAFORM
+    node("pveum user delete terraform-prov@pve; pveum role delete TerraformProv", check=False)
+    node(f'pveum role add TerraformProv -privs "{names}"')
+    node("pveum user add terraform-prov@pve --password terraform-prov-password")
+    node("pveum aclmod / -user terraform-prov@pve -role TerraformProv")
+    t = token("terraform-prov@pve", "mytoken", 0)
+    same("guide: full control", full(look(*t)), [OWN_ROLE])
+    # Without its rights on /access it can no longer change its role.
+    node("pveum aclmod /access -user terraform-prov@pve -role NoAccess")
+    r, c = look(*t), Client(*t)
+    same("guide, closed: no full control", full(r), [])
+    same("guide, closed: refused", c("PUT", "/access/roles/TerraformProv", privs=names.replace(" ", ","))[0], 403)
+    same("guide, closed: still sees all guests", [g["id"] for g in r["guests"]], [100, 101, 102, 200, 201])
+    node("pveum user delete terraform-prov@pve; pveum role delete TerraformProv", check=False)
+
+
 def tenant():
     """As in the forum: a pool for each customer, with PVEAdmin for a group. The storages are in the pool, and others use them too."""
     node("pveum group add pj01 2>/dev/null; pvesh create /pools --poolid pj01 && pvesh set /pools --poolid pj01 --storage nightly,disks; "
@@ -5486,7 +5504,7 @@ def main():
     only, part = sys.argv[1:], os.environ.get("PART")
     cases = (missing_realm_accounts, disk_reassignment_paths, fixed_disk_helpers, disk_copy_folder_helper, settings_across_pools, split_template_destinations, creation_starts_a_container, restore_without_a_missing_cd, boot_an_already_attached_cd, complementary_guest_permissions, password_before_group_deletion,
                  withdrawn_change, back_to_a_snapshot, folder_and_memory, folder_with_a_new_guest, copy_opens_all, containers_open_disks, new_guest_opens_a_disk, monitor_keys, passing_on, groups_of_a_provider, permissions_of_the_gone, groups_that_a_token_does_not_see, example, auditor, user_manager, user_manager_seeing, helpdesk, permission_editor, roles_that_can_change, groups_that_change_their_role, groups_on_the_same_path, hotplug_switched_off,
-                 terraform,
+                 terraform, terraform_guide,
                  monitoring, tenant, customer_without_new_guests, backup_server, commvault, pool_and_group, vm_user, vm_admin, cloud_init_by_network, hidden_guest,
                  container_shell, backup_user, store_admin, entries_of_one, backups_of_the_same_time, pool_in_a_pool, backup_token, copier, renewer, container_cloner,
                  cloner, agent_switched_off, asleep, name_with_a_mark, other_cd, boot_menu, without_a_screen, deleted_guest, over_its_own_guest,
