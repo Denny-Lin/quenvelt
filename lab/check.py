@@ -1992,7 +1992,9 @@ def terraform_guide():
     # Without its rights on /access it can no longer change its role.
     node("pveum aclmod /access -user terraform-prov@pve -role NoAccess")
     r, c = look(*t), Client(*t)
-    same("guide, closed: no full control", full(r), [])
+    # Version 8 still needs VM.Monitor in the role, which is another way.
+    left = [] if NINE else ["run commands as root on node pve with the monitor of guest 100"]
+    same("guide, closed: full control that is left", full(r), left)
     same("guide, closed: refused", c("PUT", "/access/roles/TerraformProv", privs=names.replace(" ", ","))[0], 403)
     same("guide, closed: still sees all guests", [g["id"] for g in r["guests"]], [100, 101, 102, 200, 201])
     node("pveum user delete terraform-prov@pve; pveum role delete TerraformProv", check=False)
