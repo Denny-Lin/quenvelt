@@ -26,6 +26,15 @@ one for containers. If a row names both, only the one for this kind of guest cou
 | run commands on the node with the monitor of a virtual machine | `Sys.Modify` on `/` and `VM.Monitor`, only on Proxmox VE 8. This can also be a new virtual machine, with `VM.Allocate`, or one that the account first moves into a pool where it has `VM.Monitor` |
 | share a folder of the node, such as `/etc`, with a virtual machine | `Mapping.Modify` and `Mapping.Use` on `/mapping/dir` or on one folder mapping in it, `VM.Config.Disk`, and a way into the virtual machine, which can be a new one or a clone. Since Proxmox VE 8.4 |
 
+A new virtual machine started from another guest's disk, or a copy of that disk, can also
+open other disks and share a folder of its node. The answer names this new guest separately
+from the original. Its settings and privileges, including the memory settings needed on
+older versions, belong to the new guest.
+
+Settings can be prepared before a move into a pool and completed with rights in the new pool.
+A restore or snapshot rollback replaces those settings. The account then needs the rights
+to attach the folder and fix its settings after the restore or rollback.
+
 An account needs `Sys.Audit` on `/access` to see what groups and other users may do. Without it,
 the answer has the names of the groups and users that it can take over, or `some that it may not
 list`, and you have to look up what they may do.
@@ -81,6 +90,11 @@ list`, and you have to look up what they may do.
   without a right on it does not see it in the list, so it has to know its name. `quenvelt` then
   prints a note, or a condition such as `if it knows the name of a backup`.
 - Since qemu-server 9.2.25, old backups of virtual machines in the tar format cannot be restored.
+
+A restored container template needs a second free guest number for its runnable clone.
+The account needs `VM.Clone` on the restored template, and allocation and the rights to start
+and open the clone at its final destination. The two destinations need not grant the same
+privileges. Settings needed during the restore cannot borrow privileges from the final clone.
 
 ### What it reads
 

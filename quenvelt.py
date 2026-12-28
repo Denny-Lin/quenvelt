@@ -103,7 +103,6 @@ NO_SNAPSHOTS = {*NO_NEW_DISKS, "esxi"}
 ONLY_THE_NEWEST = {"zfspool", "zfs", "lvm"}  # a guest cannot go back to an older one there
 SHARED_FOLDERS = (8, 4)  # the first version that lets a virtual machine open a folder of its node
 # It takes the first of these for a folder, and the others if some settings are in the way.
-FOLDER_SETTINGS = ["VM.Config.Disk", "VM.Config.HWType", "VM.Config.Memory", "VM.Config.CPU"]
 # Before, such a machine only starts if its settings have a plain number as the size of its memory
 # and not "current=2048", or with NUMA.
 SHARES_WITHOUT_SIZE = Rule("qemu-server", "9.2.16", (9, 2, 29))
@@ -239,10 +238,6 @@ DISK_ELSEWHERE = (
     "open the disk of this one there was not looked into"
 )
 STARTS_A_DISK = re.compile(r"\bstart (a copy of )?its disk\b")  # as a new guest, see disk_ways
-CLONE_ELSEWHERE = (
-    "it may restore a template from its backup, but whether it can clone that to a number with "
-    "other rights was not looked into"
-)
 # A disk: where it is in the settings, the volume, the node with it, the kind of its guest, if it
 # is not in use, for a container see root_of, and if it is so small that it may be for the firmware.
 Disk = collections.namedtuple(
@@ -3401,24 +3396,27 @@ class Guests:
                     )
         return list(found.values())
 
-    def second(self, place):
-        """Where a clone of the guest in this place can go, with the same rights on it.
+    def seconds(self, place, places):
+        """Destinations for a clone, distinct from a restored template's fixed number.
 
-        That is None if there is nothing, and "" if a place takes any number of guests.
+        free_numbers coalesces equal ACLs. A second free number with the same ACL must
+        still be considered here, since the template occupies the first one.
         """
         single = re.search(r"\bguest (\d+)$", place.name)
-        if not single:
-            return ""
-        for other in self.places:
-            if other.needs == ["VM.Allocate"] and not other.known and place.rights <= other.rights:
-                return other.name
-        listed = {str(guest["vmid"]) for guest in self.api.get("/cluster/resources", type="vm")}
-        for path in sorted(self.rights.entries):
-            number = path[len("/vms/") :]
-            if re.fullmatch(r"/vms/\d+", path) and number not in {*listed, single[1]}:
-                if place.rights <= self.rights.ask(path) and not self.refusal(number):
-                    return f"the new guest {number}"
-        return None
+        found = [other for other in places if not single or other.name != place.name]
+        if single:
+            listed = {str(guest["vmid"]) for guest in self.api.get("/cluster/resources", type="vm")}
+            represented = {frozenset(other.rights) for other in places
+                           if re.search(r"\bguest \d+$", other.name)}
+            names = {other.name for other in found}
+            for path in sorted(self.rights.entries):
+                number = path[len("/vms/") :]
+                if not re.fullmatch(r"/vms/\d+", path) or number in {*listed, single[1]}:
+                    continue
+                mine, name = self.rights.ask(path), f"the new guest {number}"
+                if name not in names and frozenset(mine) in represented and not self.refusal(number):
+                    found.append(Place(f"as {name}", name, mine, ["VM.Allocate"], None, False, mine))
+        return found
 
     def old_pool(self, name):
         """The condition for a way through this pool, if nobody knows whether it still exists."""
@@ -4521,7 +4519,9 @@ class Guests:
             as_now = replace == "itself" and guest.get("privileged")
             other = replace == "itself" and guest.get("uid") and uid_of(config)
             other = replace is True or bool(other) and other != guest["uid"]
-            spots = places(node)
+            final_places = places(node)
+            split = bool(template and restored and kind == "lxc")
+            spots = self.new_guests(node) if split and final_places else final_places
             # In older versions, a privileged one can take the place of another with VM.Allocate.
             fewer = version.has(NEW_ONES_UNPRIVILEGED) is not False or replace and not all(
                 held(place.during, "VM.Allocate") for place in spots
@@ -4547,26 +4547,20 @@ class Guests:
             changed = "" if node == home else f" {'on' if restored else 'to'} node {node}"
             changed += f" without {' and '.join(missing)}" if less else ""
             changed += f"{' and' * less} with {' and '.join(settings)}" if settings else ""
-            for place in spots:
-                second = self.second(place) if "VM.Clone" in extra else ""
-                if second is None:
-                    # Known gap: this only looks for a second number with the same rights.
-                    others = [other for other in self.new_guests() if other.name != place.name]
-                    if held(place.rights, "VM.Clone") and any(
-                        held(other.rights, "VM.Allocate") for other in others
-                    ):
-                        doubt(guest, CLONE_ELSEWHERE)
-                    continue
+            pairs = ((place, clone) for place in spots
+                     for clone in (self.seconds(place, final_places) if split else [None]))
+            for place, clone in pairs:
+                second = clone.name if clone and clone.name != place.name else ""
                 turn, since = self.turns_back(kind, version, place.during) if turned else ([], None)
                 first = [*place.needs, *extra, *turn, *(["VM.PowerMgmt"] if place.stop else [])]
                 at = node if restored else home
                 so_far = also(only if node == home else None, place.known, since, sent)
                 found = self.open_copy(
-                    *(place, first, config, node, kind, restored, new[node], at, so_far)
+                    *(place, first, config, node, kind, restored, new[node], at, so_far), clone=clone
                 )
                 if not found:
                     continue
-                inside, more, condition = found
+                inside, more, condition = found[:3]
                 lacks, out = [*files, *gone, *unknown], ""
                 custom = str((config or {}).get("cicustom", ""))
                 if "VM.Config.Cloudinit" in inside and "user=" in custom:
@@ -4593,8 +4587,10 @@ class Guests:
                 known, needed = also(only, condition), [*needs, target, *devices, *more]
                 if never(known if node == home else condition):
                     continue
-                there = ", ".join(right for right in inside if right != "VM.Clone")
-                also_there = [f"{there} on {second}"] if second else []
+                final_inside = found[3] if clone else inside
+                also_there = [f"{', '.join(final_inside)} on {second}"] if second else []
+                if clone and not second:
+                    inside = list(dict.fromkeys([*inside, *final_inside]))
                 copies.append(
                     way(
                         f"{how}{changed} {place.words}{out} and {last}"
@@ -4607,19 +4603,23 @@ class Guests:
                         **then,
                     )
                 )
-                if held(place.rights, "VM.Config.Disk") and not replace:
-                    name = f"a {'restored copy' if restored else 'clone'} of guest {guest['vmid']}"
-                    name += re.sub("^(a|the) new guest(?= |$)", "", place.name).replace(
-                        " ", " with the number ", place.name.startswith("the ")
+                destination = clone or place
+                if held(destination.rights, "VM.Config.Disk") and not replace:
+                    made = "clone of a restored copy" if clone else "restored copy" if restored else "clone"
+                    name = f"a {made} of guest {guest['vmid']}"
+                    name += re.sub("^(a|the) new guest(?= |$)", "", destination.name).replace(
+                        " ", " with the number ", destination.name.startswith("the ")
                     )
                     name += f" on node {node}" if node != home else ""
                     source = [
                         need if " on " in need else f"{need} on guest {guest['vmid']}"
                         for need in needed
                     ]
+                    if clone:
+                        source.append(f"{', '.join(inside)} on {place.name}")
                     copies[-1]["machine"] = Machine(
-                        *(name, kind, node, [*inside, held(place.rights, "VM.Config.Disk")]),
-                        *([*source, *also_there], known, users, place.rights, config),
+                        *(name, kind, node, [*final_inside, held(destination.rights, "VM.Config.Disk")]),
+                        *(source, known, users, destination.rights, config),
                     )
                 if "only" not in copies[-1] and not every:
                     return copies[-1:]
@@ -4652,15 +4652,21 @@ class Guests:
             yield f"allow-identity-mismatch=1{asks}"
 
     def open_copy(
-        self, place, first, config, node, kind, restored, new=False, asked=None, known=None
+        self, place, first, config, node, kind, restored, new=False, asked=None, known=None,
+        clone=None,
     ):
         """The privileges on the copy that make and open it, other rights, and a condition.
 
         If it is new, the guest was not on this node before. asked is the node that makes the copy
         and checks the rights for it, if it is another one: a clone is made where the guest is.
         known is the condition for the copy, which no way into it may contradict.
+        With clone, place receives a restored container template and clone receives its
+        final runnable clone. The fourth result then holds only the final destination's
+        privileges; allocation, cloning and opening are checked in their own stages.
         """
-        rights, during, version = place.rights, place.during, self.release(node)
+        rights, during, version = (clone or place).rights, place.during, self.release(node)
+        if clone and not held(place.rights, "VM.Clone"):
+            return None
         every = "Permissions.Modify" in rights
         if every:
             rights = rights | GUEST_RIGHTS
@@ -4677,7 +4683,8 @@ class Guests:
         if network is None:
             return None
         more, change, unsure = network
-        settings = [*first, *change]  # what it needs while it makes the copy
+        settings = [need for need in first if not clone or need != "VM.Clone"]
+        settings += change  # what it needs while it makes the copy
         if kind == "lxc":
             if has_folder(config or {}):
                 settings.append("VM.Config.Disk")  # to leave out the folders of the node
@@ -4706,6 +4713,24 @@ class Guests:
         more = more + [need for need in step["needs"] if " on " in need]
         if not rights.issuperset(opens) or not during.issuperset(settings):
             return None
+        if clone:
+            # The restore checks its own destination. Cloning later checks VM.Clone
+            # there and allocation at a second destination; only that clone must run.
+            # Any replacement network chosen at restore time is already permitted on
+            # this same node and remains on the clone.
+            alloc = clone.during | (GUEST_RIGHTS if "Permissions.Modify" in clone.during else set())
+            if not alloc.issuperset(clone.needs):
+                return None
+            own = place.rights | (GUEST_RIGHTS if "Permissions.Modify" in place.rights else set())
+            inside = list(dict.fromkeys([need for need in settings if need in own] + ["VM.Clone"]))
+            more += [need for need in settings if need not in own]
+            if "Permissions.Modify" in place.rights:
+                inside = ["Permissions.Modify"]
+            final_inside = list(dict.fromkeys([*clone.needs, *opens]))
+            if every and "Permissions.Modify" in clone.during:
+                final_inside = ["Permissions.Modify"]
+            only = also(unsure, clone.known, step.get("only"))
+            return inside, more, only, final_inside
         inside = dict.fromkeys([*first, "VM.PowerMgmt", *settings, *opens])
         inside = [need for need in inside if need in rights & {*settings, *opens}]
         more += [need for need in settings if need not in rights]  # it has this only before
@@ -5782,6 +5807,12 @@ class Guests:
         now = [(guest["vmid"], config) for guest, config, _ in self.guests if guest["visible"]]
         machines, configs = [], dict(now)
         for guest, ways in found:
+            # A disk booted as a new guest controls that destination, not its source.
+            # Keep the condition added by Nodes.either, including an unknown node version.
+            for step in ways + guest.get("spare", []):
+                if step.get("machine") and STARTS_A_DISK.search(step["how"]):
+                    machine = step["machine"]
+                    machines.append(machine._replace(only=also(machine.only, step.get("only"))))
             off = self.off(guest)  # this counts for all of them, see wait_for_node
             number, before = guest["vmid"], guest["mine"]
             fits = guest["visible"] and not guest.get("template")
@@ -5814,7 +5845,9 @@ class Guests:
                 for mine in (after,) if before <= after or "then" in step else (after, before):
                     placed = {
                         name: words for name, words in brings.items()
-                        if mine is after or name == "VM.PowerMgmt"
+                        if mine is after or name in {
+                            "VM.PowerMgmt", "VM.Config.HWType", "VM.Config.Memory", "VM.Config.CPU",
+                        }
                     }
                     right = held(mine, "VM.Config.Disk")
                     if not right:
@@ -6039,14 +6072,28 @@ class Guests:
                     opened = self.open_copy(place, [*place.needs, *extra], new, node, "qemu", True)
                     if opened:
                         inside, more, condition = opened
+                        known = also(only, system, place.known, condition)
+                        machine = None
+                        if held(place.rights, "VM.Config.Disk"):
+                            source = [
+                                need if " on " in need else f"{need} on guest {guest['vmid']}"
+                                for need in rights
+                            ]
+                            copied = "a copy of " if how.startswith("start a copy") else ""
+                            name = f"{place.name} started from {copied}the disk of guest {guest['vmid']}"
+                            machine = Machine(
+                                name, "qemu", node, inside, [*source, *more], known,
+                                None, place.rights, new,
+                            )
                         inside = [f"{', '.join(inside)} on {place.name}"] if inside else []
                         found.append(
                             way(
                                 f"{how} {place.words} and open that",
                                 *[*rights, *more, *inside],
-                                only=also(only, system, place.known, condition),
+                                only=known,
                                 **({"reads": True} if disk.idle else {}),
                                 copy=True,  # the guest itself stays as it is, see machines
+                                **({"machine": machine} if machine else {}),
                             )
                         )
             # A system in a new guest can open one from which nothing starts, or that nobody knows.
@@ -6089,6 +6136,18 @@ class Guests:
                     step["needs"] = list(dict.fromkeys([*needed, *needs]))
                     if only or "only" in step:
                         step["only"] = also(only, step.get("only"))
+                    if step.get("machine"):
+                        machine = step["machine"]
+                        # The source acquires rights in the pool; the new destination does not.
+                        source_needs = [
+                            need if " on " in need else f"{need} on {name}" for need in needed
+                        ]
+                        source_brings = {f"{need} on {name}": there for need, there in brings.items()}
+                        machine_more = [source_brings.get(need, need) for need in machine.more]
+                        step["machine"] = machine._replace(
+                            more=list(dict.fromkeys([*source_needs, *machine_more])),
+                            only=also(machine.only, only),
+                        )
                     if itself:
                         step["after"] = after, brings
                     found.append(step)
@@ -6360,11 +6419,12 @@ class Guests:
                         for step in self.by_tools(more, guest["mine"])
                         if step not in ways and rank(step) < inner
                     ]
-        # Known gap: this only says so, see also not_followed.
+        # A creation-only disk privilege may still leave no reusable guest afterwards.
         starts = {
             guest["vmid"]
             for guest, ways, _ in entries
-            if any(step.get("copy") and STARTS_A_DISK.search(step["how"]) for step in ways)
+            if any(step.get("copy") and not step.get("machine")
+                   and STARTS_A_DISK.search(step["how"]) for step in ways)
         }
         for guest, ways, disks in entries:
             if starts - {guest["vmid"]} and not ways:
@@ -6559,30 +6619,13 @@ class Guests:
     def not_followed(self):
         """What could lead to full control as well, but is not worked out, in words."""
         # Known gap: this only says so, see by_folder for the guests that it works out.
-        steps = (step["how"] for _, ways in self.found for step in ways)
-        if any(map(STARTS_A_DISK.search, steps)):
+        steps = (step for _, ways in self.found for step in ways)
+        if any(STARTS_A_DISK.search(step["how"]) and not step.get("machine") for step in steps):
             if self.folder()[0]:
                 yield (
                     "it can start the disk of a guest, or a copy of it, as a new guest and offer "
                     "folders of the nodes to guests. Both together were not looked into"
                 )
-        numbers = []
-        for guest, ways in self.found if self.folder()[0] else ():
-            before = {name for name in FOLDER_SETTINGS if held(guest["mine"], name)}
-            for step in self.stones(ways + guest.get("spare", []), guest["mine"]):
-                after = step.get("after", [()])[0] if "then" not in step else ()
-                after = {name for name in FOLDER_SETTINGS if held(after, name)}
-                if after and guest["type"] == "qemu" and not (before <= after or after <= before):
-                    numbers.append(str(guest["vmid"]))
-                    break
-        if numbers:
-            some = ", ".join(numbers[:SHOWN])
-            some += f" and {len(numbers) - SHOWN} more" if len(numbers) > SHOWN else ""
-            yield (
-                "it can change some settings only before a move into a pool, and others only after "
-                "it. Whether both together let it share a folder of the node was not looked into "
-                f"for guest{'s' * (len(numbers) > 1)} {some}"
-            )
 
     def settings_for_folder(self, machine, guest, configs):
         """What to change so that this one starts with a folder: privileges, words, a condition."""
@@ -6608,7 +6651,14 @@ class Guests:
         elif newer is None:
             able["memory"].append((None, None, version.since(SHARES_WITHOUT_SIZE)))
         for changes in itertools.product(*(able[name] for name in wrong)):
-            rights = [held(machine.mine, f"VM.Config.{name}") for name, *_ in changes if name]
+            # Settings survive a pool move, but not a restore or rollback. Check each
+            # operation in a stage that actually has its right, without merging ACLs.
+            rights = [
+                held(machine.mine, f"VM.Config.{name}")
+                or held(machine.after or (), f"VM.Config.{name}")
+                or held(guest["mine"] if guest and not machine.changed else (), f"VM.Config.{name}")
+                for name, *_ in changes if name
+            ]
             words = " and ".join(setting for _, setting, _ in changes if setting)
             only = also(*(only for *_, only in changes))
             if all(rights):
