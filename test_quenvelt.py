@@ -1502,6 +1502,33 @@ class Guests(unittest.TestCase):
         drive = {"ide2": "disks:vm-100-cloudinit,media=cdrom"}
         self.assertNotIn("add", str(self.ways([*mine, "VM.PowerMgmt"], drive)))
 
+    def test_boot_from_a_cd_that_is_already_attached(self):
+        """Choosing an existing CD needs no right to replace its medium or upload another."""
+        mine = ["VM.PowerMgmt", "VM.Console"]
+        words = "start it from an attached CD and open its disk"
+        for version in ("8.4.21", "9.3.1"):
+            for drive in ("ide2", "sata0", "scsi1"):
+                with self.subTest(version=version, drive=drive):
+                    config = {"ostype": "win11", drive: "cds:iso/recovery.iso,media=cdrom"}
+                    found = self.ways(mine, config, version=version)
+                    self.assertEqual(how(found), [words])
+                    self.assertEqual(set(found[0]["needs"]), set(mine))
+                    self.assertIn("if it can boot a system from an attached CD", found[0]["only"])
+                    self.assertIn(quenvelt.ENCRYPTED, found[0]["only"])
+                    for missing in mine:
+                        self.assertEqual(self.ways([r for r in mine if r != missing], config,
+                                                   version=version), [])
+            for value in ("none,media=cdrom", "cdrom", "disks:vm-100-cloudinit,media=cdrom",
+                          "disks:vm-100-disk-0"):
+                with self.subTest(version=version, excluded=value):
+                    self.assertEqual(self.ways(mine, {"ostype": "win11", "ide2": value},
+                                               version=version), [])
+            config = {"ostype": "win11", "ide2": "cds:iso/recovery.iso,media=cdrom", "vga": "none"}
+            self.assertEqual(self.ways(mine, config, version=version), [])
+            found = self.ways([*mine, "VM.Config.HWType"], config, version=version)
+            self.assertEqual(how(found), ["delete its setting vga, " + words])
+            self.assertIn("VM.Config.HWType", found[0]["needs"])
+
     def test_a_missing_cloud_init_drive_on_windows(self):
         """Adding the drive uses the same rights; the guest still needs Cloudbase-Init."""
         mine = ["VM.Config.Cloudinit", "VM.Config.CDROM", "VM.PowerMgmt"]
@@ -5450,7 +5477,10 @@ class Guests(unittest.TestCase):
                 stores=[DISKS, BACKUPS, cds], guest={"status": status, "lock": lock},
                 new=["VM.Allocate", "VM.Console", "VM.PowerMgmt", *new],
                 **{"/nodes/one/storage/cds/content?iso": [{"volid": name} for name in images]})
-            return {step["how"]: (step.get("only"), step["needs"]) for step in found}
+            # Existing boot-menu and backup behavior remains covered here. The separate
+            # attached-CD method has its own missing-file and pending-media cases.
+            return {step["how"]: (step.get("only"), step["needs"]) for step in found
+                    if quenvelt.ATTACHED_CD not in step["how"]}
 
         self.assertEqual(look(images=[image]), {restart: (menu, ["VM.Console", "VM.PowerMgmt"])})
         # A reset does not read the image again, but a start does.
@@ -5496,6 +5526,49 @@ class Guests(unittest.TestCase):
                 copy = "back it up, restore it as a new guest and open that"
                 self.assertEqual({how: only for how, (only, _) in found.items()},
                                  {reset: menu, copy: f"{works} and {menu}"})
+
+    def test_booting_an_attached_cd_that_has_disappeared(self):
+        """A reset keeps the open medium; a fresh start must wait for the missing file."""
+        config = {"ostype": "win11", "ide2": "cds:iso/x.iso,media=cdrom"}
+        mine = ["VM.PowerMgmt", "VM.Console"]
+        for status in ("running", "stopped"):
+            for extra in ([], ["VM.Config.CDROM"]):
+                with self.subTest(status=status, extra=extra):
+                    found = self.ways([*mine, *extra], config, stores=[ISOS],
+                                      paths={"/storage/cds": [AUDIT]}, guest={"status": status})
+                    self.assertEqual(len(found), 1)
+                    text = "start it from an attached CD and open its disk"
+                    self.assertEqual(found[0]["how"],
+                                     ("reset it and " if status == "running" else "") + text)
+                    self.assertEqual("if node one has cds:iso/x.iso" in found[0]["only"],
+                                     status == "stopped")
+                    self.assertNotIn("take out its CD", found[0]["how"])
+
+    def test_a_copy_cannot_remove_the_cd_that_it_needs(self):
+        """The way into the copy must still exist after taking out a missing medium."""
+        image = "cds:iso/recovery.iso"
+        config = {"ostype": "win11", "scsi0": "disks:vm-100-disk-0",
+                  "ide2": image + ",media=cdrom"}
+        target = ["VM.Allocate", "VM.Console", "VM.PowerMgmt", "VM.Config.CDROM"]
+        for version in ("8.4.21", "9.3.1"):
+            for restored in (False, True):
+                for present in (False, True):
+                    with self.subTest(version=version, restored=restored, present=present):
+                        paths = {"/storage/cds": [AUDIT]}
+                        answers = {"/nodes/one/storage/cds/content?iso":
+                                   [{"volid": image}] if present else []}
+                        if restored:
+                            paths["/storage/bk"] = [AUDIT, "Datastore.Allocate"]
+                            answers.update({
+                                "/nodes/one/storage/bk/content?backup": [backup(100, 1)],
+                                SAVED: "\n".join(
+                                    f"{key}: {value}" for key, value in config.items()),
+                            })
+                        found = self.copy([] if restored else ["VM.Clone"], config, "qemu",
+                                          new=target, stores=[DISKS, BACKUPS, ISOS], paths=paths,
+                                          version=version, guest={"status": "stopped"}, **answers)
+                        self.assertEqual(bool(found), present, found)
+                        self.assertFalse(any("take out its CD" in s["how"] for s in found))
 
     def test_a_restore_deletes_the_old_disks_of_a_container(self):
         """Older versions stop if they cannot, and the container is gone then."""
@@ -7369,6 +7442,40 @@ class Waiting(unittest.TestCase):
         found = self.ways(["VM.Console", "VM.Config.CPU"], {"cmode": "shell"}, {"cmode": "tty"},
                           "lxc", status="stopped")
         self.assertEqual(found, [])
+
+    def test_attached_cd_with_a_pending_ejection(self):
+        """Reset can retain the open CD, but cannot apply a new screen at the same time."""
+        rights = ["VM.Console", "VM.PowerMgmt"]
+        current = {"ostype": "win11", "ide2": "cds:iso/recovery.iso,media=cdrom"}
+        pending = {"ide2": "none,media=cdrom"}
+        found = self.ways(rights, current, pending)
+        self.assertEqual(how(found), [
+            "reset it and start it from an attached CD and open its disk"])
+        self.assertEqual(self.ways(rights, current, pending, status="stopped"), [])
+        self.assertEqual(self.ways([*rights, "VM.Config.HWType"],
+                                   {**current, "vga": "none"}, pending), [])
+        found = self.ways(rights, current, pending, status="unknown", more={
+            "/nodes/one/qemu/100/status/current": quenvelt.Refused(403, "hidden")})
+        self.assertEqual(how(found), [
+            "reset it and start it from an attached CD and open its disk"])
+        self.assertIn("if it runs now", found[0]["only"])
+
+    def test_a_pending_cd_needs_its_file_but_reset_keeps_the_current_one(self):
+        rights = ["VM.Console", "VM.PowerMgmt"]
+        image = "cds:iso/recovery.iso,media=cdrom"
+        current = {"ostype": "win11", "ide2": "none,media=cdrom"}
+        for status in ("running", "stopped"):
+            found = self.ways(rights, current, {"ide2": image}, status=status,
+                              stores=[ISOS], paths={"/storage/cds": [AUDIT]})
+            self.assertEqual(len(found), 1)
+            self.assertIn("if node one has cds:iso/recovery.iso", found[0]["only"])
+            self.assertNotIn("reset", found[0]["how"])
+            self.assertNotIn("boot", found[0])  # internal settings stay out of the public result
+        found = self.ways(rights, {**current, "ide2": image, "cores": 1}, {"cores": 2},
+                          stores=[ISOS], paths={"/storage/cds": [AUDIT]})
+        reset = next(s for s in found if s["how"].startswith("reset it and "))
+        self.assertNotIn("if node one has cds:iso/recovery.iso", reset["only"])
+        self.assertNotIn("boot", reset)
 
     def test_pending_os_type_keeps_distinct_software_conditions(self):
         """Neither Cloudbase-Init nor cloud-init can stand in for the other."""

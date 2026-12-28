@@ -26,14 +26,16 @@ one for containers. If a row names both, only the one for this kind of guest cou
 | run commands on the node with the monitor of a virtual machine | `Sys.Modify` on `/` and `VM.Monitor`, only on Proxmox VE 8. This can also be a new virtual machine, with `VM.Allocate`, or one that the account first moves into a pool where it has `VM.Monitor` |
 | share a folder of the node, such as `/etc`, with a virtual machine | `Mapping.Modify` and `Mapping.Use` on `/mapping/dir` or on one folder mapping in it, `VM.Config.Disk`, and a way into the virtual machine, which can be a new one or a clone. Since Proxmox VE 8.4 |
 
-A new virtual machine started from another guest's disk, or a copy of that disk, can also
-open other disks and share a folder of its node. The answer names this new guest separately
-from the original. Its settings and privileges, including the memory settings needed on
-older versions, belong to the new guest.
+The account can also create a virtual machine from another guest's disk, or a copy of that disk.
+If it can get into this new guest and change its disks, it can use it to open other disks.
+With the folder mapping rights above, it can also share a folder of the node with this new guest.
+The answer names the new guest separately. It checks the rights and memory settings that this
+new guest needs.
 
-Settings can be prepared before a move into a pool and completed with rights in the new pool.
-A restore or snapshot rollback replaces those settings. The account then needs the rights
-to attach the folder and fix its settings after the restore or rollback.
+Before moving a guest into a pool, the account may be able to prepare its folder and memory
+settings with its current rights. After the move, the new pool may give it the remaining rights.
+A restore or snapshot rollback replaces the guest's settings. In those cases, the account needs
+the rights to set up the shared folder again after the restore or rollback.
 
 An account needs `Sys.Audit` on `/access` to see what groups and other users may do. Without it,
 the answer has the names of the groups and users that it can take over, or `some that it may not
@@ -46,7 +48,7 @@ list`, and you have to look up what they may do.
 | give itself every right on the guest | `Permissions.Modify` on it or on `/vms` |
 | run commands, set a password, write or read files with the guest agent | `VM.GuestAgent.Unrestricted` for all of it, `VM.GuestAgent.FileWrite` or `VM.GuestAgent.FileRead` for files. On Proxmox VE 8, `VM.Monitor` for all of it. With `VM.GuestAgent.Audit`, `VM.GuestAgent.Unrestricted` or, on Proxmox VE 8, `VM.Monitor`, `quenvelt` asks the agent which commands it allows. Without one of these, the way has a condition. If you connect to a node with one version and the guest is on a node with the other, it takes the privileges of both |
 | set a new password or SSH key with cloud-init | `VM.Config.Cloudinit`, and `VM.Config.CDROM` if there is no cloud-init drive. Before qemu-server 9.2.11, `VM.Config.Network` is enough if there is one. It only works if cloud-init is installed in the guest, or Cloudbase-Init in Windows |
-| start a virtual machine from another CD, or from a CD or disk image that the account uploads | `VM.Config.CDROM` or `VM.Config.Disk`, and a right on a storage with images |
+| start a virtual machine from a CD already attached to it, another CD, or a CD or disk image that the account uploads | an attached CD: `VM.Console` and `VM.PowerMgmt`. Another medium: `VM.Config.CDROM` or `VM.Config.Disk`, and a right on a storage with images |
 | get a root shell from the boot menu of a virtual machine | `VM.Console`, and `VM.PowerMgmt` to restart or reset it, unless Ctrl+Alt+Del restarts it |
 | turn the console of a container into a root shell | `VM.Console` and `VM.Config.Options`. If it is one already, `VM.Console` is enough |
 | give a container another start command | `VM.Config.Options`, since pve-container 6.0.15 |
@@ -66,6 +68,11 @@ list`, and you have to look up what they may do.
 A missing cloud-init drive can be added to a Windows guest too, with
 `VM.Config.Cloudinit` and `VM.Config.CDROM`. The result remains conditional on
 Cloudbase-Init being installed in that guest; the drive alone does not establish this.
+
+An attached CD does not require permission to replace its medium or use another image from a
+storage. Its system must be bootable and the firmware must allow choosing it. The report keeps
+that condition. A reset keeps the current medium when a change is waiting to eject it; a restart
+applies the change. Removing a missing CD cannot make the method through that same CD work.
 
 ### Starts
 
@@ -100,10 +107,11 @@ clone. If the package version cannot be read, the report states the version it n
   prints a note, or a condition such as `if it knows the name of a backup`.
 - Since qemu-server 9.2.25, old backups of virtual machines in the tar format cannot be restored.
 
-A restored container template needs a second free guest number for its runnable clone.
-The account needs `VM.Clone` on the restored template, and allocation and the rights to start
-and open the clone at its final destination. The two destinations need not grant the same
-privileges. Settings needed during the restore cannot borrow privileges from the final clone.
+The account can restore a container template, then clone it and start the clone. This needs one
+free guest number for the restored template and a second for the clone. It needs `VM.Allocate` to restore
+the template and `VM.Clone` on that template to make the clone. At the second number, it needs
+`VM.Allocate` and the rights to start and open the clone. If it must change settings while it
+restores the template, it needs those rights then. Rights on the final clone alone are not enough.
 
 ### What it reads
 
