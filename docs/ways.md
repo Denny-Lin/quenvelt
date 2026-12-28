@@ -58,7 +58,7 @@ list`, and you have to look up what they may do.
 | copy it and open the copy: clone, also to another node, snapshot, backup, or a backup job of the cluster | one to make the copy and one to place it, see [Copies](#copies) |
 | attach its disk to another guest and open it there, or copy it into that one. This can also be a new guest or a clone | `VM.Config.Disk` on the guest that gets the disk, and one of these: `Datastore.Allocate` on the storage; `VM.Config.Disk` on the guest that the disk belongs to and `Datastore.Audit` on the storage; for a copy, `VM.Clone` on the guest that the disk belongs to. If the name of the disk has the number of the guest that gets it, `VM.Config.Disk` on that guest is enough |
 | move it into a pool where the account may do more, or restore it over itself into such a pool | To move it: `VM.Allocate` on the guest and `Pool.Allocate` on the new pool, and also on the pool where it is now. To restore it: `VM.Backup` or `VM.Allocate` on the guest or, before qemu-server 9.2.13 and pve-container 6.1.15, `VM.Allocate` on the pool. A restore takes `Pool.Allocate` only if the account makes the pool first |
-| remove an entry in the permissions, if the account has more rights without it | `VM.Allocate` on the guest, or `Pool.Allocate` on a pool, `Datastore.Allocate` on a storage, or `SDN.Allocate` on a network since libpve-access-control 9.2.3 |
+| remove an entry in the permissions, if the account has more rights without it | the privileges in the role of this entry, which cannot be `NoAccess`, and `VM.Allocate` on the guest, or `Pool.Allocate` on a pool, `Datastore.Allocate` on a storage, or `SDN.Allocate` on a network since libpve-access-control 9.2.3 |
 | migrate it to a Proxmox VE that you control | `VM.Migrate`. Since qemu-server 9.2.13 and pve-container 6.1.15, also `VM.Audit` and `VM.Config.Disk`, and `VM.Config.Cloudinit` for a virtual machine that has a password for cloud-init or the setting `cicustom` |
 | turn a template back into a guest | `VM.Config.Options`. For virtual machines since qemu-server 9.2.25, `VM.Allocate` and any `VM.Config.*` instead. In most storages the disks of a template are read-only, and it also has to move them, with `VM.Config.Disk` and space in a storage |
 | read the memory of a virtual machine, or reset it and type into its boot menu | `Sys.Audit` or `Sys.Modify` on it, and `Sys.Modify` on `/`, on Proxmox VE 9 |
@@ -68,7 +68,7 @@ list`, and you have to look up what they may do.
 - Before qemu-server 9.1.10 and pve-container 6.1.12, an account that goes back to a snapshot or
   restores a guest over itself can have the guest started in the same step, without `VM.PowerMgmt`.
   A restore only works while the guest is stopped.
-- From these versions on, every start in the same step needs `VM.PowerMgmt`. There is one exception:
+- From these versions on, a start in the same step needs `VM.PowerMgmt`. The main exception:
   since qemu-server 9.2.16 and pve-container 6.1.21, going back to a snapshot does not need it if
   the guest is running, so this restarts the guest.
 - If a snapshot has the memory of a virtual machine, the machine goes on from that moment and does
@@ -110,8 +110,8 @@ missing. If you have nodes with Proxmox VE 8 and with 9, run it once on each kin
 ### Only reading
 
 Guests that the account can only read from are in a list of their own and do not count as taken
-over. Examples are an agent that only gives out files, a disk that another guest is using, or one
-that a deleted guest left behind. Mount a disk that is in use read-only, because two systems that
+over. Examples are an agent that only gives out files, a disk that its own guest is still using, or
+one that a deleted guest left behind. If a disk is in use, mount it read-only. Two systems that
 write to one disk destroy the data on it.
 
 ## Backups
@@ -159,14 +159,14 @@ there.
 - Known vulnerabilities in old versions of Proxmox VE. It only looks at permissions and settings.
 - What follows from most of the rights under `What else it can do`, from network boot, and from USB
   and PCI devices of the node. It only says if a guest cannot start while another one uses its PCI
-  device, or if a node may not have a device that the guest needs.
+  device, or if a node perhaps does not have a device that the guest needs.
 - What it cannot see. Without `Pool.Audit`, an account does not see every pool. Without `Sys.Audit`
-  on `/access`, it does not see who has which permission. It also may not see every `NoAccess`, the
-  role that takes rights away. After a change of groups or roles, it may see more guests and
-  storages than now. The answer has a condition or a note where this matters.
-- Whether a name such as `vmbr0` is an ordinary bridge, or a network in a zone that the account may
-  not list. `quenvelt` usually takes it for the bridge if the node lists one. Otherwise, the way has
-  a condition.
+  on `/access`, it does not see who has which permission. Perhaps it does not see every `NoAccess`,
+  the role that takes rights away. After a change of groups or roles, perhaps it sees more guests
+  and storages than now. The answer has a condition or a note where this matters.
+- Whether a name such as `vmbr0` is an ordinary bridge, or a network in a zone that the account
+  cannot list. `quenvelt` usually takes it for the bridge if the node lists one. Otherwise, the way
+  has a condition.
 - Whether you can get into the boot menu when a backup restarts the guest. `quenvelt` assumes that
   you cannot. The only exception is a virtual machine without a screen, if the account can add one
   that the restart puts into effect.

@@ -133,6 +133,7 @@ COPIES = {"VM.Allocate", "VM.Backup", "VM.Clone", "VM.Migrate"}
 LATER = "after its next restart"
 TAKE_OUT = "take out its CD"
 WORKS = "once storage {} works on node {}"
+FOR_DISKS = "once storage {} is for disks of virtual machines again"
 GIVES_ITSELF = "give itself every right on it"
 SEVERAL = re.compile(" and (?=(?:if|once|after|with) )")  # between two conditions
 RESTORE = "restore its backup"
@@ -506,6 +507,8 @@ class Api:
         """Log in and return the name of the account as the server writes it."""
         if token_of(user):
             secret = secret.strip()
+            if not secret:
+                raise Failure("the secret of the token is empty")
             if not re.fullmatch("[!-~]+", secret):
                 raise Failure("the secret has a letter that no secret of a token has")
             for code in ("utf-8", "latin-1"):
@@ -530,7 +533,7 @@ class Api:
                     {
                         "username": user,
                         "tfa-challenge": data["ticket"],
-                        "password": "totp:" + ask_code(),
+                        "password": "totp:" + "".join(ask_code().split()),
                     },
                 )
         except Refused as error:
@@ -3584,7 +3587,8 @@ class Guests:
                 continue
             asks, bridge = version.has(NETWORKS_NEED_MORE), BRIDGE.format(name, "is a bridge")
             places = self.sites.get(name, [{self.zones.get(name, "localnetwork"): None}])
-            for place in places[:1] if asks is False else places:
+            waits = name in self.waiting  # once it is applied, only the new zone counts
+            for place in places[:1] if asks is False or waits else places:
                 found = [
                     (zone, *self.in_zone(zone, name, tag, trunks, version))
                     for zone in place if zone
@@ -3611,7 +3615,7 @@ class Guests:
                 if node in self.bridges.get(name, ()):
                     # Without that list, this could still be a network of a zone of other nodes.
                     unsure = [known for known in unsure if known != bridge]
-            if name in self.waiting and (asks is False or not found):
+            if waits:
                 unsure.append(APPLIED.format(name))
         return list(dict.fromkeys(needs)), also(*dict.fromkeys(unsure))
 
@@ -3697,10 +3701,11 @@ class Guests:
         names = {name for name, *_ in networks(config) if name} - guest.get("networks", set())
         names = sorted(names - self.here.get(node, set()))
         files = [file for some in self.absent(guest, config, node) for file in some]
-        off = self.broken(files, node)
+        off = self.broken([*files, *map(volume_in, of_disks(guest["type"], config))], node)
         names += [file for file in files if file.partition(":")[0] not in off]
         still = f"if node {node} still has {' and '.join(names)}" if names else None
-        return also(still, *(WORKS.format(name, node) for name in off)) or None
+        lost = self.without_devices(guest, config)
+        return also(still, *(WORKS.format(name, node) for name in off), lost) or None
 
     def other_network(self, kind, node):
         """What it takes to put a copy on another network than the original, and a condition."""
@@ -3761,7 +3766,8 @@ class Guests:
         checks = [*(entry.get("checks") or []), *(entry.get("errors") or [])]
         if any(check.get("severity") == "error" for check in checks):
             return False
-        return any(f"node={node}" in str(part).split(",") for part in entry.get("map") or [])
+        there = [f"node={node}" in str(part).split(",") for part in entry.get("map") or []]
+        return any(there) and (kind == "pci" or sum(there) == 1)  # no start with two of the others
 
     def devices(self, config, node, runs=False):
         """What it takes to copy the devices of the node that a guest uses, or None.
@@ -4260,9 +4266,23 @@ class Guests:
                 step["only"] = also(step.get("only"), off)
 
     def broken(self, volumes, node):
-        """The storages of these volumes that are disabled or do not work on a node."""
-        names = sorted({(volume or "").partition(":")[0] for volume in volumes})
-        return [name for name in names if node in self.storages.get(name, {}).get("off", ())]
+        """The storages of these volumes that are gone, disabled or do not work on a node."""
+        names = sorted({volume.partition(":")[0] for volume in volumes if volume})
+        off = {name: self.storages.get(name, {}).get("off", ()) for name in names}
+        return [name for name in names if node in off[name] or self.removed(name)]
+
+    def removed(self, name):
+        """Did somebody remove this storage? The server lists every one that it may see."""
+        if name in self.storages:
+            return False
+        mine = (self.rights.now or self.rights).on("/storage", name)
+        if not mine & {"Datastore.Audit", "Datastore.AllocateSpace"}:
+            return False
+        for node in self.nodes.names:
+            with contextlib.suppress(Refused, NoAnswer):
+                self.nodes.get(node, "/storage")
+                return True
+        return False
 
     def without_disks(self, guest, config, unused=False):
         """The condition if a storage with a disk of the guest does not work on its node."""
@@ -4280,9 +4300,32 @@ class Guests:
         return self.without_disks(guest, config, True)
 
     def without_files(self, guest, config):
-        """The condition if a guest cannot start now, as its node does not have all files."""
+        """The condition if a guest cannot start now, as its node does not have all files or
+        devices, or as a storage is not for its disks.
+        """
         seen = guest["visible"] and config is not None and guest.get("status") != "deleted"
-        return self.lacks_files(guest, config, guest["node"]) if seen else None
+        if not seen:
+            return None
+        files = self.lacks_files(guest, config, guest["node"])
+        return also(files, self.without_devices(guest, config)) or None
+
+    def without_devices(self, guest, config):
+        """The condition for a start of a virtual machine whose node does not have the devices in
+        its settings any more, or that has a disk where none can be now.
+        """
+        if guest["type"] != "qemu":
+            return None
+        disks, lost = filter(None, map(volume_in, of_disks("qemu", config))), []
+        wrong = {name.partition(":")[0] for name in disks if not self.is_for("qemu", name)}
+        for name, value in sorted(config.items()):
+            kind = re.fullmatch(r"(usb|hostpci|virtiofs)\d+", name)
+            if kind and kind[1] == "virtiofs":
+                device = "dir", parts_of(value, "dirid").get("dirid")
+            elif kind:
+                device = kind[1].replace("host", ""), parts_of(value, "host").get("mapping")
+            if kind and device[1] and self.mapped(*device, guest["node"]) is False:
+                lost.append(f"once node {guest['node']} has the device {device[1]} again")
+        return also(*map(FOR_DISKS.format, sorted(wrong)), *lost) or None
 
     def without_cd(self, guest, config, mine):
         """The right to take out a CD that keeps the guest from a start, and the condition after
@@ -4292,7 +4335,8 @@ class Guests:
             return None, None  # this lock keeps it from a change, but not from a start
         *cds, others = self.absent(guest, config, guest["node"])
         right = held(mine, "VM.Config.CDROM") if any(cds) else None
-        return right, self.has_files(others, guest["node"])
+        others = self.has_files(others, guest["node"])
+        return right, also(others, self.without_devices(guest, config)) or None
 
     def wait_for_disks(self, guest, config, mine, ways):
         """Add these conditions to the ways that read the disks or start the guest."""
@@ -4345,9 +4389,11 @@ class Guests:
             storage = self.storages.get(volume.partition(":")[0], {"nodes": (), "off": ()})
             shared, works = storage.get("shared"), node in storage["nodes"]
             listed = storage.get("images", {}).get(None if shared else node)
+            if ":iso/" in volume and "iso" not in storage.get("content", {"iso"}):
+                return False
             if works and listed is not None and ":iso/" in volume:
                 return volume in listed
-            here = node == guest.get("node") and node not in storage["off"]
+            here = node == guest.get("node") and not self.broken([volume], node)
             return True if volume in used and (here or shared and works) else None
 
         found = {volume: there(volume) for volume in images}
@@ -5693,6 +5739,8 @@ class Guests:
         name = disk.volume.partition(":")[0]
         storage, path = self.storages.get(name), f"/storage/{name}"
         itself = to is not None and to == owner_of(disk.volume)
+        if self.removed(name):
+            return None, set(), None
         if storage is None:  # the server does not list it, but the guest has it on its node
             whole = held(self.rights.ask(path), "Datastore.Allocate", path)
             known = self.rights.unsure(path, f"storage {name}")
@@ -5993,6 +6041,7 @@ class Guests:
                 # No entry is for this path.
                 clone, on = self.rights.below("/vms"), f" on /vms/{owner_in_volume(disk.volume)}"
             clone = held(clone, "VM.Clone")
+            clone = None if self.broken([disk.volume], disk.node) else clone
             if clone and disk.kind == "qemu" and self.takes("qemu", disk):
                 clone += on
                 where = nodes if left or not source["visible"] else nodes & {source["node"]}
@@ -6964,6 +7013,8 @@ def deletes(rights, mine, name, storage, seen):
         yield way("delete those without a guest number in their name", whole, only=denied), orphans
     if pruned:
         how = "prune, which leaves the newest backup of every guest"
+        if any(stays[group_of(item)].get("protected") for item in pruned):
+            how = f"remove the protection of the newest backups and {how}"  # it keeps one more
         yield way(how, whole, only=denied), pruned
 
 
