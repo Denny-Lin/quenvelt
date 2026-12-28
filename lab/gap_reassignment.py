@@ -1,7 +1,7 @@
 """Callable lab additions, deliberately not auto-run or imported into lab/check.py.
 
 Pass the lab/check.py namespace as `lab`, its root Client as `root`, and dedicated Linux
-fixture seeds. Seeds are read and cloned only; a new stopped LXC seed is created by the storage wrapper.
+fixture seeds. Seeds are read and cloned only; the storage wrapper creates a new stopped LXC seed.
 Existing seeds are never stopped, changed or deleted.
 The caller schedules this after integration. All evidence records begin pending, not passed.
 """
@@ -10,6 +10,7 @@ import json
 import re
 import secrets
 import shlex
+import textwrap
 import time
 import urllib.parse
 
@@ -25,10 +26,81 @@ def guest_tools_preflight(*tools, device=None):
             "dev=" + shlex.quote(device) + "\n"
             "if ! test -b \"$dev\"; then\n"
             "  printf 'fixture prerequisite missing: unique data block device %s\\n' \"$dev\" >&2\n"
-            "  printf '%s\\n' 'This image may not create /dev/disk/by-id links; no other disk was selected.' >&2\n"
+            "  printf '%s\\n' 'This image may not create /dev/disk/by-id links; "
+            "no other disk was selected.' >&2\n"
             "  ls -l /dev/disk/by-id /sys/class/block >&2 2>/dev/null || true\n"
             "  exit 78\nfi\n")
     return script
+
+
+def fixture_description_matches(description, label):
+    """PVE serializes a one-line description as a comment and reads back one extra LF."""
+    return description in (label, label + "\n")
+
+
+def guest_fixture_disk(serial, *, sysfs="/sys/class/block", devices="/dev", attempts=30):
+    """Select the new 1 GiB scsi30 disk on our explicitly configured virtio-scsi fixture.
+
+    PVE uses channel=0, scsi-id=0, lun=30 for this slot. The host number and Linux disk
+    name are assigned by the guest. Reject ambiguous addresses, partitions, other device
+    types and sizes. No udev link is needed; an available serial must also match.
+    """
+    if not re.fullmatch(r"[A-Za-z0-9]+", serial) or not 1 <= attempts <= 30:
+        raise ValueError("invalid fixture disk identity or retry count")
+    header = (guest_tools_preflight("sleep")
+              + f"fixture_sysfs={shlex.quote(sysfs)}\n"
+              + f"fixture_devices={shlex.quote(devices)}\n"
+              + f"fixture_serial={shlex.quote(serial)}\n"
+              + f"fixture_attempts={attempts}\n")
+    return header + textwrap.dedent(r'''
+        fixture_disk_error() {
+            printf 'fixture prerequisite missing: scsi30 data disk: %s\n' "$*" >&2
+            exit 78
+        }
+        fixture_try=0
+        while :; do
+            fixture_count=0
+            fixture_entry=
+            for entry in "$fixture_sysfs"/*; do
+                test -e "$entry/partition" && continue
+                address=$(cd -P "$entry/device" 2>/dev/null && pwd -P) || continue
+                address=${address##*/}
+                case "$address" in *:0:0:30) ;; *) continue ;; esac
+                host=${address%:0:0:30}
+                case "$host" in ''|*[!0-9]*) continue ;; esac
+                fixture_count=$((fixture_count + 1))
+                fixture_entry=$entry
+            done
+            test "$fixture_count" -le 1 || fixture_disk_error 'ambiguous SCSI address'
+            if test "$fixture_count" -eq 1; then
+                entry=$fixture_entry
+                name=${entry##*/}
+                dev=$fixture_devices/$name
+                vendor= model= kind= sectors=
+                read -r vendor < "$entry/device/vendor" || fixture_disk_error 'missing vendor'
+                read -r model < "$entry/device/model" || fixture_disk_error 'missing model'
+                read -r kind < "$entry/device/type" || fixture_disk_error 'missing device type'
+                read -r sectors < "$entry/size" || fixture_disk_error 'missing sector count'
+                test "$vendor" = QEMU || fixture_disk_error "unexpected vendor: $vendor"
+                test "$model" = 'QEMU HARDDISK' || fixture_disk_error "unexpected model: $model"
+                test "$kind" = 0 || fixture_disk_error "not a direct-access disk: type $kind"
+                test "$sectors" = 2097152 ||
+                    fixture_disk_error "not the fresh 1 GiB disk: $sectors sectors"
+                if test -e "$entry/device/serial"; then
+                    actual_serial=
+                    read -r actual_serial < "$entry/device/serial" ||
+                        fixture_disk_error 'unreadable serial'
+                    test "$actual_serial" = "$fixture_serial" ||
+                        fixture_disk_error 'serial does not match the fixture'
+                fi
+                test -b "$dev" && break
+            fi
+            fixture_try=$((fixture_try + 1))
+            test "$fixture_try" -lt "$fixture_attempts" ||
+                fixture_disk_error 'no unique block device at channel 0, target 0, LUN 30'
+            sleep 1
+        done
+    ''')
 
 
 def disk_reassignment_gap_cases(lab, root, *, qemu_seed, lxc_seed, node_name="pve",
@@ -68,7 +140,8 @@ def disk_reassignment_gap_cases(lab, root, *, qemu_seed, lxc_seed, node_name="pv
         if not isinstance(upid, str) or not upid.startswith("UPID:"):
             raise AssertionError(("unexpected task identifier", method, path, upid))
         task_node = upid.split(":")[1]
-        status_path = f"/nodes/{urllib.parse.quote(task_node, safe='')}/tasks/{urllib.parse.quote(upid, safe='')}/status"
+        status_path = (f"/nodes/{urllib.parse.quote(task_node, safe='')}/tasks/"
+                       f"{urllib.parse.quote(upid, safe='')}/status")
         end = time.monotonic() + 900
         while time.monotonic() < end:
             status = call(client, "GET", status_path)
@@ -151,7 +224,8 @@ def disk_reassignment_gap_cases(lab, root, *, qemu_seed, lxc_seed, node_name="pv
         assert_unused(number)
     seed_status = call(root, "GET", f"/nodes/{node_name}/lxc/{lxc_seed}/status/current")
     if seed_status.get("status") != "stopped":
-        raise AssertionError("read-only LXC seed must be stopped; use the storage wrapper's new seed")
+        raise AssertionError(
+            "read-only LXC seed must be stopped; use the storage wrapper's new seed")
     remote_lxc = (remote_seeds or {}).get("lxc")
     if remote_lxc:
         at, number = remote_lxc["node"], int(remote_lxc["seed"])
@@ -179,21 +253,24 @@ def disk_reassignment_gap_cases(lab, root, *, qemu_seed, lxc_seed, node_name="pv
             source, target = first_id + index, first_id + index + 1
             source_base = clone(kind, seed, source, storage)
             target_base = clone(kind, seed, target, storage)
-            source_slot, target_slot = ("scsi30", "scsi30") if kind == "qemu" else ("mp255", "mp255")
+            source_slot, target_slot = (("scsi30", "scsi30") if kind == "qemu"
+                                        else ("mp255", "mp255"))
             check(kind + " fixture slots unused", source_slot not in config(kind, source)
-                  and target_slot not in config(kind, target) and "unused255" not in config(kind, target))
+                  and target_slot not in config(kind, target)
+                  and "unused255" not in config(kind, target))
             marker = secrets.token_hex(32)
             digest = hashlib.sha256(marker.encode()).hexdigest()
             serial = "data" + nonce
             if kind == "qemu":
-                call(root, "PUT", source_base + "/config", agent=1,
+                call(root, "PUT", source_base + "/config", agent=1, scsihw="virtio-scsi-pci",
                      **{source_slot: f"{storage}:1,format=qcow2,serial={serial}"})
-                call(root, "PUT", target_base + "/config", agent=1, hotplug="disk")
+                call(root, "PUT", target_base + "/config", agent=1, hotplug="disk",
+                     scsihw="virtio-scsi-pci")
                 task(root, "POST", source_base + "/status/start")
                 agent_ready(source_base)
-                device = "/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_" + serial
-                # Only the fresh, uniquely-serialized data disk of this new clone is formatted.
-                setup = (guest_tools_preflight("blkid", "mkfs.ext4", "mount", "umount", device=device) +
+                # Only this clone's newly allocated scsi30 disk may be formatted.
+                setup = (guest_tools_preflight("blkid", "mkfs.ext4", "mount", "umount",
+                                               "mkdir", "sync") + guest_fixture_disk(serial) +
                          "test -z \"$(blkid -s TYPE -o value \"$dev\" || true)\"\n" +
                          "mkfs.ext4 -q \"$dev\"\nmkdir -p /reassign-data\n" +
                          "mount \"$dev\" /reassign-data\n" +
@@ -207,7 +284,8 @@ def disk_reassignment_gap_cases(lab, root, *, qemu_seed, lxc_seed, node_name="pv
                 helper_privileges = ["VM.Audit", "VM.Config.Disk",
                                      "VM.GuestAgent.Unrestricted" if lab.NINE else "VM.Monitor"]
             else:
-                call(root, "PUT", source_base + "/config", **{source_slot: f"{storage}:1,mp=/reassign-data"})
+                call(root, "PUT", source_base + "/config",
+                     **{source_slot: f"{storage}:1,mp=/reassign-data"})
                 call(root, "PUT", target_base + "/config", cmode="shell")
                 task(root, "POST", source_base + "/status/start")
                 write = f"printf %s {shlex.quote(marker)} > /reassign-data/marker; sync"
@@ -226,34 +304,42 @@ def disk_reassignment_gap_cases(lab, root, *, qemu_seed, lxc_seed, node_name="pv
             original_volume = before[source_slot].split(",", 1)[0]
             endpoint = source_base + ("/move_disk" if kind == "qemu" else "/move_volume")
             move = {"target_vmid": target, "disk" if kind == "qemu" else "volume": source_slot,
-                    "target_disk" if kind == "qemu" else "target_volume": target_slot if kind == "qemu" else "unused255"}
+                    "target_disk" if kind == "qemu" else "target_volume":
+                        target_slot if kind == "qemu" else "unused255"}
             storage_rights = call(actor, "GET", "/access/permissions", path=f"/storage/{storage}")
             granted = set(storage_rights.get(f"/storage/{storage}", {}))
             check(kind + " exact storage rights", "Datastore.AllocateSpace" in granted
-                  and not granted & {"Datastore.Audit", "Datastore.Allocate"}, rights=sorted(granted))
+                  and not granted & {"Datastore.Audit", "Datastore.Allocate"},
+                  rights=sorted(granted))
             for number in (source, target):
                 effective = call(actor, "GET", "/access/permissions", path=f"/vms/{number}")
-                check(kind + " no clone privilege", "VM.Clone" not in effective.get(f"/vms/{number}", {}))
+                check(kind + " no clone privilege",
+                      "VM.Clone" not in effective.get(f"/vms/{number}", {}))
             report = lab.look(username, password)
             reported = [w for g in report["guests"] if g["id"] == source for w in g["ways"]
                         if "reassign its disk" in w["how"]]
-            check(kind + " scanner file-access claim", bool(reported) and all(w.get("reads") for w in reported))
+            check(kind + " scanner file-access claim",
+                  bool(reported) and all(w.get("reads") for w in reported))
             for which, weakened, restore in (
                 ("Source", ["VM.Audit"], ["VM.Audit", "VM.Config.Disk"]),
-                ("Helper", [p for p in helper_privileges if p != "VM.Config.Disk"], helper_privileges),
+                ("Helper", [p for p in helper_privileges if p != "VM.Config.Disk"],
+                 helper_privileges),
                 ("Space", [], ["Datastore.AllocateSpace"]),
             ):
                 set_role(which, weakened)
                 denied_status, denied = actor("POST", endpoint, **move)
                 check(kind + " missing " + which + " permission refused", denied_status == 403,
                       status=denied_status, response=denied)
-                check(kind + " denied move kept source", config(kind, source).get(source_slot) == before[source_slot])
+                check(kind + " denied move kept source",
+                      config(kind, source).get(source_slot) == before[source_slot])
                 set_role(which, restore)
             snapshot = "reassign" + nonce
             task(root, "POST", source_base + "/snapshot", snapname=snapshot)
             denied = actor.task("POST", endpoint, **move)
-            check(kind + " snapshot reference blocks move", denied != "OK" and "snapshot" in denied.lower(), response=denied)
-            check(kind + " snapshot refusal kept source", config(kind, source).get(source_slot) == before[source_slot])
+            check(kind + " snapshot reference blocks move",
+                  denied != "OK" and "snapshot" in denied.lower(), response=denied)
+            check(kind + " snapshot refusal kept source",
+                  config(kind, source).get(source_slot) == before[source_slot])
             task(root, "DELETE", source_base + "/snapshot/" + snapshot)
             if (remote_seeds or {}).get(kind):
                 remote = remote_seeds[kind]
@@ -263,33 +349,40 @@ def disk_reassignment_gap_cases(lab, root, *, qemu_seed, lxc_seed, node_name="pv
                 clone(kind, int(remote["seed"]), remote_id, remote["storage"], remote["node"])
                 grant(f"/vms/{remote_id}", "Source")
                 denied = actor.task("POST", endpoint, **{**move, "target_vmid": remote_id})
-                check(kind + " different-node refusal", denied != "OK" and "same node" in denied.lower(), response=denied)
-                check(kind + " node refusal kept source", config(kind, source).get(source_slot) == before[source_slot])
+                check(kind + " different-node refusal",
+                      denied != "OK" and "same node" in denied.lower(), response=denied)
+                check(kind + " node refusal kept source",
+                      config(kind, source).get(source_slot) == before[source_slot])
             else:
-                record(kind + " different-node refusal", passed=None, pending="requires a second-node fixture seed")
+                record(kind + " different-node refusal", passed=None,
+                       pending="requires a second-node fixture seed")
             inventory = {int(g["vmid"]): g for g in rows()}
-            check(kind + " same node before positive", inventory[source]["node"] == inventory[target]["node"] == node_name)
+            check(kind + " same node before positive",
+                  inventory[source]["node"] == inventory[target]["node"] == node_name)
             task(actor, "POST", endpoint, **move)
             after_source, after_target = config(kind, source), config(kind, target)
             target_key = target_slot if kind == "qemu" else "unused255"
             moved_volume = after_target[target_key].split(",", 1)[0]
             check(kind + " source slot removed", source_slot not in after_source)
             check(kind + " volume renamed for target", moved_volume != original_volume
-                  and re.search(rf"(?:^|[/:-])(?:vm-|subvol-)?{target}(?:/|-)", moved_volume) is not None,
+                  and re.search(rf"(?:^|[/:-])(?:vm-|subvol-)?{target}(?:/|-)", moved_volume)
+                  is not None,
                   old=original_volume, new=moved_volume)
             if kind == "qemu":
-                read = ("set -eu\n" + f"dev={shlex.quote(device)}\n" +
-                        "for i in $(seq 1 30); do test -b \"$dev\" && break; sleep 1; done\n" +
-                        guest_tools_preflight("sha256sum", "mount", "umount", device=device) +
+                # Resolve again in the target guest: host and disk names may differ there.
+                read = (guest_tools_preflight("sha256sum", "mount", "umount", "mkdir") +
+                        guest_fixture_disk(serial) +
                         "mkdir -p /reassign-read\n" +
                         "mount -o ro \"$dev\" /reassign-read\n" +
                         "sha256sum /reassign-read/marker\numount /reassign-read\n")
                 observed = qga(actor, target_base, read)
             else:
-                call(actor, "PUT", target_base + "/config", **{target_slot: moved_volume + ",mp=/reassign-read,ro=1"})
+                call(actor, "PUT", target_base + "/config",
+                     **{target_slot: moved_volume + ",mp=/reassign-read,ro=1"})
                 observed = actor.shell(target_base, [("sha256sum /reassign-read/marker\n", 5)])
             # The expected digest is never sent to the helper, avoiding terminal-echo false passes.
-            check(kind + " restricted account really read marker", bool(re.search(r"\b" + digest + r"\b", observed)),
+            check(kind + " restricted account really read marker",
+                  bool(re.search(r"\b" + digest + r"\b", observed)),
                   expected_sha256=digest, observed=observed)
             record(kind + " storage rename and guest read", passed=True, storage=storage,
                    source=source, target=target, new_volume=moved_volume)
@@ -306,8 +399,9 @@ def disk_reassignment_gap_cases(lab, root, *, qemu_seed, lxc_seed, node_name="pv
                 current = config(kind, number, at)
                 if current.get("name", current.get("hostname")) != expected_name:
                     raise AssertionError(f"cleanup ownership mismatch for {number}; left untouched")
-                if current.get("description", label) != label:
-                    raise AssertionError(f"cleanup description mismatch for {number}; left untouched")
+                if not fixture_description_matches(current.get("description", label), label):
+                    raise AssertionError(
+                        f"cleanup description mismatch for {number}; left untouched")
                 base = f"/nodes/{at}/{kind}/{number}"
                 if inventory[number].get("status") == "running":
                     task(root, "POST", base + "/status/stop")
@@ -417,7 +511,8 @@ def disk_reassignment_with_storage(lab, root, *, qemu_seed, lxc_seed=None,
                  + " -o cachefile=none -O canmount=on " + shlex.quote(storage)
                  + " " + shlex.quote(backing))
         made_pool = True
-        actual_mountpoint = lab.node("zfs get -H -o value mountpoint " + shlex.quote(storage)).strip()
+        actual_mountpoint = lab.node(
+            "zfs get -H -o value mountpoint " + shlex.quote(storage)).strip()
         mounted = lab.node("zfs get -H -o value mounted " + shlex.quote(storage)).strip()
         if actual_mountpoint != mountpoint or mounted != "yes":
             raise AssertionError("new ZFS fixture is not mounted at its private mountpoint")
@@ -457,15 +552,22 @@ def disk_reassignment_with_storage(lab, root, *, qemu_seed, lxc_seed=None,
         if not safe:
             # zpool create can fail after creating/importing the pool. Without a completed
             # create, never remove a backing file that might still be in use.
-            cleanup.append("pool creation did not finish; private backing file retained for inspection")
+            cleanup.append(
+                "pool creation did not finish; private backing file retained for inspection")
         if made_seed:
             try:
                 rows = api("GET", "/cluster/resources", type="vm")
                 if any(int(row.get("vmid", -1)) == seed_id for row in rows):
                     seed_base = f"/nodes/{node_name}/lxc/{seed_id}"
                     cfg = api("GET", seed_base + "/config")
-                    if cfg.get("hostname") != seed_label or cfg.get("description") != seed_label:
+                    if (cfg.get("hostname") != seed_label
+                            or not fixture_description_matches(cfg.get("description"), seed_label)):
                         raise AssertionError("new LXC seed ownership changed; left untouched")
+                    volume = cfg.get("rootfs", "").split(",", 1)[0]
+                    if not re.fullmatch(re.escape(storage) + rf":subvol-{seed_id}-disk-\d+",
+                                        volume):
+                        raise AssertionError(
+                            "new LXC seed rootfs ownership changed; left untouched")
                     done = root.task("DELETE", seed_base, purge=1)
                     if done != "OK":
                         raise AssertionError(("new LXC seed cleanup", done))
@@ -480,7 +582,8 @@ def disk_reassignment_with_storage(lab, root, *, qemu_seed, lxc_seed=None,
                     raise AssertionError("storage ownership changed; left untouched")
                 actual = lab.node("zfs get -H -o value mountpoint " + shlex.quote(storage)).strip()
                 if actual != mountpoint:
-                    raise AssertionError("ZFS mountpoint changed; pool and backing file left untouched")
+                    raise AssertionError(
+                        "ZFS mountpoint changed; pool and backing file left untouched")
                 volumes = api("GET", f"/nodes/{node_name}/storage/{storage}/content")
                 if volumes:
                     raise AssertionError("fixture volumes remain; storage left for inspection")
@@ -509,7 +612,8 @@ def disk_reassignment_with_storage(lab, root, *, qemu_seed, lxc_seed=None,
                     # present, remove only an empty directory, never a recursive tree.
                     remove_empty = ("import pathlib,sys; p=pathlib.Path(sys.argv[1]); "
                                     "p.rmdir() if p.exists() else None")
-                    lab.node("python3 -c " + shlex.quote(remove_empty) + " " + shlex.quote(mountpoint))
+                    lab.node("python3 -c " + shlex.quote(remove_empty)
+                             + " " + shlex.quote(mountpoint))
                 lab.node("rm -f -- " + shlex.quote(backing))
                 lab.node("rmdir -- " + shlex.quote(directory))
             except Exception as caught:

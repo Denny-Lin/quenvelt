@@ -1,12 +1,12 @@
-"""G03 disposable-lab draft; importing this file performs no operations.
+"""G03 disposable-lab cases; importing this file performs no operations.
 
 Call disk_helper_gap_cases(lab) from the existing lab runner. Requires its
 node/Client/look/ways/same/menu_shell/settle helpers, a lab VM 101 with
 an Alpine boot menu and scsi0 system disk, its original network configuration,
 and writable lab storage ``disks``. The function never changes VM 101.
 
-Only AST/syntax checked locally. This is a reviewable integration draft, not a
-claim of live PVE success. The runner must supply an exclusively owned lab.
+The runner must supply an exclusively owned lab. A live pass requires the
+reported rights, denied requests, guest marker reads and cleanup to succeed.
 Each scope includes a missing-Disk denial before the positive test.
 disk_folder_helper_gap_cases(lab) independently exercises G04/F83 on fresh IDs.
 """
@@ -15,6 +15,61 @@ import json
 import re
 import shlex
 import uuid
+
+
+def _data_disk_command(serial, finished):
+    """Read the uniquely labelled 8 MiB fixture, without relying on udev or disk order."""
+    if not re.fullmatch(r"[a-z0-9]{1,20}", serial):
+        raise ValueError("Invalid fixture disk serial")
+    if not re.fullmatch(r"[a-f0-9]{32}", finished):
+        raise ValueError("Invalid console completion identifier")
+    command = (
+        "( test -r /proc/partitions || mount -t proc proc /proc || exit 78; "
+        "test -d /sys/class/block || mount -t sysfs sysfs /sys || exit 78; "
+        "for m in sd_mod virtio_scsi sym53c8xx; do modprobe \"$m\" 2>&1 || true; done; "
+        "printf '\\nG03 block inventory\\n'; cat /proc/partitions; "
+        "ls -l /sys/class/block /dev/disk/by-id 2>&1; "
+        "n=0; hits=0; while test \"$n\" -lt 30; do hits=0; chosen=; "
+        "for x in /sys/class/block/*; do test -f \"$x/partition\" && continue; "
+        "test -r \"$x/device/vpd_pg80\" || continue; "
+        "sn=$(dd if=\"$x/device/vpd_pg80\" bs=1 skip=4 2>/dev/null | tr -d '\\000'); "
+        f"test \"$sn\" = {shlex.quote(serial)} || continue; "
+        "hits=$((hits+1)); chosen=$x; done; "
+        "test \"$hits\" -ne 0 && break; n=$((n+1)); sleep 1; done; "
+        "printf 'G03 matching whole disks: %s\\n' \"$hits\"; "
+        "test \"$hits\" -eq 1 || exit 78; "
+        "printf 'G03 selected: %s device=' \"$chosen\"; readlink \"$chosen/device\"; "
+        "printf 'G03 sectors/ro: '; cat \"$chosen/size\" \"$chosen/ro\"; "
+        "test \"$(cat \"$chosen/size\")\" = 16384 || exit 78; "
+        "d=/dev/${chosen##*/}; "
+        "if ! test -b \"$d\"; then test ! -e \"$d\" || exit 78; "
+        "pair=$(cat \"$chosen/dev\") || exit 78; "
+        "mknod \"$d\" b \"${pair%:*}\" \"${pair#*:}\" || exit 78; fi; "
+        "test -b \"$d\" || exit 78; "
+        "dd if=\"$d\" bs=4096 skip=256 count=1 | tr -cd '[:print:]'; printf '\\n'; "
+        "); rc=$?; "
+        f"printf '\\n%s%s:%s\\n' 'G03_DONE_' '{finished}' \"$rc\"\r"
+    )
+    # Short input lines also work with the small BusyBox line editor in init=/bin/sh.
+    return command.replace("; ", ";\r")
+
+
+def _read_data_disk(client, path, label, serial, marker):
+    """Send the read once, waiting for a shell and an unambiguous completion line."""
+    finished = uuid.uuid4().hex
+    command = _data_disk_command(serial, finished)
+    if marker in command:
+        raise AssertionError("Expected marker must never be sent to the console")
+    end = rf"(?:^|[\r\n])G03_DONE_{finished}:([0-9]+)\r?\n"
+    shown = client.shell(path, [
+        ("\r", 120, r"(?:^|[\r\n])[^\r\n]*[~/:][^\r\n]*# ?$"),
+        (command, 180, end),
+    ], trace=label + " data disk")
+    plain = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", shown)
+    result = re.search(end, plain)
+    if not result or result[1] != "0":
+        raise AssertionError(label + ": fixture disk could not be identified or read")
+    return shown
 
 
 def disk_helper_gap_cases(lab, *, tag=None, first_vmid=835100,
@@ -58,7 +113,8 @@ def disk_helper_gap_cases(lab, *, tag=None, first_vmid=835100,
     if reserved_numbers & {int(v["vmid"]) for v in all_vms}:
         raise RuntimeError("A reserved G03 VMID is occupied")
     for number in reserved_numbers:
-        must(f"G03 fixture: number {number} free", int(data("/cluster/nextid", vmid=number)), number)
+        must(f"G03 fixture: number {number} free",
+             int(data("/cluster/nextid", vmid=number)), number)
     inventories = [(data("/access/users"), "userid"), (data("/access/roles"), "roleid"),
                    (data("/storage"), "storage"), (data("/pools"), "poolid")]
     occupied = [r[key] for rows, key in inventories for r in rows if str(r[key]).startswith(tag)]
@@ -79,6 +135,7 @@ def disk_helper_gap_cases(lab, *, tag=None, first_vmid=835100,
         actor, secret = stem + "@pve", "lab-only-" + uuid.uuid4().hex
         storage, folder, pool = stem + "private", "/srv/" + stem, stem + "pool"
         marker = "G03_DATA_" + uuid.uuid4().hex
+        disk_serial = "g03" + uuid.uuid4().hex[:16]
         volume = f"{storage}:{helper}/vm-{helper}-disk-0.raw"
         label = ("G04/F83 " if folder_variant else "G03 ") + scope
         folder_label, mapping = stem + "-owned-" + uuid.uuid4().hex, stem + "map"
@@ -116,36 +173,44 @@ def disk_helper_gap_cases(lab, *, tag=None, first_vmid=835100,
             # mkdir is exclusive: do not reuse or clean an old directory.
             node("mkdir", "-m", "700", folder)
             created_folder = True
-            node("python3", "-c", "import pathlib,sys; pathlib.Path(sys.argv[1]).write_text(sys.argv[2])",
+            node("python3", "-c",
+                 "import pathlib,sys; pathlib.Path(sys.argv[1]).write_text(sys.argv[2])",
                  folder + "/" + stem + ".owned", folder_label)
             node("pvesm", "add", "dir", storage, "--path", folder, "--content", "images")
             created_storage = True
-            node("qm", "clone", seed_vmid, source, "--full", 1, "--name", names[source], "--storage", storage)
+            node("qm", "clone", seed_vmid, source, "--full", 1, "--name", names[source],
+                 "--storage", storage)
             made_vms.add(source)
             source_config = data(f"/nodes/pve/qemu/{source}/config")
-            must(label + ": retained network", any(re.fullmatch(r"net\d+", k) for k in source_config), True)
+            must(label + ": retained network",
+                 any(re.fullmatch(r"net\d+", k) for k in source_config), True)
             boot_volume = source_config["scsi0"].split(",", 1)[0]
-            must(label + ": copied system disk is private", boot_volume.startswith(storage + ":"), True)
+            must(label + ": copied system disk is private",
+                 boot_volume.startswith(storage + ":"), True)
 
             # The data volume belongs numerically to the still-free helper,
             # but is visibly attached to another running VM. A raw 8 MiB image
             # avoids NBD devices and is larger than the firmware-size heuristic.
             if not folder_variant:
-                node("pvesm", "alloc", storage, helper, f"vm-{helper}-disk-0.raw", "8M", "--format", "raw")
+                node("pvesm", "alloc", storage, helper, f"vm-{helper}-disk-0.raw", "8M",
+                     "--format", "raw")
                 raw_path = node("pvesm", "path", volume).strip()
                 if not raw_path.startswith(folder + "/"):
                     raise RuntimeError("The allocated fixture volume escaped its private directory")
                 script = ("import pathlib,sys; p=pathlib.Path(sys.argv[1]); "
-                          "f=p.open('r+b'); f.seek(1048576); f.write(sys.argv[2].encode()); f.flush(); f.close()")
+                          "f=p.open('r+b'); f.seek(1048576); f.write(sys.argv[2].encode()); "
+                          "f.flush(); f.close()")
                 node("python3", "-c", script, raw_path, marker)
                 node("qm", "create", victim, "--name", names[victim], "--memory", 64, "--kvm", 0,
                      "--cpu", "qemu64", "--scsi0", volume)
                 made_vms.add(victim)
                 node("qm", "start", victim)
-                must(label + ": data VM really running", data(f"/nodes/pve/qemu/{victim}/status/current")["status"], "running")
+                must(label + ": data VM really running",
+                     data(f"/nodes/pve/qemu/{victim}/status/current")["status"], "running")
             else:
                 node("mkdir", "-m", "700", share_folder)
-                node("python3", "-c", "import pathlib,sys; pathlib.Path(sys.argv[1]).write_text(sys.argv[2])",
+                node("python3", "-c",
+                     "import pathlib,sys; pathlib.Path(sys.argv[1]).write_text(sys.argv[2])",
                      share_folder + "/read-marker", read_marker)
 
             rights = {
@@ -162,8 +227,10 @@ def disk_helper_gap_cases(lab, *, tag=None, first_vmid=835100,
                 rights.update(Memory="VM.Config.Memory", MapMaker="Mapping.Modify",
                               MapUse="Mapping.Audit Mapping.Use")
             for short, privs in rights.items():
-                create("/access/roles", f"/access/roles/{stem}{short}", roleid=stem + short, privs=privs)
-            create("/access/users", f"/access/users/{actor}", userid=actor, password=secret, comment=folder_label)
+                create("/access/roles", f"/access/roles/{stem}{short}",
+                       roleid=stem + short, privs=privs)
+            create("/access/users", f"/access/users/{actor}", userid=actor,
+                   password=secret, comment=folder_label)
             grant(f"/vms/{source}", stem + "Clone")
             if not folder_variant:
                 grant(f"/vms/{victim}", stem + "See")
@@ -171,7 +238,8 @@ def disk_helper_gap_cases(lab, *, tag=None, first_vmid=835100,
                 grant("/mapping/dir", stem + "MapMaker")
                 grant(f"/mapping/dir/{mapping}", stem + "MapUse")
             grant("/storage/disks", stem + "Space")
-            destination = f"/pool/{pool}" if scope == "pool" else "/vms" if scope == "global" else f"/vms/{helper}"
+            destination = f"/pool/{pool}" if scope == "pool" else \
+                "/vms" if scope == "global" else f"/vms/{helper}"
             grant(destination, stem + "NoDisk")
             c = lab.Client(actor, secret)
             helper_path = f"/nodes/pve/qemu/{helper}"
@@ -182,7 +250,8 @@ def disk_helper_gap_cases(lab, *, tag=None, first_vmid=835100,
                 given["pool"] = pool
             lab.settle()
             report = lab.look(actor, secret)
-            must(label + ": missing Disk not claimed", bool(report["full_control"]) if folder_variant
+            must(label + ": missing Disk not claimed",
+                 bool(report["full_control"]) if folder_variant
                  else bool(lab.ways(report, victim)), False)
             helper_attempted = True
             refused = c.task("POST", "/nodes/pve/qemu", **given)
@@ -195,13 +264,16 @@ def disk_helper_gap_cases(lab, *, tag=None, first_vmid=835100,
             status, perms = c("GET", "/access/permissions", path=f"/storage/{storage}")
             must(label + ": can inspect own private-storage rights", status, 200)
             private_rights = set(perms.get(f"/storage/{storage}", {}))
-            must(label + ": no private Audit/Allocate", bool(private_rights & {"Datastore.Audit", "Datastore.Allocate"}), False)
+            must(label + ": no private Audit/Allocate",
+                 bool(private_rights & {"Datastore.Audit", "Datastore.Allocate"}), False)
             if not folder_variant:
                 report = lab.look(actor, secret)
                 entries = next(g["ways"] for g in report["guests"] if g["id"] == victim)
-                attached = [w for w in entries if "attach its disk" in w["how"] and str(helper) in w["how"]]
+                attached = [w for w in entries if "attach its disk" in w["how"]
+                            and str(helper) in w["how"]]
                 must(label + ": reports fixed helper attachment", bool(attached), True)
-                must(label + ": reports read-only attachment", all(w.get("reads") for w in attached), True)
+                must(label + ": reports read-only attachment",
+                     all(w.get("reads") for w in attached), True)
                 must(label + ": no node control claimed", report["full_control"], [])
             clone_params = dict(newid=helper, full=1, storage="disks")
             if scope == "pool":
@@ -210,13 +282,16 @@ def disk_helper_gap_cases(lab, *, tag=None, first_vmid=835100,
             if denied_clone == "OK":
                 node("qm", "set", helper, "--name", names[helper], "--description", folder_label)
                 made_vms.add(helper)
-            must(label + ": retained source network blocks full clone", denied_clone.startswith("403"), True)
+            must(label + ": retained source network blocks full clone",
+                 denied_clone.startswith("403"), True)
 
-            must(label + ": number remains free before import", int(data("/cluster/nextid", vmid=helper)), helper)
+            must(label + ": number remains free before import",
+                 int(data("/cluster/nextid", vmid=helper)), helper)
             if folder_variant:
                 package = node("dpkg-query", "-W", "-f=${Version}", "qemu-server").strip()
                 compare = ("import subprocess,sys; print(int(subprocess.run("
-                           "['dpkg','--compare-versions',sys.argv[1],'ge','9.2.16']).returncode==0))")
+                           "['dpkg','--compare-versions',sys.argv[1],'ge','9.2.16'])"
+                           ".returncode==0))")
                 without_size = node("python3", "-c", compare, package).strip() == "1"
                 print(json.dumps({"case": label, "qemu_server": package,
                                   "explicit_memory_needed": not without_size}))
@@ -229,11 +304,13 @@ def disk_helper_gap_cases(lab, *, tag=None, first_vmid=835100,
                     if answer == "OK":
                         claim_helper()
                     must(title, answer.startswith("403"), True)
-                    must(title + ": leaves VMID free", int(data("/cluster/nextid", vmid=helper)), helper)
+                    must(title + ": leaves VMID free",
+                         int(data("/cluster/nextid", vmid=helper)), helper)
 
                 grant(f"/vms/{source}", stem + "Memory")
                 report = lab.look(actor, secret)
-                folder_ways = [w for w in report["full_control"] if "share a folder of node" in w["how"]]
+                folder_ways = [w for w in report["full_control"]
+                               if "share a folder of node" in w["how"]]
                 must(label + ": source Memory does not supply destination Memory",
                      bool(folder_ways), without_size)
                 denied_create(label + ": destination memory change actually denied",
@@ -253,7 +330,8 @@ def disk_helper_gap_cases(lab, *, tag=None, first_vmid=835100,
                     given["memory"] = 512
                 given["virtiofs0"] = f"dirid={mapping}"
                 report = lab.look(actor, secret)
-                folder_ways = [w for w in report["full_control"] if "share a folder of node" in w["how"]]
+                folder_ways = [w for w in report["full_control"]
+                               if "share a folder of node" in w["how"]]
                 must(label + ": folder claim names the new helper",
                      any(str(helper) in w["how"] for w in folder_ways), True)
                 must(label + ": folder claim never targets the source",
@@ -283,38 +361,40 @@ def disk_helper_gap_cases(lab, *, tag=None, first_vmid=835100,
             # an ACL, boot the VM, or read a marker on behalf of the actor.
             node("qm", "set", helper, "--kvm", 0, "--cpu", "qemu64", "--serial0", "socket")
             if not folder_variant:
-                must(label + ": actor attaches same-owner data", c("PUT", helper_path + "/config", scsi1=volume + ",ro=1")[0], 200)
+                attached = volume + ",ro=1,serial=" + disk_serial
+                must(label + ": actor attaches same-owner data",
+                     c("PUT", helper_path + "/config", scsi1=attached)[0], 200)
 
             def restart():
                 status = data(helper_path + "/status/current")["status"]
                 if status == "running":
-                    must(label + ": actor stops helper", c.task("POST", helper_path + "/status/stop"), "OK")
-                must(label + ": actor starts helper", c.task("POST", helper_path + "/status/start"), "OK")
+                    must(label + ": actor stops helper",
+                         c.task("POST", helper_path + "/status/stop"), "OK")
+                must(label + ": actor starts helper",
+                     c.task("POST", helper_path + "/status/start"), "OK")
             lab.menu_shell(label, c, helper_path, restart)
             if folder_variant:
                 mount = "/mnt/" + stem
                 command = (f"mount -o remount,rw / && modprobe virtiofs && mkdir -p {mount} && "
                            f"mount -t virtiofs {mapping} {mount} && "
                            f"sha256sum {mount}/read-marker && "
-                           f"printf '%s' {shlex.quote(write_marker)} > {mount}/write-marker && sync\r")
+                           f"printf '%s' {shlex.quote(write_marker)} > {mount}/write-marker "
+                           "&& sync\r")
                 if read_marker in command or read_digest in command:
-                    raise AssertionError("Expected read marker/digest must never be sent to the console")
+                    raise AssertionError(
+                        "Expected read marker/digest must never be sent to the console")
                 shown = c.shell(helper_path, [(command, 25)])
-                must(label + ": restricted console really reads node marker", read_digest in shown, True)
-                written = node("python3", "-c", "import pathlib,sys; print(pathlib.Path(sys.argv[1]).read_text())",
+                must(label + ": restricted console really reads node marker",
+                     read_digest in shown, True)
+                written = node("python3", "-c",
+                               "import pathlib,sys; print(pathlib.Path(sys.argv[1]).read_text())",
                                share_folder + "/write-marker").strip()
                 must(label + ": host actually received console write", written, write_marker)
             else:
-                command = ("for x in /sys/class/block/*; do "
-                           "test -f \"$x/partition\" && continue; d=/dev/${x##*/}; "
-                           "case \"$d\" in /dev/sd*|/dev/vd*) "
-                           "dd if=\"$d\" bs=4096 skip=256 count=1 2>/dev/null | tr -cd '[:print:]'; "
-                           "printf '\\n';; esac; done\r")
-                if marker in command:
-                    raise AssertionError("Expected marker must never be sent to the console")
-                shown = c.shell(helper_path, [(command, 12)])
+                shown = _read_data_disk(c, helper_path, label, disk_serial, marker)
                 must(label + ": actual console reads marker", marker in shown, True)
-                must(label + ": other VM remains running", data(f"/nodes/pve/qemu/{victim}/status/current")["status"], "running")
+                must(label + ": other VM remains running",
+                     data(f"/nodes/pve/qemu/{victim}/status/current")["status"], "running")
         finally:
             errors = []
             # Failed workers can leave a partial import. The ID and destination volume
@@ -365,7 +445,8 @@ def disk_helper_gap_cases(lab, *, tag=None, first_vmid=835100,
                                 for value in cfg.get("map", [])]
                         if (cfg.get("description") != folder_label
                                 or maps != [{"node": "pve", "path": share_folder}]):
-                            raise RuntimeError("Directory mapping ownership changed; left untouched")
+                            raise RuntimeError(
+                                "Directory mapping ownership changed; left untouched")
                         root("delete", f"/cluster/mapping/dir/{mapping}")
                 except Exception as error:
                     errors.append(f"mapping {mapping}: {error}")
@@ -408,13 +489,15 @@ def disk_helper_gap_cases(lab, *, tag=None, first_vmid=835100,
                                                               or f"disks:{helper}/" in value):
                                     references.append((guest["vmid"], value))
                     if references:
-                        raise RuntimeError("Fixture storage still has guest references: " + repr(references))
+                        raise RuntimeError(
+                            "Fixture storage still has guest references: " + repr(references))
                     # No such volumes existed before this case. A failed import may leave
                     # unreferenced images on disks even after its partial VM is destroyed.
                     for row in data("/nodes/pve/storage/disks/content", vmid=helper):
                         volume_id = row["volid"]
                         if not volume_id.startswith(f"disks:{helper}/vm-{helper}-"):
-                            raise RuntimeError("Unexpected leftover volume identity; left untouched")
+                            raise RuntimeError(
+                                "Unexpected leftover volume identity; left untouched")
                         node("pvesm", "free", volume_id)
                     node("pvesm", "remove", storage)
                 except Exception as error:
@@ -437,7 +520,8 @@ def disk_helper_gap_cases(lab, *, tag=None, first_vmid=835100,
                 errors.append(f"seed validation: {error}")
             lab.same(label + ": cleanup", errors, [])
             if errors:
-                raise RuntimeError(label + " cleanup incomplete; stop this lab batch: " + repr(errors))
+                raise RuntimeError(
+                    label + " cleanup incomplete; stop this lab batch: " + repr(errors))
 
 
 def disk_folder_helper_gap_cases(lab, *, tag=None, first_vmid=835200, seed_vmid=101):

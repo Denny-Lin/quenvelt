@@ -1,0 +1,449 @@
+"""Execute the G03 lab case offline, including its real websocket console reader.
+
+The guest command runs in /bin/sh against temporary regular-file devices and
+sysfs fixtures. Mounts, modules and mknod are local shell stand-ins. No PVE, real
+block device or lab runner is used. QUENVELT_DISK_TEST_REF selects an old revision.
+"""
+
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import tempfile
+import time
+import types
+import unittest
+from unittest.mock import patch
+
+try:
+    from .test_gap_console_state import Clock, Console, Socket, definitions
+except ImportError:
+    from test_gap_console_state import Clock, Console, Socket, definitions
+
+
+HERE = Path(__file__).resolve().parent
+
+
+def module():
+    reference = os.environ.get("QUENVELT_DISK_TEST_REF")
+    source = subprocess.check_output(
+        ["git", "show", f"{reference}:lab/gap_disk_helpers.py"], cwd=HERE, text=True
+    ) if reference else (HERE / "gap_disk_helpers.py").read_text()
+    loaded = types.ModuleType("disk_case_under_test")
+    exec(compile(source, str(HERE / "gap_disk_helpers.py"), "exec"), loaded.__dict__)
+    return loaded
+
+
+class DiskTree:
+    """Real temporary file reads validate the selector instead of returning a fake marker."""
+    def __init__(self, marker, serial, *, missing_node=False, unmounted=False,
+                 duplicate=False, wrong_size=False, no_serial=False, wrong_marker=False,
+                 partition=False):
+        self.temp = tempfile.TemporaryDirectory(prefix="g03-console-")
+        self.root = Path(self.temp.name)
+        for path in ("dev", "proc", "backing", "template/class/block"):
+            (self.root / path).mkdir(parents=True, exist_ok=True)
+        self.operations = self.root / "operations"
+        self.operations.write_text("")
+        self.add("sda", "boot", 32768, "BOOT_ONLY", True)
+        data_serial = "unrelated" if no_serial else serial
+        self.add("sdq", data_serial, 8192 if wrong_size else 16384,
+                 "WRONG_DATA" if wrong_marker else marker, not missing_node, partition)
+        if duplicate:
+            self.add("sdr", serial, 16384, marker, True)
+        if not unmounted:
+            subprocess.run(["cp", "-R", str(self.root / "template"), str(self.root / "sys")],
+                           check=True)
+            (self.root / "proc/partitions").write_text("major minor blocks name\n")
+
+    def add(self, name, serial, sectors, marker, node, partition=False):
+        entry = self.root / "template/class/block" / name
+        (entry / "device").mkdir(parents=True)
+        (entry / "device/vpd_pg80").write_bytes(bytes([0, 128, 0, len(serial)]) + serial.encode())
+        (entry / "size").write_text(str(sectors) + "\n")
+        (entry / "ro").write_text("1\n")
+        (entry / "dev").write_text("8:240\n")
+        if partition:
+            (entry / "partition").write_text("1\n")
+        backing = self.root / "backing" / name
+        with backing.open("wb") as file:
+            file.truncate(sectors * 512)
+            file.seek(1048576)
+            file.write(marker.encode())
+        if node:
+            subprocess.run(["cp", str(backing), str(self.root / "dev" / name)], check=True)
+
+    def run(self, command):
+        folder = shlex.quote(str(self.root))
+        # test -b is the sole type substitution: fixture "devices" are safe regular files.
+        prelude = (
+            f"fixture={folder}; "
+            "test() { if [ \"$1\" = -b ]; then command test -f \"$2\"; "
+            "else command test \"$@\"; fi; }; "
+            "mount() { printf 'mount %s\\n' \"$*\" >> \"$fixture/operations\"; "
+            "if [ \"$2\" = sysfs ]; then cp -R \"$fixture/template\" \"$fixture/sys\"; "
+            "else printf 'partitions\\n' > \"$fixture/proc/partitions\"; fi; }; "
+            "modprobe() { printf 'modprobe %s\\n' \"$*\" >> \"$fixture/operations\"; }; "
+            "mknod() { printf 'mknod %s\\n' \"$*\" >> \"$fixture/operations\"; "
+            "cp \"$fixture/backing/${1##*/}\" \"$1\"; }; "
+            "sleep() { :; }; "
+            "dd() { for arg; do case \"$arg\" in if=\"$fixture\"/dev/*) "
+            "printf '%s\\n' \"$arg\" >> \"$fixture/operations\";; esac; done; "
+            "command dd \"$@\"; }; "
+        )
+        command = command.replace("/sys", str(self.root / "sys"))
+        command = command.replace("/proc", str(self.root / "proc"))
+        command = command.replace("/dev/", str(self.root / "dev") + "/")
+        done = subprocess.run(["/bin/sh", "-c", prelude + command.replace("\r", "\n")],
+                              capture_output=True, text=True, timeout=10)
+        return done.stdout + done.stderr
+
+    def close(self):
+        self.temp.cleanup()
+
+
+class DiskConsole(Console):
+    def __init__(self, fixture, tree):
+        super().__init__(fixture.clock, fragment=fixture.fragment)
+        self.fixture, self.tree = fixture, tree
+
+    def emit(self, delay, text):
+        if text.startswith("OK\r\nlocalhost login:"):
+            text = "OK\r\n~ # \x1b[6n"
+        super().emit(delay, text)
+
+    def input(self, text):
+        self.inputs.append(text)
+        if text == "\r":
+            self.emit(self.fixture.prompt_delay, "\r\n~ # \x1b[6n")
+            return
+        self.fixture.sent.append(text)
+        self.emit(0, text.replace("\r", "\r\n"))
+        if self.fixture.echo_only:
+            return
+        output = self.tree.run(text).replace("\n", "\r\n")
+        self.emit(self.fixture.command_delay, "\r\n" + output + "\r\n~ # \x1b[6n")
+
+
+class Lab:
+    def __init__(self, *, command_delay=35, prompt_delay=1, fragment=False,
+                 echo_only=False, **tree_options):
+        self.clock, self.case = Clock(), module()
+        self.command_delay, self.prompt_delay = command_delay, prompt_delay
+        self.fragment, self.echo_only, self.tree_options = fragment, echo_only, tree_options
+        self.vms = {101: {"name": "seed", "scsi0": "disks:101/boot.raw", "net0": "virtio"}}
+        self.states, self.storages, self.roles, self.users, self.pools = {}, {}, {}, {}, {}
+        self.acls, self.calls, self.results, self.sent, self.consoles = [], [], [], [], []
+        self.markers, self.volumes, self.destroyed, self.trees = {}, set(), [], []
+        self.ns = definitions()
+        fixture, shell_client = self, self.ns["Client"]
+
+        class Client(shell_client):
+            def __init__(self, user, secret):
+                self.user, self.secret, self.head = user, secret, {}
+
+            def __call__(self, method, path, /, **params):
+                fixture.calls.append(("actor", method, path, params))
+                return fixture.api(method, path, params)
+
+            def task(self, method, path, /, **params):
+                fixture.calls.append(("actor", method, path, params))
+                return fixture.task(method, path, params)
+
+        class Tls:
+            @staticmethod
+            def wrap_socket(sock):
+                return sock
+
+        self.ns["TLS"] = Tls()
+        self.Client = Client
+
+    def same(self, label, actual, expected):
+        self.results.append((label, actual, expected))
+
+    def settle(self):
+        self.clock.sleep(25)
+
+    def ways(self, report, number):
+        return next(g["ways"] for g in report["guests"] if g["id"] == number)
+
+    def make_rights(self):
+        return set().union(*(self.roles[role] for _, role in self.acls
+                             if role.endswith(("Make", "NoDisk"))))
+
+    def look(self, *args):
+        source = next(n for n, cfg in self.vms.items() if cfg["name"].endswith("source"))
+        helper, victim = source + 2, source + 1
+        ways = [{"how": f"attach its disk read-only to the new guest {helper}", "reads": True}]
+        return {"full_control": [], "guests": [
+            {"id": victim, "ways": ways if "VM.Config.Disk" in self.make_rights() else []}]}
+
+    def menu_shell(self, label, client, path, restart):
+        restart()
+        self.same(label + ": is root", True, True)
+        self.same(label + ": reads /etc/shadow", True, True)
+
+    def data(self, path, params):
+        if path == "/cluster/resources":
+            return [{"vmid": n, "type": "qemu", "node": "pve"} for n in self.vms]
+        if path == "/cluster/nextid":
+            number = int(params["vmid"])
+            assert number not in self.vms
+            return number
+        if path == "/access/acl":
+            return [{"path": path, "roleid": role} for path, role in self.acls]
+        if path in ("/access/users", "/access/roles", "/storage", "/pools"):
+            table, field = {"/access/users": (self.users, "userid"),
+                            "/access/roles": (self.roles, "roleid"),
+                            "/storage": (self.storages, "storage"),
+                            "/pools": (self.pools, "poolid")}[path]
+            if path == "/pools" and "poolid" in params:
+                pool = params["poolid"]
+                return [{"poolid": pool, **self.pools[pool], "members": [
+                    {"vmid": n} for n, cfg in self.vms.items() if cfg.get("pool") == pool]}]
+            return [{field: key} for key in table]
+        if path.startswith("/access/users/"):
+            return self.users[path.rsplit("/", 1)[1]]
+        if path.startswith("/storage/"):
+            return self.storages[path.rsplit("/", 1)[1]]
+        if path.endswith("/storage/disks/content"):
+            return []
+        match = re.fullmatch(r"/nodes/pve/qemu/(\d+)/(config|status/current)", path)
+        if match:
+            number = int(match[1])
+            return self.vms[number].copy() if match[2] == "config" else \
+                {"status": self.states.get(number, "stopped")}
+        raise AssertionError(("unhandled get", path, params))
+
+    def node(self, command):
+        args = shlex.split(command)
+        self.calls.append(("root", *args))
+        if args[0] == "pvesh":
+            method, path = args[1:3]
+            params = {args[i][2:].replace("-", "_"): args[i + 1]
+                      for i in range(3, len(args), 2)}
+            if method == "get":
+                return json.dumps(self.data(path, params))
+            if path == "/access/acl":
+                item = params["path"], params["roles"]
+                self.acls.remove(item) if "delete" in params else self.acls.append(item)
+            elif method == "create":
+                if path == "/access/roles":
+                    self.roles[params["roleid"]] = set(params["privs"].split())
+                elif path == "/access/users":
+                    self.users[params["userid"]] = params
+                elif path == "/pools":
+                    self.pools[params["poolid"]] = params
+                else:
+                    raise AssertionError((method, path, params))
+            elif method == "delete":
+                if path == "/pools":
+                    del self.pools[params["poolid"]]
+                else:
+                    table = self.users if path.startswith("/access/users/") else self.roles
+                    del table[path.rsplit("/", 1)[1]]
+            else:
+                raise AssertionError((method, path, params))
+        elif args[0] == "qm":
+            action, number = args[1], int(args[2])
+            begin = 4 if action == "clone" else 3
+            params = {args[i][2:]: args[i + 1] for i in range(begin, len(args), 2)}
+            if action == "clone":
+                number = int(args[3])
+                self.vms[number] = {"name": params["name"], "net0": "virtio", "scsi0":
+                                    f"{params['storage']}:{number}/vm-{number}-disk-0.raw"}
+            elif action == "create":
+                self.vms[number] = params
+            elif action == "set":
+                self.vms[number].update(params)
+            elif action in ("start", "stop"):
+                self.states[number] = "running" if action == "start" else "stopped"
+            elif action == "destroy":
+                del self.vms[number]
+                self.destroyed.append(number)
+            else:
+                raise AssertionError(args)
+        elif args[:2] == ["pvesm", "add"]:
+            self.storages[args[3]] = {"type": args[2], "path": args[5]}
+        elif args[:2] == ["pvesm", "path"]:
+            storage, rest = args[2].split(":", 1)
+            return self.storages[storage]["path"] + "/images/" + rest
+        elif args[:2] == ["pvesm", "remove"]:
+            del self.storages[args[2]]
+        elif args[:2] == ["pvesm", "alloc"] or args[0] == "mkdir":
+            pass
+        elif args[:2] == ["python3", "-c"]:
+            if "f.seek(1048576)" in args[2]:
+                self.markers[int(Path(args[3]).parent.name)] = args[4]
+        else:
+            raise AssertionError(args)
+        return ""
+
+    def api(self, method, path, params):
+        if path == "/access/permissions":
+            queried = params["path"]
+            if queried.startswith("/storage/"):
+                rights = set()
+            else:
+                number = int(queried.rsplit("/", 1)[1])
+                rights = {"VM.Audit", "VM.Clone"} if self.vms[number]["name"].endswith(
+                    "source") else self.make_rights()
+            return 200, {queried: dict.fromkeys(rights, 1)}
+        match = re.fullmatch(r"/nodes/pve/qemu/(\d+)/(config|termproxy)", path)
+        if match:
+            number = int(match[1])
+            if match[2] == "config":
+                self.vms[number].update(params)
+                return 200, None
+            self.active_helper = number
+            return 200, {"user": "fixture", "ticket": "offline", "port": 1}
+        raise AssertionError((method, path, params))
+
+    def task(self, method, path, params):
+        if path.endswith("/clone"):
+            return "403 network permission denied"
+        if path == "/nodes/pve/qemu":
+            if "VM.Config.Disk" not in self.make_rights():
+                return "403 disk permission denied"
+            number = params["vmid"]
+            self.vms[number] = {"ide0": f"disks:{number}/vm-{number}-disk-0.raw",
+                                "pool": params.get("pool")}
+            return "OK"
+        number = int(path.split("/")[4])
+        self.states[number] = "running" if path.endswith("/start") else "stopped"
+        return "OK"
+
+    def socket(self, *args, **kwargs):
+        config = self.vms[self.active_helper]["scsi1"]
+        serial = re.search(r",serial=([^,]+)", config)
+        tree = DiskTree(self.markers[self.active_helper], serial[1] if serial else "unlabelled",
+                        **self.tree_options)
+        console = DiskConsole(self, tree)
+        self.trees.append(tree)
+        self.consoles.append(console)
+        return Socket(console)
+
+    def run(self, scopes=("leaf", "global", "pool")):
+        output = io.StringIO()
+        self.error = None
+        with contextlib.redirect_stdout(output), patch.object(time, "time", self.clock.read), \
+                patch.object(time, "monotonic", self.clock.read), \
+                patch.object(time, "sleep", self.clock.sleep), \
+                patch("socket.create_connection", side_effect=self.socket):
+            try:
+                self.case.disk_helper_gap_cases(self, tag="qg03offline", scopes=scopes)
+            except Exception as error:
+                self.error = error
+        self.output = output.getvalue()
+        self.operations = [tree.operations.read_text() for tree in self.trees]
+        for tree in self.trees:
+            tree.close()
+        return self
+
+
+class DiskConsoleTests(unittest.TestCase):
+    def assert_clean(self, fixture):
+        self.assertEqual(set(fixture.vms), {101})
+        self.assertEqual(fixture.acls, [])
+        self.assertEqual(fixture.storages, {})
+        self.assertEqual(fixture.roles, {})
+        self.assertEqual(fixture.users, {})
+        self.assertEqual(fixture.pools, {})
+
+    def test_slow_console_all_scopes_and_permission_negatives(self):
+        fixture = Lab().run()
+        self.assertIsNone(fixture.error, fixture.output + repr(fixture.error))
+        self.assertTrue(all(got == expected for _, got, expected in fixture.results))
+        self.assertEqual(len(fixture.sent), 3)
+        for scope in ("leaf", "global", "pool"):
+            labels = {label for label, got, expected in fixture.results if got == expected}
+            self.assertIn(f"G03 {scope}: missing Disk actually denied", labels)
+            self.assertIn(f"G03 {scope}: retained source network blocks full clone", labels)
+            self.assertIn(f"G03 {scope}: actual console reads marker", labels)
+            self.assertIn(f"G03 {scope}: source only needs Audit and Clone", labels)
+        for marker, sent in zip(fixture.markers.values(), fixture.sent):
+            self.assertNotIn(marker, sent)
+            self.assertIn(marker, fixture.output)
+        self.assertTrue(all("scsihw" not in str(call) for call in fixture.calls))
+        self.assertTrue(all(console.closed == 1 for console in fixture.consoles))
+        self.assert_clean(fixture)
+
+    def test_fast_fragmented_console_control(self):
+        fixture = Lab(command_delay=1, fragment=True).run()
+        self.assertIsNone(fixture.error, fixture.output + repr(fixture.error))
+        self.assertTrue(all(got == expected for _, got, expected in fixture.results))
+        self.assert_clean(fixture)
+
+    def test_no_udev_and_missing_sysfs_or_device_node(self):
+        fixture = Lab(unmounted=True, missing_node=True).run(("leaf",))
+        self.assertIsNone(fixture.error, fixture.output + repr(fixture.error))
+        self.assertIn("mount -t sysfs", fixture.operations[0])
+        self.assertIn("mknod ", fixture.operations[0])
+        reads = [line for line in fixture.operations[0].splitlines() if line.startswith("if=")]
+        self.assertEqual(len(reads), 1)
+        self.assertTrue(reads[0].endswith("/dev/sdq"))
+        self.assert_clean(fixture)
+
+    def test_wrong_marker_remains_a_failure(self):
+        fixture = Lab(wrong_marker=True, command_delay=1).run(("leaf",))
+        self.assertIsInstance(fixture.error, AssertionError)
+        self.assertIn("actual console reads marker", str(fixture.error))
+        self.assertIn(("G03 leaf: actual console reads marker", False, True), fixture.results)
+        self.assert_clean(fixture)
+
+    def test_ambiguous_serial_reads_no_payload(self):
+        fixture = Lab(duplicate=True, command_delay=1).run(("leaf",))
+        self.assertIsInstance(fixture.error, AssertionError)
+        self.assertIn("matching whole disks: 2", fixture.output)
+        self.assertFalse(any(line.startswith("if=") for line in fixture.operations[0].splitlines()))
+        self.assert_clean(fixture)
+
+    def test_wrong_size_reads_no_payload(self):
+        fixture = Lab(wrong_size=True, command_delay=1).run(("leaf",))
+        self.assertIsInstance(fixture.error, AssertionError)
+        self.assertIn("8192", fixture.output)
+        self.assertFalse(any(line.startswith("if=") for line in fixture.operations[0].splitlines()))
+        self.assert_clean(fixture)
+
+    def test_unrelated_serial_and_partition_are_not_selected(self):
+        for options in ({"no_serial": True}, {"partition": True}):
+            with self.subTest(options=options):
+                fixture = Lab(command_delay=1, **options).run(("leaf",))
+                self.assertIsInstance(fixture.error, AssertionError)
+                self.assertIn("matching whole disks: 0", fixture.output)
+                self.assertFalse(any(line.startswith("if=")
+                                     for line in fixture.operations[0].splitlines()))
+                self.assert_clean(fixture)
+
+    def test_echo_only_never_satisfies_completion(self):
+        fixture = Lab(echo_only=True).run(("leaf",))
+        self.assertIsInstance(fixture.error, AssertionError)
+        self.assertIn("console did not reach", str(fixture.error))
+        self.assertIn("full console output", fixture.output)
+        self.assertEqual(len(fixture.sent), 1)
+        self.assert_clean(fixture)
+
+    def test_no_prompt_sends_no_data_command(self):
+        fixture = Lab(prompt_delay=150, command_delay=1).run(("leaf",))
+        self.assertIsInstance(fixture.error, AssertionError)
+        self.assertIn("console did not reach", str(fixture.error))
+        self.assertEqual(fixture.sent, [])
+        self.assert_clean(fixture)
+
+    def test_actual_terminal_input_is_short_and_shell_syntax_is_valid(self):
+        fixture = Lab(command_delay=1).run(("leaf",))
+        self.assertIsNone(fixture.error, repr(fixture.error))
+        command = fixture.sent[0]
+        self.assertLess(len(command.encode()), 4096)
+        self.assertLessEqual(max(len(line.encode()) for line in command.splitlines()), 256)
+        done = subprocess.run(["/bin/sh", "-n"], input=command.replace("\r", "\n"),
+                              text=True, capture_output=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

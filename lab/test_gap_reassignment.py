@@ -1,7 +1,8 @@
-"""Execute the wrapper/forwarders against memory fixtures; no PVE, shell, or ZFS calls.
+"""Execute memory API fixtures and generated guest shell; no PVE or ZFS calls.
 
 GAP_REASSIGNMENT_REVISION selects a git revision of the implementation for a before/after
 check. The test definitions stay unchanged; only the loaded subject changes.
+Guest shell uses temporary sysfs data and harmless stand-ins for block devices and tools.
 """
 import ast
 import contextlib
@@ -150,9 +151,12 @@ class MemoryPve:
         if method == "POST" and endpoint == "/nodes/pve/lxc":
             number = params["vmid"]
             self.guests[number] = {k: params[k] for k in ("hostname", "description")}
+            # PVE writes the label as a config comment; parse_pct_config appends one LF.
+            self.guests[number]["description"] += "\n"
             store = params["rootfs"].split(":")[0]
             parent = self.zfs.pools[store]["mountpoint"]
             self.volumes[number] = {"volid": f"{store}:subvol-{number}-disk-0"}
+            self.guests[number]["rootfs"] = self.volumes[number]["volid"] + ",size=1G"
             # This independently represents OpenZFS inheritance: a child of 'none' has no
             # mountpoint. Merely setting PVE's storage mountpoint cannot mount that child.
             if parent in ("none", "legacy") or not parent.startswith("/"):
@@ -265,6 +269,46 @@ class StorageWrapperTests(unittest.TestCase):
             self.run_wrapper()
         self.assertEqual(self.node.files, {DIRECTORY + "/existing": "original"})
 
+    def test_seed_description_accepts_only_original_or_single_trailing_lf(self):
+        label = "reassignment-seed-" + NONCE
+        for description in (label, label + "\n"):
+            with self.subTest(description=description):
+                self.setUp()
+                self.run_wrapper(lambda _, root: root.guests[976].update(
+                    description=description))
+                self.assertEqual(self.api.guests, self.api.original_guests)
+
+    def test_changed_seed_description_is_not_stripped_or_deleted(self):
+        label = "reassignment-seed-" + NONCE
+        for description in (" " + label, label + " ", label + "\n\n", label + "\r\n",
+                            label + "\nforeign", "foreign", None):
+            with self.subTest(description=description):
+                self.setUp()
+                with self.assertRaisesRegex(AssertionError, "seed ownership changed"):
+                    self.run_wrapper(lambda _, root: root.guests[976].update(
+                        description=description))
+                self.assertIn(976, self.api.guests)
+                self.assertIn(BACKING, self.node.files)
+
+    def test_changed_seed_hostname_is_not_deleted_even_with_original_description(self):
+        with self.assertRaisesRegex(AssertionError, "seed ownership changed"):
+            self.run_wrapper(lambda _, root: root.guests[976].update(hostname="foreign"))
+        self.assertIn(976, self.api.guests)
+        self.assertIn(BACKING, self.node.files)
+
+    def test_changed_seed_rootfs_is_not_deleted_even_with_original_labels(self):
+        volumes = ("foreign:subvol-976-disk-0", f"{STORAGE}:subvol-975-disk-0",
+                   f"{STORAGE}:subvol-9760-disk-0", f"{STORAGE}2:subvol-976-disk-0",
+                   f"{STORAGE}:subvol-976-disk-0/foreign", "/existing/host-folder", "")
+        for volume in volumes:
+            with self.subTest(volume=volume):
+                self.setUp()
+                with self.assertRaisesRegex(AssertionError, "rootfs ownership changed"):
+                    self.run_wrapper(lambda _, root: root.guests[976].update(
+                        rootfs=volume, description="reassignment-seed-" + NONCE))
+                self.assertIn(976, self.api.guests)
+                self.assertIn(BACKING, self.node.files)
+
 
 def actual_function(name, namespace):
     """Compile the actual nested helper, unchanged, to exercise Python argument binding."""
@@ -360,6 +404,216 @@ class GuestPrerequisiteTests(unittest.TestCase):
     def test_present_tools_are_only_discovered_not_executed(self):
         result = self.shell(["sha256sum", "mount", "umount"], ["sha256sum", "mount", "umount"])
         self.assertEqual((result.returncode, result.stdout), (0, "ready"))
+
+
+class GuestDiskScriptTests(unittest.TestCase):
+    """Run the actual generated setup through format selection, with no real block writes."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.directory = Path(self.temp.name)
+        self.sysfs = self.directory / "sys" / "class" / "block"
+        self.devices = self.directory / "dev"
+        self.bin = self.directory / "bin"
+        for path in (self.sysfs, self.devices, self.bin):
+            path.mkdir(parents=True)
+        self.serial = "data0123456789ab"
+        self.format_log = self.directory / "format.log"
+        self.mount_log = self.directory / "mount.log"
+        # A format request is recorded then stops the shell. No format, mount, directory
+        # creation, or marker write runs. Only the block-special-file test is substituted.
+        commands = {
+            "blkid": "exit 2\n",
+            "mkfs.ext4": 'printf "%s\\n" "$@" > "$FIXTURE_FORMAT_LOG"\nexit 86\n',
+            "mount": 'printf "%s\\n" "$@" > "$FIXTURE_MOUNT_LOG"\nexit 87\n',
+            "sleep": "exit 0\n", "mkdir": "exit 0\n",
+            "sha256sum": "exit 99\n", "umount": "exit 99\n", "sync": "exit 99\n",
+        }
+        for command, body in commands.items():
+            path = self.bin / command
+            path.write_text("#!/bin/sh\n" + body)
+            path.chmod(0o700)
+        self.prefix = '''
+test() {
+    if [ "$#" -eq 2 ] && [ "$1" = -b ]; then
+        case "$2" in "$FIXTURE_DEVICES"/*) [ -f "$2" ] ;; *) return 1 ;; esac
+    else
+        command test "$@"
+    fi
+}
+'''
+
+    def disk(self, name, address="2:0:0:30", *, sectors=2097152, vendor="QEMU    ",
+             model="QEMU HARDDISK   ", kind=0, serial=None, partition=False):
+        scsi = self.directory / "sys" / "devices" / name / address
+        block = scsi / "block" / name
+        block.mkdir(parents=True)
+        (block / "device").symlink_to(scsi, target_is_directory=True)
+        (block / "size").write_text(str(sectors) + "\n")
+        if partition:
+            (block / "partition").write_text("1\n")
+        for key, value in (("vendor", vendor), ("model", model), ("type", kind)):
+            (scsi / key).write_text(str(value) + "\n")
+        if serial is not None:
+            (scsi / "serial").write_text(serial + "\n")
+        (self.sysfs / name).symlink_to(block, target_is_directory=True)
+        (self.devices / name).write_text("fake block device; never formatted")
+        return block
+
+    def generated(self, name):
+        namespace = {**SUBJECT.__dict__, "serial": self.serial, "marker": "unused-marker",
+                     "device": str(self.devices / "disk" / "by-id" / self.serial)}
+        if hasattr(SUBJECT, "guest_fixture_disk"):
+            namespace["guest_fixture_disk"] = lambda serial: SUBJECT.guest_fixture_disk(
+                serial, sysfs=str(self.sysfs), devices=str(self.devices), attempts=2)
+        statement = next(n for n in ast.walk(TREE) if isinstance(n, ast.Assign)
+                         and any(isinstance(t, ast.Name) and t.id == name for t in n.targets))
+        code = ast.fix_missing_locations(ast.Module(body=[copy.deepcopy(statement)],
+                                                   type_ignores=[]))
+        exec(compile(code, "gap_reassignment.py", "exec"), namespace)
+        return namespace[name]
+
+    def run_script(self, name="setup"):
+        return subprocess.run(["/bin/sh"], input=self.prefix + self.generated(name), text=True,
+                              capture_output=True, timeout=5, env={
+                                  "PATH": str(self.bin), "FIXTURE_DEVICES": str(self.devices),
+                                  "FIXTURE_FORMAT_LOG": str(self.format_log),
+                                  "FIXTURE_MOUNT_LOG": str(self.mount_log)})
+
+    def assert_rejected(self, diagnostic):
+        result = self.run_script()
+        self.assertEqual(result.returncode, 78, result.stderr)
+        self.assertIn(diagnostic, result.stderr)
+        self.assertFalse(self.format_log.exists())
+        self.assertFalse(self.mount_log.exists())
+
+    def test_no_udev_selects_scsi30_and_never_root_disk(self):
+        self.disk("sda", "2:0:0:0")
+        self.disk("sdb")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 86, result.stderr)
+        self.assertEqual(self.format_log.read_text(), f"-q\n{self.devices}/sdb\n")
+        self.assertFalse((self.devices / "disk" / "by-id").exists())
+
+    def test_both_new_clones_get_the_expected_controller_before_start(self):
+        branch = next(n for n in ast.walk(TREE) if isinstance(n, ast.If)
+                      and any(isinstance(s, ast.Assign) and any(
+                          isinstance(t, ast.Name) and t.id == "setup" for t in s.targets)
+                              for s in n.body))
+        calls = []
+        def stop_before_start(*_):
+            raise InterruptedError("captured pre-start configuration")
+        namespace = {**SUBJECT.__dict__, "root": object(), "source_base": "/qemu/970",
+                     "target_base": "/qemu/971", "storage": "private", "source_slot": "scsi30",
+                     "serial": self.serial, "task": stop_before_start,
+                     "call": lambda *args, **params: calls.append((args[2], params))}
+        code = ast.fix_missing_locations(ast.Module(body=copy.deepcopy(branch.body),
+                                                   type_ignores=[]))
+        with self.assertRaises(InterruptedError):
+            exec(compile(code, "gap_reassignment.py", "exec"), namespace)
+        self.assertEqual([path for path, _ in calls], ["/qemu/970/config", "/qemu/971/config"])
+        self.assertEqual([params.get("scsihw") for _, params in calls],
+                         ["virtio-scsi-pci", "virtio-scsi-pci"])
+        self.assertEqual(calls[0][1]["scsi30"],
+                         "private:1,format=qcow2,serial=" + self.serial)
+
+    def test_kernel_disk_name_and_host_number_are_not_assumed(self):
+        self.disk("sda", "17:0:0:30")
+        self.disk("sdb", "17:0:0:0")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 86, result.stderr)
+        self.assertEqual(self.format_log.read_text(), f"-q\n{self.devices}/sda\n")
+
+    def test_post_move_read_resolves_target_names_again(self):
+        self.disk("sda", "6:0:0:30", serial=self.serial)
+        self.disk("sdb", "6:0:0:0")
+        result = self.run_script("read")
+        self.assertEqual(result.returncode, 87, result.stderr)
+        self.assertEqual(self.mount_log.read_text(),
+                         f"-o\nro\n{self.devices}/sda\n/reassign-read\n")
+        self.assertFalse(self.format_log.exists())
+
+    def test_ambiguous_lun_is_rejected_even_if_only_one_has_matching_serial(self):
+        self.disk("sdb", "2:0:0:30", serial=self.serial)
+        self.disk("sdc", "3:0:0:30", serial="foreign")
+        self.assert_rejected("ambiguous SCSI address")
+
+    def test_wrong_target_or_lun_or_malformed_host_is_not_selected(self):
+        for index, address in enumerate(("2:0:1:30", "2:1:0:30", "2:0:0:3",
+                                         "2:0:0:300", "bad:0:0:30", "2:1:0:0:30")):
+            self.disk("sd" + chr(97 + index), address)
+        self.assert_rejected("no unique block device")
+
+    def test_partition_is_never_selected(self):
+        self.disk("sdb1", partition=True)
+        self.assert_rejected("no unique block device")
+
+    def test_wrong_vendor_is_rejected(self):
+        self.disk("sdb", vendor="foreign")
+        self.assert_rejected("unexpected vendor")
+
+    def test_wrong_model_is_rejected(self):
+        self.disk("sdb", model="QEMU CD-ROM")
+        self.assert_rejected("unexpected model")
+
+    def test_not_a_direct_access_disk_is_rejected(self):
+        self.disk("sdb", kind=5)
+        self.assert_rejected("not a direct-access disk")
+
+    def test_wrong_size_is_rejected(self):
+        self.disk("sdb", sectors=4194304)
+        self.assert_rejected("not the fresh 1 GiB disk")
+
+    def test_optional_serial_mismatch_is_rejected(self):
+        self.disk("sdb", serial="foreign")
+        self.assert_rejected("serial does not match")
+
+    def test_missing_sysfs_metadata_does_not_allow_format(self):
+        block = self.disk("sdb")
+        (block / "device" / "model").unlink()
+        self.assert_rejected("missing model")
+
+    def test_missing_device_node_does_not_allow_format(self):
+        self.disk("sdb")
+        (self.devices / "sdb").unlink()
+        self.assert_rejected("no unique block device")
+
+    def test_missing_required_tool_prevents_format(self):
+        self.disk("sdb")
+        (self.bin / "mkfs.ext4").unlink()
+        self.assert_rejected("guest tool mkfs.ext4")
+
+    def test_missing_wait_tool_is_reported_before_selection(self):
+        self.disk("sdb")
+        (self.bin / "sleep").unlink()
+        self.assert_rejected("guest tool sleep")
+
+
+class CloneCleanupDescriptionTests(unittest.TestCase):
+    def test_actual_cleanup_loop_preserves_labels_and_accepts_pve_single_lf(self):
+        label = "reassignment-fixture-owned"
+        loop = next(n for n in ast.walk(TREE) if isinstance(n, ast.For)
+                    and isinstance(n.target, ast.Tuple)
+                    and [t.id for t in n.target.elts if isinstance(t, ast.Name)]
+                    == ["kind", "number", "at", "expected_name"])
+        code = ast.fix_missing_locations(ast.Module(body=[copy.deepcopy(loop)], type_ignores=[]))
+        for kind in ("qemu", "lxc"):
+            for description, passed in ((label, True), (label + "\n", True),
+                                        (label + "\n\n", False), (label + " ", False),
+                                        (label + "\nforeign", False)):
+                with self.subTest(kind=kind, description=description):
+                    calls = []
+                    namespace = {**SUBJECT.__dict__, "label": label, "root": object(),
+                                 "created": [(kind, 970, "pve", label + "-970")],
+                                 "cleanup_errors": [], "rows": lambda: [{"vmid": 970}],
+                                 "config": lambda *_: {
+                                     "name" if kind == "qemu" else "hostname": label + "-970",
+                                     "description": description},
+                                 "task": lambda *args, **kwargs: calls.append((args, kwargs))}
+                    exec(compile(code, "gap_reassignment.py", "exec"), namespace)
+                    self.assertEqual(not namespace["cleanup_errors"], passed)
+                    self.assertEqual(bool(calls), passed)
 
 
 if __name__ == "__main__":
