@@ -606,6 +606,7 @@ class Rights:
         self.known, self.unused = {}, {}  # what ask found, and see below
         self.vague = {}  # paths where nobody can tell if it can use a right above, and that one
         self.doubts = {}  # all paths where an entry could prevent that, for each of these
+        self.held_by = {}  # the hidden groups that may be the reason, and if a pool may be one
         self.trusts = ()  # those of them where it takes for granted that it can
         self.members = None  # the pools of every path, if it does not see the permissions
 
@@ -690,11 +691,14 @@ class Rights:
             after = self.world.with_entry(self.who, above)
             if "Permissions.Modify" not in after.privs(self.who, path):
                 return False
-            unsure += [path] if not self.now and after.denying(self.who, path) else []
+            pool = not self.now and bool(after.denying(self.who, path))
+            unsure += [path] if pool else []
             if not self.now:
                 parts = path.split("/")
                 between = ["/".join(parts[:n]) for n in range(above.count("/") + 2, len(parts) + 1)]
-                if any(self.world.may_count(self.who, there) for there in between):
+                hold = {n for there in between for n in after.may_count(self.who, there)}
+                self.held_by[path] = hold, pool
+                if hold:
                     unsure = [path]
         else:
             parts = end[len(above) + 1 :].split("/")
@@ -740,15 +744,19 @@ class Rights:
         if not above:
             return None, None
         there = f"on {' or '.join(self.doubts[path])}"
-        return f"Permissions.Modify on {above}", self.unless(self.may_deny(path), there)
+        return f"Permissions.Modify on {above}", self.unless(self.may_deny(path), there, path)
 
     def may_deny(self, path):
         """Could a pool take away what it gives itself here? If so, it has no rights there now."""
+        if self.world:
+            return self.held_by.get(path, ((), False))[1]
         return bool(self.MEMBER.fullmatch(path)) and not self.plain(path)
 
-    def unless(self, denied, there):
+    def unless(self, denied, there, *paths):
         """The condition for a right from above, see goes_down. denied is what may_deny says."""
         entry = [] if self.world else [f"it and its groups have no entry {there}"]
+        hold = {name for path in paths for name in self.held_by.get(path, ((), False))[0]}
+        entry += [f"{user_of(self.who)} is not in {named('group', hold)}"] if hold else []
         return f"if {' and '.join(entry + ['no pool takes these rights away'] * denied)}"
 
     def may_give(self, *paths):
@@ -763,7 +771,7 @@ class Rights:
             there = f"on {' or '.join(there)}"
             yield (
                 f"it can give itself every right on {', '.join(some[:SHOWN])}{more} with "
-                f"{min(self.stays[above])} on {above}, {self.unless(denied, there)}"
+                f"{min(self.stays[above])} on {above}, {self.unless(denied, there, *some)}"
             )
 
     def pools_to_see(self):
@@ -868,6 +876,7 @@ class World:
         self.guessed = {}  # the pools that check knew before it added one that fits, by path
         self.also_in = {}  # those that a path may be in besides this one
         self.wrong = set()  # paths with less than this says, for a reason that it does not see
+        self.first = None  # the permissions of now, before any change
         self.open_token = False  # it does not know if the token that asks has limits
         self.unseen = set()  # groups with members that it may not see
         self.unread = set()  # pools with members that could not be read
@@ -1044,16 +1053,21 @@ class World:
         self.maybe_in[path] = fits
 
     def may_count(self, who, path):
-        """The groups with an entry on a path where a token has no right now, if its user may be in
-        them. A token does not see these groups. Without limits, it would have the rights of their
-        roles now, so only those without any are left.
+        """The groups with an entry on a path that a token does not see, if its user may be in
+        them, and if this would then leave it less there. It has to fit to the rights of now.
         """
-        entries, limited = self.acl.get(path, {}), self.limited.get(who, True)
-        return [
-            name for name in sorted(self.unseen) if token_of(who) and ("group", name) in entries
-            and (limited or "NoAccess" in entries["group", name]
-                 or not any(self.roles.get(role) for role in entries["group", name]))
-        ]
+        entries, me, first, found = self.acl.get(path, {}), user_of(who), self.first or self, []
+        for name in sorted(self.unseen) if token_of(who) and me not in self.settled else ():
+            if ("group", name) in entries and me not in self.groups.get(name, ()):
+                now, after = (world.changed(groups={**world.groups, name: {me}})
+                              for world in (first, self))
+                kept = {role: first.roles.get(role, set()) for role in entries["group", name]
+                        if role not in self.own_roles(who)}
+                after.roles = {**after.roles, **kept}
+                if (now.privs(who, path).keys() == first.privs(who, path).keys()
+                        and self.privs(who, path).keys() - after.privs(who, path).keys()):
+                    found.append(name)
+        return found
 
     def hidden(self, who):
         """The pools whose members this account does not see, None for one without a name.
@@ -1205,7 +1219,7 @@ def read_world(api, user, rights):
     ]
     worlds = [world for world in worlds if world.fits(user, rights)]
     if worlds:  # the first one has limits, which is sure to be right
-        worlds[0].open_token = len(worlds) > 1
+        worlds[0].open_token, worlds[0].first = len(worlds) > 1, worlds[0]
         worlds[0].unseen, worlds[0].doubtful, worlds[0].unread = unseen, doubtful, unread
     return worlds[0] if worlds else None
 
@@ -1776,6 +1790,14 @@ def asked(path, privilege):
     return not kinds or privilege.split(".")[0] in ("Permissions", *kinds.split())
 
 
+MADE_UP = r"\bnew-\d+@[\w.-]+"  # see new_name
+
+
+def new_name(realm):
+    """A name for a user that it can create, which nobody has yet."""
+    return f"new-{random.randrange(10**9)}@{realm}"
+
+
 class Climb:
     """Finds out what the account can turn itself into by changing roles, groups and users.
 
@@ -1873,7 +1895,7 @@ class Climb:
     def next(self, state, did, *needs, only=None, since=None, **new):
         """The state after one more change."""
         who, world = user_of(new.get("who", state.who)), new.get("world", state.world)
-        if who != user_of(state.who):
+        if new.get("who", state.who) != state.who:
             hold = self.holding(world, who)
             only = also(only, f"if {who} is not in {named('group', hold)}" if hold else None)
         new = state._replace(
@@ -2004,9 +2026,7 @@ class Climb:
             """The condition if a group that a token does not see, but whose member its user may
             be, would leave it without what this change gives it somewhere.
             """
-            hold = {name for path in world.acl if me not in world.settled
-                    for name in world.may_count(who, path)
-                    if after.privs(who, path) and not rights.ask(path)}
+            hold = {name for path in world.acl for name in after.may_count(who, path)}
             return f"if {me} is not in {named('group', sorted(hold))}" if hold else None
 
         editor = can("/access", "Sys.Modify")
@@ -2121,7 +2141,7 @@ class Climb:
             if kind == "pve" and right:
                 passwords[realm] = right
         for realm, right in itertools.islice(passwords.items(), 1):
-            new = f"new-{random.randrange(10**9)}@{realm}"
+            new = new_name(realm)
             any_group = sorted(set(editable) - self.strong or editable)[:1]
             for chosen in [*self.mixes(world, useful), *([any_group] if gifts else [])]:
                 did, needs, only = self.passwords.create(realm), [everyone], None
@@ -2270,7 +2290,7 @@ class Climb:
             joins = {min(outside): set()}
         for realm, names in sorted(joins.items()):
             did = self.passwords.sends(realm, "openid")
-            new = f"new-{random.randrange(10**9)}@{realm}"
+            new = new_name(realm)
             for chosen in [*self.mixes(world, names), *([()] if gifts else [])]:
                 lost = [name for name in chosen if ("group", name) in world.gone]
                 again = f", let it create {named('group', lost)} again" if lost else ""
@@ -2427,7 +2447,8 @@ class Climb:
         last = dict(last or {"how": None, "needs": []})
         did = filter(None, [*(did or put for did in state.did), last["how"]])
         only = also(state.only, last.pop("only", None))
-        return {**last, **way(" and ".join(did), *state.needs, *last["needs"], only=only)}
+        did = re.sub(MADE_UP, "this new user", " and ".join(did))
+        return {**last, **way(did, *state.needs, *last["needs"], only=only)}
 
 
 def switched_off(account):

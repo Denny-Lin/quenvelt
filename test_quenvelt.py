@@ -48,6 +48,23 @@ ROLES = [  # as every account sees them, but shorter
 ]
 
 
+def setUpModule():
+    """In every test, the report can be printed, and no privilege or condition in it is empty.
+    It has no name that the program made up.
+    """
+    examine = quenvelt.examine
+
+    def checked(*args, **more):
+        report = examine(*args, **more)
+        wrong = re.search(r".*(\bif *(\)|,|$)|\bNone\b|\bnew-\d+@).*", quenvelt.show(report), re.M)
+        if wrong:
+            raise AssertionError(f"not a whole sentence: {wrong[0]}")
+        return report
+
+    quenvelt.examine = checked
+    unittest.addModuleCleanup(setattr, quenvelt, "examine", examine)
+
+
 class Fake:
     """Answers GET requests from a dictionary. A missing path is refused with 403.
 
@@ -12686,6 +12703,65 @@ class Changes(unittest.TestCase):
                                  **{"/version": {"version": "8.4.21"}}).examine()["full_control"]
             self.assertEqual([step.get("only") for step in found], [None], found)
 
+    def test_the_condition_of_a_group_that_a_token_does_not_see(self):
+        """It names the group, also if the token has some right there now, or if a pool could be
+        the reason as well.
+        """
+        token, hidden = "bob@pve!backup", 'if bob@pve is not in the group "staff"'
+        roles = {"Edit": ["Sys.Modify", "Sys.Audit"], "Audit": ["Sys.Audit"], "Give": [ADMIN],
+                 "Store": [*WHOLE_STORAGE, *SPACE], "Empty": []}
+
+        def both(role, path, stays=1):
+            return [entry(who, role, path, stays) for who in ("bob@pve", token)]
+
+        def look(*acl, version="9.3.1", sep=1, **more):
+            return self.cluster(*acl, who=(), roles=roles, groups={"staff": {"bob@pve"}},
+                                user=token, limited={token: sep},
+                                **{"/version": {"version": version}, **more}).examine()
+
+        edits = [*both("Edit", "/access", 0), *both("See", "/vms")]
+        gives = [*edits, *both("Give", "/vms", 0)]
+        for acl, role, want in (
+            (edits, "PVEVMUser", [hidden]), (gives, "PVEVMUser", [hidden]),
+            # It also changes the role See, so that this entry gives every right as well.
+            (edits, "See", [None]), (gives, "See", [hidden, None]),
+        ):
+            ways = look(*acl, entry("staff", role, "/vms/100"))["guests"][0]["ways"]
+            self.assertEqual([step.get("only") for step in ways], want, ways)
+
+        stores = {"/nodes/one/storage": [BACKUPS],
+                  "/nodes/one/storage/bk/content?backup": [backup(100, 1), backup(100, 2)]}
+        report = look(*both("Audit", "/access", 0), *both("Give", "/vms", 0),
+                      *both("Store", "/storage"), entry("staff", "NoAccess", "/vms/100"), **stores)
+        found = [step for place in report["backups"] for step in place["ways"]]
+        found += report["guests"][0]["ways"]
+        self.assertEqual({step.get("only") for step in found if "every right" in step["how"]
+                          or "VM.Backup" not in str(step["needs"])} - {None}, {hidden}, found)
+        self.assertNotIn("no pool takes", quenvelt.show(report))
+
+        report = look(*both("Edit", "/access", 0), entry("staff", "Empty", "/access/groups"),
+                      version="8.4.21", sep=0)
+        self.assertEqual([step.get("only") for step in report["full_control"]],
+                         ["if it and its groups have no entry on /access/groups"])
+
+    def test_a_token_that_logs_in_as_its_user(self):
+        """The user is somebody else than the token: it may not know the groups of both."""
+        roles = {"Audit": ["Sys.Audit"], "Realms": ["Realm.Allocate"], "Give": [ADMIN]}
+        for kind, version, name in itertools.product(
+            ("openid", "ldap"), ("8.4.21", "9.3.1"), ("bob@corp", "eve@corp")
+        ):
+            token = f"{name}!backup"
+            acl = [entry(who, role, path, stays) for who in (name, token) for role, path, stays in (
+                ("Audit", "/access", 0), ("Realms", "/access/realm", 1))]
+            ways = self.ways(
+                *acl, entry("bob@corp", "Give", "/vms"), entry("staff", "NoAccess", "/vms/100"),
+                who=(), roles=roles, groups={"staff": {"bob@corp"}}, user=token,
+                limited={token: 1}, **{"/version": {"version": version},
+                                       "/access/domains": [{"realm": "corp", "type": kind}]})
+            self.assertTrue(ways, (kind, version, name))
+            for step in ways:
+                self.assertIn('if bob@corp is not in the group "staff"', step["only"])
+
     def test_a_login_into_a_group_that_may_be_gone(self):
         roles = {"Audit": ["Sys.Audit"], "Realms": ["Realm.Allocate"]}
         acl = [entry("bob@pve", "Realms", "/access/realm"), entry("x-corp", "Administrator")]
@@ -12697,6 +12773,12 @@ class Changes(unittest.TestCase):
             how = found[0]["how"]
             self.assertIn(f'let it create the group "x-corp" {"again" if stays else "if missing"} '
                           'and log in as a new user in the group "x-corp"', how)
+        acl = [entry("bob@pve", "Audit", "/access", 0), acl[0], entry("top", "Administrator"),
+               entry("x-corp", "PVEUserAdmin", "/access")]
+        found = self.cluster(*acl, who=(), roles=roles, groups={"top": set()}, **{
+            "/access/domains": [{"realm": "corp", "type": "openid"}],
+            "/access/users": [{"userid": "bob@pve"}]}).examine()["full_control"]
+        self.assertIn('and add this new user to the group "top"', found[0]["how"])
 
     def test_which_groups_a_user_leaves(self):
         """A move to other groups says so, even if the user only has to leave one."""
