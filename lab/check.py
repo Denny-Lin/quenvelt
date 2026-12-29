@@ -2006,6 +2006,7 @@ resource "proxmox_vm_qemu" "test" {
   scsihw                 = "virtio-scsi-pci"
   boot                   = "order=scsi0"
   define_connection_info = false
+  POOL
   cpu {
     type = "qemu64"
   }
@@ -2031,7 +2032,7 @@ resource "proxmox_vm_qemu" "test" {
 """
 
 
-def terraform_itself(title, name, secret, extra="", refused=""):
+def terraform_itself(title, name, secret, extra="", refused="", pool=""):
     """Terraform clones a guest and starts it, changes the copy and deletes it."""
     if not shutil.which("terraform"):
         print("  Terraform is not installed here")
@@ -2039,7 +2040,7 @@ def terraform_itself(title, name, secret, extra="", refused=""):
     os.makedirs("work/terraform", exist_ok=True)
     size = re.search(r"scsi0:.*size=(\w+)", node("qm config 101"))[1]
     with open("work/terraform/main.tf", "w") as file:
-        file.write(MACHINE.replace("SIZE", size).replace("EXTRA", extra))
+        file.write(MACHINE.replace("SIZE", size).replace("EXTRA", extra).replace("POOL", f'pool = "{pool}"' if pool else ""))
 
     def run(*words):
         done = subprocess.run(["terraform", "-chdir=work/terraform", *words, "-no-color"], capture_output=True, text=True, timeout=900,
@@ -2061,6 +2062,50 @@ def terraform_itself(title, name, secret, extra="", refused=""):
     same(f"{title}: destroy", run("destroy", "-auto-approve", "-var=text=second"), 0)
     same(f"{title}: is gone", "940" in node("qm list"), False)
     node("qm stop 940; qm destroy 940", check=False)
+
+
+def terraform_scoped():
+    """The role from the documentation again, but on smaller paths than /."""
+    names = TERRAFORM.replace("Pool.Allocate ", "Pool.Allocate Pool.Audit ")
+    unchecked = "pm_minimum_permission_check = false"
+    node("pveum user delete terraform-prov@pve; pveum role delete TerraformProv", check=False)
+    node(f'pveum role add TerraformProv -privs "{names}"; pveum user add terraform-prov@pve')
+    # A token of its own rights, whose user has none
+    t = token("terraform-prov@pve", "mytoken", 1, ("/vms", "TerraformProv"))
+    show = lambda: print(node("pveum user token permissions terraform-prov@pve mytoken | cut -c1-90"))
+    c = Client(*t)
+    show()
+    same("scoped, user without rights: sees no guests", len(c("GET", "/cluster/resources", type="vm")[1]), 0)
+    # Without a password nobody can log in as the user.
+    same("scoped: no login", c("POST", "/access/ticket", username="terraform-prov@pve", password="")[0] in (400, 401), True)
+    for path in ("/vms", "/storage/disks", "/sdn"):
+        for who in ("--users terraform-prov@pve", "--tokens 'terraform-prov@pve!mytoken'"):
+            node(f"pveum acl modify {path} {who} --roles TerraformProv")
+    show()
+    r = look(*t)
+    same("scoped: full control", full(r), [])
+    same("scoped: guests", [g["id"] for g in r["guests"]], [100, 101, 102, 200, 201])
+    same("scoped: own role", c("PUT", "/access/roles/TerraformProv", privs=names.replace(" ", ","))[0], 403)
+    terraform_itself("terraform scoped, with the check", *t, refused="permissions")
+    terraform_itself("terraform scoped", *t, unchecked)
+    # Rights that come through a group
+    node("pveum group add terra; pveum acl modify /nodes --groups terra --roles PVEAuditor; pveum acl modify /nodes "
+         "--tokens 'terraform-prov@pve!mytoken' --roles PVEAuditor; pveum user modify terraform-prov@pve --groups terra")
+    show()
+    # Only the guests of one pool
+    node("pveum acl delete /vms --users terraform-prov@pve --roles TerraformProv; "
+         "pveum acl delete /vms --tokens 'terraform-prov@pve!mytoken' --roles TerraformProv")
+    print(node("pvesh get /pools --output-format json; grep -n pool /etc/pve/user.cfg"))
+    node("pvesh create /pools --poolid terra; pvesh set /pools --poolid terra --vms 101 --allow-move 1")
+    for who in ("--users terraform-prov@pve", "--tokens 'terraform-prov@pve!mytoken'"):
+        node(f"pveum acl modify /pool/terra {who} --roles TerraformProv")
+    r = look(*t)
+    same("scoped to a pool: full control", full(r), [])
+    same("scoped to a pool: guests", [g["id"] for g in r["guests"]], [101])
+    terraform_itself("terraform scoped to a pool", *t, unchecked, pool="terra")
+    print(node("ls -l /var/log/pve/access.log /var/log/pveproxy/access.log 2>&1; grep terraform-prov /var/log/pveproxy/access.log | tail -2", check=False))
+    node("pvesh set /pools --poolid terra --vms 101 --delete 1; pvesh delete /pools --poolid terra; pveum user delete terraform-prov@pve; "
+         "pveum group delete terra; pveum role delete TerraformProv", check=False)
 
 
 def terraform_guide():  # the roles in the docs of the providers
@@ -5648,7 +5693,7 @@ def main():
     only, part = sys.argv[1:], os.environ.get("PART")
     cases = (missing_realm_accounts, disk_reassignment_paths, fixed_disk_helpers, disk_copy_folder_helper, settings_across_pools, split_template_destinations, creation_starts_a_container, restore_without_a_missing_cd, boot_an_already_attached_cd, complementary_guest_permissions, password_before_group_deletion,
                  withdrawn_change, back_to_a_snapshot, folder_and_memory, folder_with_a_new_guest, copy_opens_all, containers_open_disks, new_guest_opens_a_disk, monitor_keys, passing_on, groups_of_a_provider, permissions_of_the_gone, groups_that_a_token_does_not_see, example, auditor, user_manager, user_manager_seeing, helpdesk, permission_editor, roles_that_can_change, groups_that_change_their_role, groups_on_the_same_path, hotplug_switched_off,
-                 terraform, terraform_guide, bpg_guide,
+                 terraform, terraform_guide, terraform_scoped, bpg_guide,
                  monitoring, tenant, customer_without_new_guests, backup_server, commvault, pool_and_group, vm_user, vm_admin, cloud_init_by_network, hidden_guest,
                  container_shell, backup_user, store_admin, entries_of_one, backups_of_the_same_time, pool_in_a_pool, backup_token, copier, renewer, container_cloner,
                  cloner, agent_switched_off, asleep, name_with_a_mark, other_cd, boot_menu, without_a_screen, deleted_guest, over_its_own_guest,
