@@ -2077,7 +2077,12 @@ def terraform_scoped():
     show()
     same("scoped, user without rights: sees no guests", len(c("GET", "/cluster/resources", type="vm")[1]), 0)
     # Without a password nobody can log in as the user.
-    same("scoped: no login", c("POST", "/access/ticket", username="terraform-prov@pve", password="")[0] in (400, 401), True)
+    for word in ("x", "terraform-prov"):
+        try:
+            Client("terraform-prov@pve", word)
+            same("scoped: login", True, False)
+        except AssertionError as error:
+            same("scoped: no login", error.args[0][1], 401)
     for path in ("/vms", "/storage/disks", "/sdn"):
         for who in ("--users terraform-prov@pve", "--tokens 'terraform-prov@pve!mytoken'"):
             node(f"pveum acl modify {path} {who} --roles TerraformProv")
@@ -2095,7 +2100,6 @@ def terraform_scoped():
     # Only the guests of one pool
     node("pveum acl delete /vms --users terraform-prov@pve --roles TerraformProv; "
          "pveum acl delete /vms --tokens 'terraform-prov@pve!mytoken' --roles TerraformProv")
-    print(node("pvesh get /pools --output-format json; grep -n pool /etc/pve/user.cfg"))
     node("pvesh create /pools --poolid terra; pvesh set /pools --poolid terra --vms 101 --allow-move 1")
     for who in ("--users terraform-prov@pve", "--tokens 'terraform-prov@pve!mytoken'"):
         node(f"pveum acl modify /pool/terra {who} --roles TerraformProv")
