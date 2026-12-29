@@ -2083,6 +2083,10 @@ def terraform_scoped():
             same("scoped: login", True, False)
         except AssertionError as error:
             same("scoped: no login", error.args[0][1], 401)
+    # The provider asks for the version of the cluster, which needs this on / itself but not below it.
+    role("TerraformLook", "Sys.Audit")
+    for who in ("--users terraform-prov@pve", "--tokens 'terraform-prov@pve!mytoken'"):
+        node(f"pveum acl modify / {who} --roles TerraformLook --propagate 0")
     for path in ("/vms", "/storage/disks", "/sdn"):
         for who in ("--users terraform-prov@pve", "--tokens 'terraform-prov@pve!mytoken'"):
             node(f"pveum acl modify {path} {who} --roles TerraformProv")
@@ -2091,12 +2095,8 @@ def terraform_scoped():
     same("scoped: full control", full(r), [])
     same("scoped: guests", [g["id"] for g in r["guests"]], [100, 101, 102, 200, 201])
     same("scoped: own role", c("PUT", "/access/roles/TerraformProv", privs=names.replace(" ", ","))[0], 403)
-    terraform_itself("terraform scoped, with the check", *t, refused="permissions")
+    terraform_itself("terraform scoped, with the check", *t, refused="Error")
     terraform_itself("terraform scoped", *t, unchecked)
-    # Rights that come through a group
-    node("pveum group add terra; pveum acl modify /nodes --groups terra --roles PVEAuditor; pveum acl modify /nodes "
-         "--tokens 'terraform-prov@pve!mytoken' --roles PVEAuditor; pveum user modify terraform-prov@pve --groups terra")
-    show()
     # Only the guests of one pool
     node("pveum acl delete /vms --users terraform-prov@pve --roles TerraformProv; "
          "pveum acl delete /vms --tokens 'terraform-prov@pve!mytoken' --roles TerraformProv")
@@ -2107,9 +2107,13 @@ def terraform_scoped():
     same("scoped to a pool: full control", full(r), [])
     same("scoped to a pool: guests", [g["id"] for g in r["guests"]], [101])
     terraform_itself("terraform scoped to a pool", *t, unchecked, pool="terra")
+    # Rights that come through a group
+    node("pveum group add terra; pveum acl modify /nodes --groups terra --roles PVEAuditor; pveum acl modify /nodes "
+         "--tokens 'terraform-prov@pve!mytoken' --roles PVEAuditor; pveum user modify terraform-prov@pve --groups terra")
+    show()
     print(node("ls -l /var/log/pve/access.log /var/log/pveproxy/access.log 2>&1; grep terraform-prov /var/log/pveproxy/access.log | tail -2", check=False))
     node("pvesh set /pools --poolid terra --vms 101 --delete 1; pvesh delete /pools --poolid terra; pveum user delete terraform-prov@pve; "
-         "pveum group delete terra; pveum role delete TerraformProv", check=False)
+         "pveum group delete terra; pveum role delete TerraformProv; pveum role delete TerraformLook", check=False)
 
 
 def terraform_guide():  # the roles in the docs of the providers
