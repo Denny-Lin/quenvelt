@@ -1103,6 +1103,62 @@ class Guests(unittest.TestCase):
         self.assertEqual([(step["needs"], step.get("only")) for step in found],
                          [(["VM.Console", "VM.PowerMgmt"], None)])
 
+    def test_a_transient_cluster_state_uses_the_current_node_state(self):
+        chip = {"ostype": "l26", "tpmstate0": "disks:vm-100-disk-1",
+                "scsi0": "disks:vm-100-disk-0"}
+        new = ["VM.Allocate", "VM.PowerMgmt", "VM.Console"]
+        answers = ({"status": "stopped"}, {"status": "running"}, {"status": "prelaunch"},
+                   quenvelt.Refused(500, "broken"), quenvelt.NoAnswer("late"))
+        for version, cached, now, power in itertools.product(
+            ("8.4.21", "9.3.1"), ("prelaunch", "paused", "unknown", None), answers,
+            (False, True),
+        ):
+            with self.subTest(version=version, cached=cached, now=now, power=power):
+                mine = ["VM.Clone", *(["VM.PowerMgmt"] if power else [])]
+                report = self.examine({"/vms/100": mine, "/storage/disks": [AUDIT, *SPACE]},
+                                      chip, new=new, stores=[DISKS], version=version,
+                                      guest={"status": cached}, **{
+                    "/nodes/one/qemu/100/status/current": now,
+                })
+                found = report["guests"][0]
+                expected = now.get("status") if isinstance(now, dict) else None
+                expected = expected if expected in ("running", "stopped") else "unknown"
+                self.assertEqual(found["status"], expected)
+                if isinstance(now, quenvelt.NoAnswer):
+                    self.assertEqual(found["ways"], [])  # the node is marked unavailable
+                    self.assertTrue(any("late" in note for note in
+                                        [*report["notes"], *found["unknown"]]))
+                    continue
+                self.assertEqual(len(found["ways"]), 1)
+                step = found["ways"][0]
+                stop = expected != "stopped"
+                self.assertEqual(step["how"].startswith("stop it"), power and stop)
+                self.assertEqual("once somebody stops it" in step.get("only", ""),
+                                 stop and not power)
+
+    def test_a_transient_state_does_not_hide_restoring_into_another_pool(self):
+        config = {"agent": 1, "ostype": "l26", "boot": "order=scsi0",
+                  "ide2": "disks:vm-100-cloudinit,media=cdrom",
+                  "scsi0": "disks:vm-100-disk-0", "net0": "virtio=AA:BB,bridge=vmbr0"}
+        for version, cached in itertools.product(("8.4.21", "9.3.1"), ("prelaunch", "paused")):
+            with self.subTest(version=version, cached=cached):
+                agent = "VM.Monitor" if version.startswith("8") else AGENT_RIGHT
+                paths = {
+                    "/pool/zoo": ["Pool.Audit", "VM.Audit", "VM.Backup", "VM.Config.Network"],
+                    "/pool/lab": ["Pool.Audit", "VM.Audit", "VM.PowerMgmt", agent],
+                    "/storage/bk": SPACE, "/storage/disks": SPACE,
+                    "/sdn/zones/localnetwork/vmbr9": ["SDN.Use"],
+                }
+                found = self.ways(["VM.Backup", "VM.Config.Network"], config, paths=paths,
+                                  stores=[BACKUPS, DISKS], version=version,
+                                  guest={"pool": "zoo", "status": cached}, **{
+                    "/nodes/one/network": [],
+                    "/nodes/one/qemu/100/status/current": {"status": "stopped"},
+                })
+                restores = [step for step in found if "in the pool lab" in step["how"]]
+                self.assertTrue(restores, found)
+                self.assertNotIn("once somebody stops it", restores[0].get("only", ""))
+
     def test_a_copy_of_a_guest_without_news(self):
         """It may run, and then the server does not clone every guest."""
         new = ["VM.Allocate", "VM.PowerMgmt", "VM.Console"]
