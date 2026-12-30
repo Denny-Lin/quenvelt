@@ -5256,8 +5256,27 @@ class Guests:
         only = also(unsure, step.get("only"), version.before(rule) if starts else None)
         return Opening(["Permissions.Modify"] if every else inside, more, only, inline=inline)
 
+    @staticmethod
+    def prepare_restore(config, mine):
+        """Settings after clearing protection, and the privilege for that preceding change."""
+        if config is not None and is_on(config.get("protection")):
+            right = held(mine, "VM.Config.Options")
+            if right:
+                return {**config, "protection": 0}, right
+        return config, None
+
+    @staticmethod
+    def unprotected_ways(ways, right):
+        """Keep clearing the old guest's protection before the restore changes its settings."""
+        return [
+            {**step, "how": "remove its protection, " + step["how"],
+             "needs": list(dict.fromkeys([right, *step["needs"]]))}
+            for step in ways
+        ] if right else ways
+
     def overwrite_ways(self, guest, config, mine):
         """Restore a container over itself, which sets a new root password or SSH key."""
+        config, unprotect = self.prepare_restore(config, mine)
         right = next((name for name in ("VM.Backup", "VM.Allocate") if name in mine), None)
         node = guest.get("node")
         version, sets = self.release(node), RESTORE_SETS_PASSWORD
@@ -5314,7 +5333,7 @@ class Guests:
             only = also(only, lock_of(guest))
             then = without_users(saved)
             ways.append(way(how, *needs, *change, *more, disk, *nets, only=only, then=then))
-        return best(ways)
+        return best(self.unprotected_ways(ways, unprotect))
 
     def pool_ways(self, guest, config, sources, mine):
         """Restore a backup over the same guest, which puts it into a pool of the account.
@@ -5323,6 +5342,7 @@ class Guests:
         the right to make a guest in this pool. If the guest is in another pool, it is then in
         both, and the first one in the alphabet counts.
         """
+        config, unprotect = self.prepare_restore(config, mine)
         home, node, settings = guest.get("pool"), guest.get("node"), config or {}
         version, rule = self.release(node), STRICTER[guest["type"]]
         if guest.get("template") or guest.get("status") == "deleted":
@@ -5378,7 +5398,7 @@ class Guests:
                 needs=[*before, *source.needs], only=also(source.only, known)
             )
             found += self.copy_ways(guest, config, [source], lambda node: places, "itself")
-        return best(found)
+        return best(self.unprotected_ways(found, unprotect))
 
     def itself_ways(self, guest, config, sources, mine, every=False):
         """Restore the guest over itself, which brings back the settings in the backup.
@@ -5386,6 +5406,7 @@ class Guests:
         Older versions can start it then as well, and do not ask for the right to do that. With
         every, this returns not only the best way, see restored_machines.
         """
+        config, unprotect = self.prepare_restore(config, mine)
         right = next((name for name in ("VM.Backup", "VM.Allocate") if name in mine), None)
         settings, status = config or {}, guest.get("status")
         if guest.get("template") or status == "deleted" or is_on(settings.get("protection")):
@@ -5399,6 +5420,7 @@ class Guests:
             source = source._replace(needs=[right, *source.needs], only=only)
             places = functools.partial(self.copy_ways, guest, config, [source], lambda _: [place])
             found += places("itself", every)
+        found = self.unprotected_ways(found, unprotect)
         return found if every else best(found)
 
     def as_before(self, guest):
@@ -7573,10 +7595,17 @@ class Guests:
                     known = also(known, f"if guest {number} is not protected")
                 known = also(known, self.frees(guest, config)) or None
                 same = (guest["type"], guest["node"], frozenset(mine), known is None)
-                if not is_on((config or {}).get("protection")) and seen.get(same, 0) < 2:
+                protected = is_on((config or {}).get("protection"))
+                unprotect = held(mine, "VM.Config.Options") if protected else None
+                if (not protected or unprotect) and seen.get(same, 0) < 2:
                     seen[same] = seen.get(same, 0) + 1
                     words = f"over guest {number}, which is then lost,"
-                    place = Place(words, f"guest {number}", mine, [right], known, stop, mine)
+                    needs = [right]
+                    if unprotect:
+                        words = (f"over guest {number} after removing its protection, "
+                                 "which is then lost,")
+                        needs.append(unprotect)
+                    place = Place(words, f"guest {number}", mine, needs, known, stop, mine)
                     self.targets.setdefault(same[:2], []).append(place)
         for targets in self.targets.values():
             targets.sort(key=lambda place: place.known is not None)
