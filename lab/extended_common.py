@@ -120,13 +120,23 @@ def task(client, method, path, *, seconds=1200, **params):
     raise RuntimeError("task timed out: " + endpoint)
 
 
-def qga(client, at, number, script, *, seconds=180, executable="/bin/sh"):
+def qga(client, at, number, script, *, seconds=180, executable="/bin/sh", arguments=None,
+        retry_status_timeout=False):
     base = f"/nodes/{at}/qemu/{number}/agent"
-    status, value = client("POST", base + "/exec", command=executable, input_data=script)
+    params = dict(command=[executable, *arguments] if arguments is not None else executable)
+    if script is not None:
+        params["input_data"] = script
+    status, value = client("POST", base + "/exec", **params)
     assert status == 200, (status, value)
     end = time.monotonic() + seconds
     while time.monotonic() < end:
         status, result = client("GET", base + "/exec-status", pid=value["pid"])
+        if (retry_status_timeout and status == 500 and "guest-exec-status" in str(result)
+                and "got timeout" in str(result)):
+            emit("AGENT_STATUS_WAIT", dict(node=at, vmid=number, pid=value["pid"],
+                                           response=str(result)[:500]))
+            time.sleep(2)
+            continue
         assert status == 200, (status, result)
         if result.get("exited"):
             assert result.get("exitcode") == 0 and not result.get("out-truncated"), result

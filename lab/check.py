@@ -52,15 +52,21 @@ class Client:
 
     def __call__(self, method, path, /, **params):
         literal = {"base_dn", "user_attr"}  # LDAP uses underscores for these API parameters.
-        text = urllib.parse.urlencode({k if k in literal else k.replace("_", "-"): v
-                                      for k, v in params.items()})
+        values = {k if k in literal else k.replace("_", "-"): v
+                  for k, v in params.items()}
+        text = urllib.parse.urlencode(values)
         url = f"https://{HOST}:{PORT}/api2/json{path}"
         body = None
         if method in ("GET", "DELETE"):
             url += "?" + text if text else ""
+        elif any(isinstance(value, (list, dict)) for value in values.values()):
+            body = json.dumps(values).encode()
         else:
             body = text.encode()
-        ask = urllib.request.Request(url, body, self.head, method=method)
+        headers = dict(self.head)
+        if body is not None and any(isinstance(value, (list, dict)) for value in values.values()):
+            headers["Content-Type"] = "application/json"
+        ask = urllib.request.Request(url, body, headers, method=method)
         try:
             with urllib.request.urlopen(ask, context=TLS, timeout=120) as answer:
                 return answer.status, json.loads(answer.read())["data"]

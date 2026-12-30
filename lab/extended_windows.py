@@ -1,4 +1,5 @@
 """Boot a real evaluation guest, then observe SYSTEM access and Windows authentication."""
+import base64
 import hashlib
 import json
 import os
@@ -23,7 +24,10 @@ def powershell(client, number, body, *, seconds=180):
     script = ("$ErrorActionPreference='Stop'; try { $v = & { " + body +
               " }; [Console]::WriteLine(('EX'+'TENDED_JSON:')+($v|ConvertTo-Json -Compress -Depth 8)) "
               "} catch { [Console]::Error.WriteLine($_.ToString()); exit 1 }\n")
-    output = qga(client, "pve", number, script, executable=POWERSHELL, seconds=seconds)
+    encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+    output = qga(client, "pve", number, None, executable=POWERSHELL, seconds=seconds,
+                 arguments=["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+                 retry_status_timeout=True)
     values = [json.loads(line[len("EXTENDED_JSON:"):]) for line in output.splitlines()
               if line.startswith("EXTENDED_JSON:")]
     assert len(values) == 1, output[-3000:]
