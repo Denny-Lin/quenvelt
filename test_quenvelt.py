@@ -11751,6 +11751,32 @@ class WholeAnswers(unittest.TestCase):
 class Changes(unittest.TestCase):
     """What an account can do after it changed groups, users or roles, step by step."""
 
+    def test_a_smaller_propagated_role_survives_a_larger_local_role(self):
+        for version in ("8.4.21", "9.3.1"):
+            agent = "VM.Monitor" if version.startswith("8") else AGENT_RIGHT
+            acl = [entry("bob@pve", "PVEAuditor", "/access"),
+                   entry("bob@pve", "Users", "/access/groups/helpers"),
+                   entry("bob@pve", "Realm", "/access/realm/pve"),
+                   entry("bob@pve", "Local", "/pool/a", 0),
+                   entry("bob@pve", "Agent", "/pool/a", 1),
+                   entry("bob@pve", "Observe", "/pool", 1),
+                   entry("bob@pve", "NoAccess", "/vms/100")]
+            roles = {"Local": ["Pool.Allocate", "Pool.Audit", "VM.Audit", agent],
+                     "Agent": ["Pool.Audit", "VM.Audit", agent], "Observe": ["Pool.Audit"],
+                     "Users": ["User.Modify"], "Realm": ["Realm.AllocateUser"]}
+            cluster = Cluster("bob@pve", acl, roles, groups={"helpers": set()},
+                              pools={"a": [], "a/b": ["/vms/100"]}, **{
+                                  "/version": {"version": version},
+                                  "/access/users": [{"userid": "bob@pve"}],
+                                  "/cluster/resources": [guest(100)],
+                                  "/nodes/one/qemu/100/config": quenvelt.Refused(403, "NoAccess"),
+                                  "/nodes/one/storage": [],
+                              })
+            found = [w for g in cluster.examine()["guests"] for w in g["ways"]
+                     if "give this user" in w["how"]]
+            self.assertTrue(found, version)
+            self.assertTrue(all("Agent" in w["how"] for w in found))
+
     def test_delegation_keeps_conflicting_group_propagation_conservative(self):
         roles = {"Grant": {"Pool.Allocate", "VM.Audit", AGENT_RIGHT}}
         acl = [entry(group, "Grant", "/pool/a", spread)

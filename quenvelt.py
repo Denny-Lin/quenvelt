@@ -2030,8 +2030,10 @@ class Climb:
                     right = None
                 able = {n for n, names in world.roles.items() if names and names <= mine.keys()}
                 for name in sorted(able, key=lambda n: (-len(world.roles[n]), n)) if right else ():
-                    if not world.roles[name] <= world.of_roles(roles):
-                        roles[name] = all(mine[privilege] for privilege in world.roles[name])
+                    spread = all(mine[privilege] for privilege in world.roles[name])
+                    covered = {role for role in roles if roles[role] or not spread}
+                    if not world.roles[name] <= world.of_roles(covered):
+                        roles[name] = spread
             what, down = world.of_roles(roles), f"{path.rstrip('/')}/"
             below = [p for p in paths if p.startswith(down)] if any(roles.values()) else []
             for member, pools in world.pools.items() if path in ("/", "/pool") else ():
