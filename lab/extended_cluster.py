@@ -130,12 +130,17 @@ def main():
         first.run("pvecm create ext" + nonce + " --link0 10.77.0.11")
         end = time.monotonic() + 90
         while time.monotonic() < end:
-            state = first.run("pvecm status", check=False)
+            state = first.run("set -eu; pvecm status; perl -MPVE::Cluster -e " + shlex.quote(
+                'exit(PVE::Cluster::check_cfs_quorum(1) ? 0 : 1)'), check=False)
             if state.returncode == 0 and re.search(r"^Quorate:\s+Yes\s*$", state.stdout, re.M):
                 break
             time.sleep(2)
         else:
-            raise RuntimeError("the new first node did not obtain quorum: " + state.stdout + state.stderr)
+            print(first.run("pvecm status; cat /etc/pve/.members; "
+                            "journalctl -b -u pve-cluster -u corosync --no-pager -n 100",
+                            check=False).stdout, flush=True)
+            raise RuntimeError("the new first node did not obtain writable cluster quorum: " + state.stdout + state.stderr)
+        check("cluster filesystem itself obtained quorum", True)
         check("private node-to-node link is reachable", second.run(
             "ping -c 2 -W 2 10.77.0.11", check=False).returncode == 0)
         public = second.run("cat /root/.ssh/id_rsa.pub").stdout.strip()
