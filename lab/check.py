@@ -51,7 +51,9 @@ class Client:
             self.head["CSRFPreventionToken"] = data["CSRFPreventionToken"]
 
     def __call__(self, method, path, /, **params):
-        text = urllib.parse.urlencode({k.replace("_", "-"): v for k, v in params.items()})
+        literal = {"base_dn", "user_attr"}  # LDAP uses underscores for these API parameters.
+        text = urllib.parse.urlencode({k if k in literal else k.replace("_", "-"): v
+                                      for k, v in params.items()})
         url = f"https://{HOST}:{PORT}/api2/json{path}"
         body = None
         if method in ("GET", "DELETE"):

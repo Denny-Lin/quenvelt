@@ -250,6 +250,10 @@ class Fixture:
                      *("/access/roles/" + r for r in self.roles.values())]:
             status, value = self.root("DELETE", path)
             if status != 200:
+                if path.startswith("/access/domains/"):
+                    code, listed = self.root("GET", "/access/domains")
+                    if code == 200 and path.rsplit("/", 1)[1] not in {r["realm"] for r in listed}:
+                        continue  # the tested actor can have removed its own realm already
                 errors.append((path, status, value))
         if self.groups:
             status, values = self.root("GET", "/access/groups")
@@ -1007,9 +1011,11 @@ def provider_after_groups(env):
                              result in (401, 403, 500), True)
                 f.expect(label + ": actor deletes its owned realm",
                          actor("DELETE", "/access/domains/" + realm)[0], 200)
-                f.expect(label + ": actor recreates it with its LDAP directory",
-                         actor("POST", "/access/domains", realm=realm, type="ldap",
-                               **directory)[0], 200)
+                status, value = actor("POST", "/access/domains", realm=realm, type="ldap",
+                                       **directory)
+                if status != 200:
+                    print(f"    {label}: LDAP configuration returned {status}: {value}", flush=True)
+                f.expect(label + ": actor recreates it with its LDAP directory", status, 200)
                 client = env["Client"](helper, ldap_password)
                 f.expect(label + ": LDAP keeps the prepared principal", client.user, helper)
                 new_password = "target-" + uuid.uuid4().hex
