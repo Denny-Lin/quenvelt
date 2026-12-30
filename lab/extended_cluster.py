@@ -278,7 +278,10 @@ def scan_migration(lab, root, check, result, nonce):
             task(root, "POST", f"/nodes/{expected_node}/qemu/{number}/status/start")
             agent_ready(root, expected_node, number)
             if expected_node == "pve":
-                qga(root, expected_node, number, "printf %s " + shlex.quote(marker) + " > " + marker_path + "\n")
+                result["migration_root_mount"] = qga(root, expected_node, number,
+                    "awk '$2 == \"/\" {print}' /proc/mounts\n")
+                qga(root, expected_node, number, "set -eu\nprintf %s " + shlex.quote(marker)
+                    + " > " + marker_path + "\nsync\n")
             content = qga(actor, expected_node, number, "id -u\ncat " + marker_path + "\n")
             check("restricted agent reads marker on " + expected_node,
                   content.splitlines() == ["0", marker])
@@ -288,7 +291,12 @@ def scan_migration(lab, root, check, result, nonce):
                 check(f"agent report through {port} on {expected_node}", any(
                     "with the guest agent" in w["how"] for w in ways), ways=ways)
             if expected_node == "pve":
-                task(root, "POST", f"/nodes/{expected_node}/qemu/{number}/status/stop")
+                task(root, "POST", f"/nodes/{expected_node}/qemu/{number}/status/shutdown", timeout=180)
+                task(root, "POST", f"/nodes/{expected_node}/qemu/{number}/status/start")
+                agent_ready(root, expected_node, number)
+                check("marker persists across a primary boot before migration", qga(actor, expected_node,
+                      number, "id -u\ncat " + marker_path + "\n").splitlines() == ["0", marker])
+                task(root, "POST", f"/nodes/{expected_node}/qemu/{number}/status/shutdown", timeout=180)
                 task(root, "POST", f"/nodes/pve/qemu/{number}/migrate", target="pve2",
                      with_local_disks=1, targetstorage="disks", seconds=1800)
                 location = "pve2"
