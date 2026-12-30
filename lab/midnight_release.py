@@ -24,6 +24,87 @@ def previous_property_tool(current):
                            "0a91cf2fbab5c6f86814fdf44c474a78415087730a114e1137690e634cf6d4eb")
 
 
+def pool_donation(env):
+    """A parent-pool role can reach a helper even when a guest denies its donor."""
+    from next_release import Fixture
+    number = 835896
+    fixture = Fixture(env, {number})
+    pools = []
+    member = None
+    try:
+        base = fixture.make("qemu", number)
+        parent = "gift-" + fixture.tag
+        child = parent + "/child"
+        for name in (parent, child):
+            fixture.expect("pool gift: create owned pool " + name, fixture.root(
+                "POST", "/pools", poolid=name, comment=fixture.tag)[0], 200)
+            pools.append(name)
+        fixture.expect("pool gift: put owned guest in child", fixture.root(
+            "PUT", "/pools", poolid=child, vms=number)[0], 200)
+        member = child
+        fixture.task(fixture.root, "POST", base + "/status/start")
+        assert env["agent_up"](number, 300), "owned pool-gift agent did not start"
+        group = fixture.group("helpers")
+        ability = "VM.GuestAgent.Unrestricted" if env["NINE"] else "VM.Monitor"
+        grant = fixture.role("PoolGift", ["Pool.Allocate", "Pool.Audit", "VM.Audit", ability])
+        users = fixture.role("GiftUsers", ["User.Modify"])
+        realm = fixture.role("GiftRealm", ["Realm.AllocateUser"])
+        identity, actor = fixture.user("donor", [
+            ("/access", "PVEAuditor"), ("/access/groups/" + group, users),
+            ("/access/realm/pve", realm), ("/pool/" + parent, grant),
+            (f"/vms/{number}", "NoAccess"),
+        ])
+        fixture.expect("pool gift: donor cannot run a guest command", fixture.exec_request(
+            actor, base + "/agent", "id -u")[0], 403)
+        report = env["look"](*identity)
+        predicted = any("give this user" in w["how"] and "/pool/" + parent in w["how"]
+                        for g in report["guests"] if g["id"] == number for w in g["ways"])
+        fresh, secret = fixture.tag + "recipient@pve", "lab-" + uuid.uuid4().hex
+        fixture.expect("pool gift: donor creates owned helper", actor(
+            "POST", "/access/users", userid=fresh, password=secret, groups=group)[0], 200)
+        fixture.users.append(fresh)
+        recipient = env["Client"](fresh, secret)
+        fixture.expect("pool gift: helper has no guest command before donation", fixture.exec_request(
+            recipient, base + "/agent", "id -u")[0], 403)
+        fixture.expect("pool gift: donor grants the parent role to helper", actor(
+            "PUT", "/access/acl", path="/pool/" + parent, users=fresh,
+            roles=grant, propagate=1)[0], 200)
+        fixture.grants.append(("/pool/" + parent, fresh, grant))
+        fixture.expect("pool gift: helper runs as root in the child guest",
+                       fixture.exec(recipient, number, "id -u").strip(), "0")
+        print("POOL_GIFT_OBSERVATION " + json.dumps(dict(
+            pool=child, grant_path="/pool/" + parent, predicted=predicted,
+            actual_root=True, guests=report["guests"], unknown=report["unknown"])), flush=True)
+        env["same"]("pool gift: report includes the demonstrated child-pool route", predicted, True)
+
+        fixture.expect("pool gift: remove only helper's parent grant", fixture.root(
+            "PUT", "/access/acl", path="/pool/" + parent, users=fresh,
+            roles=grant, delete=1)[0], 200)
+        fixture.expect("pool gift: unpropagated parent grant is accepted", actor(
+            "PUT", "/access/acl", path="/pool/" + parent, users=fresh,
+            roles=grant, propagate=0)[0], 200)
+        fixture.expect("pool gift: unpropagated grant cannot reach child guest", fixture.exec_request(
+            recipient, base + "/agent", "id -u")[0], 403)
+        fixture.expect("pool gift: restore helper's propagated grant", actor(
+            "PUT", "/access/acl", path="/pool/" + parent, users=fresh,
+            roles=grant, propagate=1)[0], 200)
+        fixture.role("PoolGift", ["Pool.Audit", "VM.Audit", ability])
+        fixture.expect("pool gift: missing allocation refuses donation", actor(
+            "PUT", "/access/acl", path="/pool/" + parent, users=fresh,
+            roles=grant, propagate=1)[0], 403)
+    finally:
+        if member is not None:
+            fixture.expect("pool gift: detach only the owned guest", fixture.root(
+                "PUT", "/pools", poolid=member, vms=number, delete=1)[0], 200)
+        for name in reversed(pools):
+            status, values = fixture.root("GET", "/pools", poolid=name)
+            assert status == 200 and len(values) == 1
+            assert values[0].get("comment", "").strip() == fixture.tag and not values[0]["members"]
+            fixture.expect("pool gift: delete owned empty pool " + name, fixture.root(
+                "DELETE", "/pools", poolid=name)[0], 200)
+        fixture.finish()
+
+
 def root_denial(env):
     """Observe the effect of the advertised root ACL grant, not all alternate paths."""
     from next_release import Fixture
