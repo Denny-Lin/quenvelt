@@ -1685,7 +1685,9 @@ class Guests(unittest.TestCase):
             ({"boot": ""}, 0),
             ({}, 0),
         ):
-            self.assertEqual(len(self.ways(privs, config, **given)), count, config)
+            # Isolate bootable media from a Linux guest's ordinary NoCloud data CD.
+            self.assertEqual(len(self.ways(privs, {"ostype": "win11", **config}, **given)),
+                             count, config)
         listed = {"/nodes/one/storage/cds/content?iso": [{"volid": "cds:iso/debian.iso"}]}
         given["paths"] = {"/storage/cds": own[1:]}  # those that are there wait for a person
         self.assertEqual(self.ways([*privs, "VM.Config.Disk"], {}, **given, **listed), [])
@@ -4564,11 +4566,17 @@ class Guests(unittest.TestCase):
         mine = ["VM.Config.CDROM", "VM.Config.Disk", "VM.PowerMgmt"]
         for stores, where in (((0, 1), ""), ((1,), " and if the guest is on node n1"), ((), None)):
             found = ways(mine, [new, new], stores)
-            self.assertEqual(how(found), [iso] if where is not None else [])
+            data_cd = "upload a CD image with cloud-init settings, attach it and restart it"
+            self.assertEqual(how(found), [iso, data_cd] if where is not None else [])
             if found:
                 self.assertEqual(found[0]["only"], "if it is a virtual machine and no template and "
                                                    "if its disk is not encrypted and "
                                                    f"{quenvelt.UNREAD}{where}")
+                self.assertIn("if it has no other cloud-init drive", found[1]["only"])
+                self.assertIn(quenvelt.UNREAD, found[1]["only"])
+                self.assertEqual("if the guest is on node" in found[1]["only"], bool(where))
+                self.assertTrue(found[1]["only"].endswith(where))
+                self.assertNotIn("VM.Config.Disk", found[1]["needs"])
 
     def test_a_scheduled_backup(self):
         """The job runs as root, so nobody asks for a right on the guest."""
@@ -13855,6 +13863,42 @@ class Together(unittest.TestCase):
 
     BOOT = {"ostype": "l26"}
 
+    def test_a_restore_can_start_before_its_pool_rights_change(self):
+        """start=1 is checked before restoring into the first pool removes the old rights."""
+        for kind, version, before, after in itertools.product(
+            ("qemu", "lxc"), ("8.4.21", "9.3.1"), (False, True), (False, True)
+        ):
+            with self.subTest(kind=kind, version=version, before=before, after=after):
+                inside = (AGENT_RIGHT if version.startswith("9.") else "VM.Monitor") \
+                    if kind == "qemu" else "VM.Console"
+                roles = {
+                    "old": ["Pool.Audit", "VM.Audit", "VM.Backup",
+                            *(["VM.PowerMgmt"] if before else [])],
+                    "new": ["Pool.Audit", inside, *(["VM.PowerMgmt"] if after else [])],
+                    "see": ["Sys.Audit", "Pool.Audit"], "store": [AUDIT, *SPACE],
+                }
+                acl = [entry("bob@pve", role, path) for role, path in (
+                    ("old", "/pool/z-old"), ("new", "/pool/a-new"),
+                    ("see", "/access"), ("see", "/pool"), ("store", "/storage"))]
+                config = {"agent": 1, "ostype": "win11", "scsi0": "disks:vm-100-disk-0"} \
+                    if kind == "qemu" else {"cmode": "shell", "unprivileged": 1,
+                                           "rootfs": "disks:subvol-100-disk-0"}
+                fake = Cluster("bob@pve", acl, roles,
+                               pools={"z-old": ["/vms/100"], "a-new": []}, **{
+                    "/version": {"version": version},
+                    "/cluster/resources": [guest(100, kind, status="stopped", pool="z-old")],
+                    f"/nodes/one/{kind}/100/config": config,
+                    "/nodes/one/storage": [DISKS, BACKUPS],
+                    "/nodes/one/storage/bk/content?backup": [],
+                })
+                found = fake.examine()["guests"][0]["ways"]
+                wanted = before or after or version.startswith("8.")
+                self.assertEqual(bool(found), wanted, found)
+                if wanted and before and not after and version.startswith("9."):
+                    self.assertIn("start=1", found[0]["how"])
+                    self.assertTrue(any("VM.PowerMgmt" in need for need in found[0]["needs"]))
+                    self.assertNotIn("once somebody starts", found[0].get("only", ""))
+
     def look(self, rights, configs, stores=(DISKS,), version="9.3.1", new=(), **more):
         """The ways by the number of the guest. configs has the kind, the settings, and the rest."""
         answers = {
@@ -14648,17 +14692,22 @@ class Together(unittest.TestCase):
              False),
         ):
             for version in ("8.4.21", "9.3.1"):
+                # The managed-drive cases do not upload ordinary NoCloud seed media.
+                iso = [AUDIT, *(["Datastore.AllocateTemplate"]
+                                if "VM.Config.Cloudinit" not in mine else [])]
                 found = self.look(
                     {"/vms/100": ["VM.Audit", "VM.Snapshot", *mine], "/storage/disks": [AUDIT],
-                     "/storage/cds": [AUDIT, "Datastore.AllocateTemplate"]},
+                     "/storage/cds": iso},
                     {100: ("qemu", config, {})}, [{**DISKS, "type": "rbd"}, ISOS], version)[100]
                 sure = [step for step in found if "with a snapshot" in step["how"]
-                        and "after its next restart" not in step.get("only", "")]
+                        and "after its next restart" not in step.get("only", "")
+                        and "CD image with cloud-init settings" not in step["how"]]
                 self.assertEqual(len(sure), int(works or version < "9"), (config, version))
 
     def test_a_snapshot_that_starts_from_a_cd(self):
         """Then it does not take the right to change the boot order."""
-        now = {**self.BOOT, "scsi0": "disks:x", "ide2": "none,media=cdrom", "boot": "order=scsi0"}
+        now = {"ostype": "win11", "scsi0": "disks:x", "ide2": "none,media=cdrom",
+               "boot": "order=scsi0"}
         snapshot = "/nodes/one/qemu/100/snapshot"
         for boot, count in (("order=ide2;scsi0", 1), ("order=scsi0", 0)):
             found = self.look(
@@ -14979,6 +15028,132 @@ class Report(unittest.TestCase):
             text = quenvelt.show(report)
             self.assertIn("Guests it can take over: 0 of 0", text)
             self.assertNotIn("read files", text)
+
+
+class CloudMedia(unittest.TestCase):
+    def test_a_cd_cannot_replace_an_ordinary_disk_with_only_cdrom_rights(self):
+        config = {f"{bus}{n}": f"disks:vm-100-disk-{bus}-{n}"
+                  for bus, count in (("ide", 4), ("sata", 6), ("scsi", 31)) for n in range(count)}
+        config.update(ostype="l26", boot="order=scsi0")
+        self.assertEqual(self.examine(config=config), [])
+        config["ide2"] = "none,media=cdrom"
+        self.assertTrue(self.examine(config=config))
+        self.assertEqual(self.examine(config=config, remove="VM.Config.CDROM"), [])
+
+    def test_a_data_cd_needs_no_change_of_boot_order_for_a_snapshot(self):
+        current = {"ostype": "l26", "scsi0": "disks:vm-100-disk-0",
+                   "ide2": "none,media=cdrom", "boot": "order=scsi0"}
+        for version in ("8.4.21", "9.3.1"):
+            fake = Fake({
+                "/vms/100": ["VM.Audit", "VM.Config.CDROM", "VM.Snapshot"],
+                "/storage/disks": [AUDIT],
+                "/storage/cds": [AUDIT, "Datastore.AllocateTemplate"],
+            }, answers={
+                "/version": {"version": version}, "/cluster/resources": [guest(100)],
+                "/nodes/one/qemu/100/config": current,
+                "/nodes/one/storage": [{**DISKS, "type": "rbd"}, ISOS],
+                "/nodes/one/storage/cds/content?iso": [],
+            })
+            found = quenvelt.examine(fake, "bob@pve")["guests"][0]["ways"]
+            automatic = [step for step in found if "with a snapshot" in step["how"]
+                         and "CD image with cloud-init settings" in step["how"]]
+            self.assertTrue(automatic)
+            self.assertNotIn(quenvelt.LATER, automatic[0]["only"])
+            self.assertNotIn("VM.Config.Disk", str(automatic[0]["needs"]))
+            self.assertNotIn("VM.PowerMgmt", str(automatic[0]["needs"]))
+
+    def examine(self, version="9.3.1", remove=None, config=None, more=()):
+        mine = ["VM.Audit", "VM.Config.CDROM", "VM.PowerMgmt", *more]
+        iso = [AUDIT, "Datastore.AllocateTemplate"]
+        mine = [right for right in mine if right != remove]
+        iso = [right for right in iso if right != remove]
+        current = {"ostype": "l26", "scsi0": "disks:vm-100-disk-0",
+                   "boot": "order=scsi0", "vga": "none"} if config is None else config
+        fake = Fake({"/vms/100": mine, "/storage/cds": iso}, answers={
+            "/version": {"version": version},
+            "/cluster/resources": [guest(100, status="stopped")],
+            "/nodes/one/qemu/100/config": current,
+            "/nodes/one/storage": [ISOS],
+            "/nodes/one/storage/cds/content?iso": [],
+        })
+        report = quenvelt.examine(fake, "bob@pve")
+        return [step for step in report["guests"][0]["ways"]
+                if "CD image with cloud-init settings" in step["how"]]
+
+    def test_cloud_init_can_use_an_ordinary_cd(self):
+        for version in ("8.4.21", "9.3.1"):
+            for remove in (None, "VM.Config.CDROM", AUDIT, "Datastore.AllocateTemplate"):
+                with self.subTest(version=version, remove=remove):
+                    found = self.examine(version, remove)
+                    self.assertEqual(bool(found), remove is None)
+                    for step in found:
+                        self.assertIn("accepts settings from that CD", step["only"])
+                        self.assertNotIn("VM.Config.Cloudinit", str(step["needs"]))
+                        self.assertNotIn("VM.Config.Disk", str(step["needs"]))
+                        self.assertNotIn("VM.Console", str(step["needs"]))
+
+    def test_the_data_cd_needs_the_installed_system(self):
+        disk = {"scsi0": "disks:vm-100-disk-0", "ostype": "l26"}
+        for config in ({"ostype": "l26"}, {**disk, "boot": "order=ide2"},
+                       {**disk, "boot": ""}, {**disk, "ostype": "win11"},
+                       {**disk, "ide2": "disks:vm-100-cloudinit,media=cdrom"}):
+            with self.subTest(config=config):
+                self.assertEqual(self.examine(config=config), [])
+        found = self.examine(config={**disk, "boot": "order=ide2"}, more=["VM.Config.Disk"])
+        self.assertTrue(found)
+        self.assertIn("scsi0", found[0]["how"])
+        self.assertIn("VM.Config.Disk", found[0]["needs"])
+
+    def test_a_data_cd_cannot_start_the_guest_by_itself(self):
+        found = self.examine(remove="VM.PowerMgmt")
+        self.assertTrue(found)
+        self.assertIn("once somebody starts it", found[0]["only"])
+        self.assertNotIn("VM.PowerMgmt", str(found[0]["needs"]))
+
+    def test_a_custom_file_does_not_configure_an_ordinary_iso(self):
+        found = self.examine(config={"scsi0": "disks:vm-100-disk-0", "boot": "order=scsi0",
+                                     "cicustom": "user=local:snippets/a.yaml"})
+        self.assertTrue(found)
+        self.assertNotIn("cicustom", found[0]["how"])
+
+
+class AttachedBootDisk(unittest.TestCase):
+    def ways(self, remove=None, config=None, **more):
+        mine = {"VM.Audit", "VM.Config.Disk", "VM.Console", "VM.PowerMgmt"} - {remove}
+        current = {"ostype": "win11", "agent": 0, "boot": "order=scsi0",
+                   "scsi0": "disks:vm-100-disk-0", "scsi1": "disks:vm-100-disk-1"}
+        fake = Fake({"/vms/100": sorted(mine)}, answers={
+            "/cluster/resources": [guest(100, status="stopped")],
+            "/nodes/one/qemu/100/config": current if config is None else config, **more,
+        })
+        report = quenvelt.examine(fake, "bob@pve")
+        return [step for step in report["guests"][0]["ways"]
+                if "set its boot disk to scsi1" in step["how"]]
+
+    def test_boot_another_attached_disk_without_storage_rights(self):
+        for version in ("8.4.21", "9.3.1"):
+            found = self.ways(**{"/version": {"version": version}})
+            self.assertTrue(found)
+            self.assertEqual(found[0]["needs"], ["VM.Config.Disk", "VM.PowerMgmt", "VM.Console"])
+            self.assertIn("whose administrator login it can use", found[0]["only"])
+            self.assertIn(quenvelt.ENCRYPTED, found[0]["only"])
+            self.assertNotIn("Datastore.", str(found[0]["needs"]))
+
+    def test_the_boot_disk_still_needs_its_rights(self):
+        self.assertEqual(self.ways("VM.Config.Disk"), [])
+        self.assertEqual(self.ways("VM.Console"), [])
+        found = self.ways("VM.PowerMgmt")
+        self.assertTrue(found)
+        self.assertIn("once somebody starts it", found[0]["only"])
+
+    def test_a_cd_or_an_unused_volume_is_not_an_attached_boot_disk(self):
+        first = {"ostype": "win11", "scsi0": "disks:vm-100-disk-0"}
+        for more in ({}, {"unused0": "disks:vm-100-disk-1"},
+                     {"scsi1": "none,media=cdrom"},
+                     {"scsi1": "disks:vm-100-cloudinit,media=cdrom"},
+                     {"efidisk0": "disks:vm-100-disk-1"}):
+            with self.subTest(more=more):
+                self.assertEqual(self.ways(config={**first, **more}), [])
 
 
 class Target(unittest.TestCase):

@@ -224,6 +224,9 @@ Source = collections.namedtuple(
 # to make it, a condition, if a guest has to be stopped first, and the rights while it is made.
 Place = collections.namedtuple("Place", "words name rights needs known stop during number",
                                defaults=[None])
+# Rights on a copy, those used before it exists in its destination, the condition, and
+# the rights on a later clone. inline starts a restore before its pool rights change.
+Opening = collections.namedtuple("Opening", "inside more only final inline", defaults=[None, False])
 # A guest that opens the disks of others: the privileges on it, what else it takes to get in, a
 # condition, for a container see users_of, all privileges on it, the settings if it is a new guest
 # or if the way into it changed them, if it did so, see plug, and this way. number keeps
@@ -2894,6 +2897,25 @@ def starts_from_cd(config):
     return bool(re.match("(legacy=)?d", boot))
 
 
+def starts_from_disk(config):
+    """Is an installed disk among the enabled boot devices? A data CD cannot replace it."""
+    disk = system_disk(config)
+    if not disk or is_cd(config[disk]) or file_of(config[disk]) in ("", "none", "cdrom"):
+        return False
+    boot = parts_of(config.get("boot", ""), "legacy")
+    if "order" in boot:
+        return disk in boot["order"].split(";")
+    return "boot" not in config or "c" in boot.get("legacy", "")
+
+
+def has_cd_slot(config):
+    """Can it add or replace a CD without taking an attached hard disk away?"""
+    return config is None or any(
+        f"{bus}{number}" not in config or is_cd(config[f"{bus}{number}"])
+        for bus, count in (("ide", 4), ("sata", 6), ("scsi", 31)) for number in range(count)
+    )
+
+
 def on_one_of(nodes):
     """The condition that a guest is on one of these nodes."""
     names = nodes if len(nodes) < 6 else [*nodes[:4], f"one of {len(nodes) - 4} others"]
@@ -2999,7 +3021,7 @@ def vm_ways(rights, config, cd, version, instead=None, image=None):
     before, screen, shows, first = len(ways), screen_of(config), [], ""
     if screen is None and "VM.Config.HWType" in rights:
         screen, shows, first = "", ["VM.Config.HWType"], "delete its setting vga, "
-    if cd and "VM.Config.CDROM" in rights:
+    if cd and "VM.Config.CDROM" in rights and has_cd_slot(config):
         (images, own), needs = cd, ["VM.Config.CDROM", *power]
         only = ENCRYPTED
         order = [] if starts_from_cd(config or {}) else ["VM.Config.Disk"]
@@ -3044,6 +3066,50 @@ def vm_ways(rights, config, cd, version, instead=None, image=None):
             only=also(ENCRYPTED, "if it can boot a system from an attached CD", screen or None),
             boot=config,
         ))
+    data_cd = cd and cd[1] and "VM.Config.CDROM" in rights and not has_drive and has_cd_slot(config)
+    if data_cd and re.match("l|other", system):
+        # A NoCloud seed is an ordinary, non-bootable ISO. It does not use the
+        # node's cloud-init drive or its configuration privilege.
+        disk = system_disk(config or {})
+        if disk and (is_cd(config[disk]) or file_of(config[disk]) in ("", "none", "cdrom")):
+            disk = None
+        own_system = starts_from_disk(config or {})
+        selects = disk and not own_system and "VM.Config.Disk" in rights
+        if own_system or selects or config is None:
+            how = "upload a CD image with cloud-init settings, attach it"
+            how += f" and {again}" if again else ""
+            choose = ["VM.Config.Disk"] if selects else []
+            after = {**config, "boot": f"order={disk}"} if selects else None
+            if selects:
+                how = f"set its boot disk to {disk}, {how}"
+            linux = "it runs Linux and " if system == "other" else ""
+            only = f"if {linux}cloud-init in it accepts settings from that CD"
+            unknown = "if it has no other cloud-init drive" if config is None else None
+            ways.append(way(
+                how, "VM.Config.CDROM", *choose, *power, *cd[0],
+                only=also(only, unknown, later),
+                **({"then": after, "boot": after} if after else {}),
+            ))
+    if config and screen is not None and {"VM.Config.Disk", "VM.Console"} <= rights:
+        primary = system_disk(config)
+        disks = [name for name, value in sorted(config.items()) if re.fullmatch(DRIVE, name)
+                 and file_of(value) not in ("", "none", "cdrom")
+                 and not is_cd(value) and not is_cloud_init(value)]
+        primary = primary if primary in disks else next(iter(disks), None)
+        for disk in disks if len(disks) > 1 else ():
+            if disk == primary:
+                continue
+            booted = {**config, "boot": f"order={disk}"}
+            if shows:
+                booted.pop("vga", None)
+            how = f"{first}set its boot disk to {disk}"
+            how += f", {again} and open its other disks" if again else " and open its other disks"
+            only = "if that disk starts a system whose administrator login it can use"
+            serial = screen.replace("boot menu", "login prompt") if screen else None
+            ways.append(way(
+                how, "VM.Config.Disk", *power, "VM.Console", *shows,
+                only=also(ENCRYPTED, only, serial, later), then=booted, boot=booted,
+            ))
     if adds_drive and not has_drive:
         ways.append(adds_drive)
     if config is None:
@@ -4799,7 +4865,7 @@ class Guests:
     def opens(self, kind, node, place):
         """Can it get into a restored copy in this place at all, whatever its settings are?"""
         rights = frozenset(place.rights), frozenset(place.during), *place.needs
-        key = kind, node, rights, self.versions()
+        key = kind, node, rights, place.name.startswith("it in "), self.versions()
         if key not in self.opened:
             self.opened[key] = any(
                 self.open_copy(place, place.needs, config, node, kind, True)
@@ -5008,9 +5074,12 @@ class Guests:
                 also_there = [f"{', '.join(final_inside)} on {second}"] if second else []
                 if clone and not second:
                     inside = list(dict.fromkeys([*inside, *final_inside]))
+                initial = changed
+                if found.inline:
+                    initial += " and start=1" if settings else " with start=1"
                 copies.append(
                     way(
-                        f"{how}{changed} {place.words.rstrip(',') if out else place.words}{out}"
+                        f"{how}{initial} {place.words.rstrip(',') if out else place.words}{out}"
                         f" and {last}"
                         f"{f' as {second}' * bool(second)}",
                         *needed,
@@ -5095,12 +5164,20 @@ class Guests:
             rights = rights | GUEST_RIGHTS
         if "Permissions.Modify" in during:
             during = during | GUEST_RIGHTS
+        after = rights
         # In older versions, a restore may start the copy without this right, but not a clone of it.
         rule, restarts = STARTS_WITH_A_RIGHT[kind], "VM.PowerMgmt" in rights
         starts = restored and not {"VM.PowerMgmt", "VM.Clone"} & set(first)
         if version.has(rule) or (restarts and version.has(rule) is None):
             starts = False
-        if starts:
+        # A restore into a pool can remove its old right to start this guest. The create
+        # endpoint checks start=1 before that change and the worker starts it directly.
+        initial_right = held(place.during, "VM.PowerMgmt")
+        inline = bool(restored and not clone and not restarts
+                      and place.name.startswith("it in ") and initial_right
+                      and version.has(rule) is not False)
+        starts = starts and not inline
+        if starts or inline:
             rights = rights | {"VM.PowerMgmt"}
         network = self.reach(config, during, restored, kind, node, new, asked)
         if network is None:
@@ -5126,6 +5203,13 @@ class Guests:
             found = vm_ways(uses, config, cd, version, image=image)
             found = self.over_there(node, rights, found)
             found = [step for step in found if not step.get("reads")]
+        if inline:
+            # This only starts the restored configuration. A new drive or a setting
+            # changed afterwards would still need another start with the new rights.
+            found = [step for step in found if not any(
+                need.startswith("VM.Config.") for need in step["needs"]
+            ) and (step["how"] == "open its console, which is a root shell"
+                   or step["how"].endswith(" with the guest agent"))]
         found = [step for step in found if not never(also(known, step.get("only")))]
         if not found:
             return None
@@ -5153,12 +5237,15 @@ class Guests:
             if every and "Permissions.Modify" in clone.during:
                 final_inside = ["Permissions.Modify"]
             only = also(unsure, clone.known, step.get("only"))
-            return inside, more, only, final_inside
+            return Opening(inside, more, only, final_inside)
         inside = dict.fromkeys([*first, "VM.PowerMgmt", *settings, *opens])
-        inside = [need for need in inside if need in rights & {*settings, *opens}]
-        more += [need for need in settings if need not in rights]  # it has this only before
+        kept = after if inline else rights
+        inside = [need for need in inside if need in kept & {*settings, *opens}]
+        more += [need for need in settings if need not in kept]  # it has this only before
+        if inline and initial_right not in more:
+            more.append(initial_right)
         only = also(unsure, step.get("only"), version.before(rule) if starts else None)
-        return ["Permissions.Modify"] if every else inside, more, only
+        return Opening(["Permissions.Modify"] if every else inside, more, only, inline=inline)
 
     def overwrite_ways(self, guest, config, mine):
         """Restore a container over itself, which sets a new root password or SSH key."""
@@ -6707,7 +6794,7 @@ class Guests:
                 for (how, rights, only), place in itertools.product(tries, self.new_guests()):
                     opened = self.open_copy(place, [*place.needs, *extra], new, node, "qemu", True)
                     if opened:
-                        inside, more, condition = opened
+                        inside, more, condition = opened[:3]
                         known = also(only, system, place.known, condition)
                         machine = None
                         if held(place.rights, "VM.Config.Disk"):
