@@ -201,6 +201,73 @@ class FullControl(unittest.TestCase):
         self.assertEqual(len(self.check(Fake({"/": [ADMIN]}))[0]), 1)
         self.assertEqual(self.check(Fake({"/vms": [ADMIN]})), ([], [], []))
 
+    def test_root_grant_without_the_complete_acl_is_conditional(self):
+        found, _ = self.find(Fake({"/": [ADMIN]}))
+        self.assertFalse(quenvelt.is_sure(found))
+        self.assertIn("deeper permission entry", found[0]["only"])
+
+    def grant_world(self, denied=(), editor=False, token=False):
+        privileges = {ADMIN, "Sys.Modify", "Sys.Audit", "User.Modify", "Realm.AllocateUser"}
+        roles = {"Administrator": privileges, "NoAccess": set(), "Grant": {ADMIN},
+                 "Edit": {"Sys.Modify", "Sys.Audit"}}
+        who = "bob@pve!t" if token else "bob@pve"
+        owners = [("user", "bob@pve"), *([("token", who)] if token else [])]
+        acl = [dict(path="/", type=kind, ugid=name,
+                    roleid="Edit" if editor else "Grant", propagate=1)
+               for kind, name in owners]
+        acl += [dict(path=path, type="user", ugid="bob@pve",
+                     roleid="NoAccess", propagate=1) for path in denied]
+        world = quenvelt.World(acl, roles, {}, {who: True}, built_in={"Administrator", "NoAccess"})
+        api = Fake({}, answers={
+            "/access/acl": acl,
+            "/access/roles": [dict(roleid=name, privs=",".join(sorted(privs)),
+                                   special=int(name in world.built_in))
+                              for name, privs in roles.items()],
+            "/access/users": [{"userid": "bob@pve"}],
+        })
+        return api, world, who
+
+    def test_root_grant_keeps_deeper_denials(self):
+        for token in (False, True):
+            for denied in ((), ("/nodes",), ("/access", "/vms", "/storage")):
+                with self.subTest(token=token, denied=denied):
+                    api, world, who = self.grant_world(denied, token=token)
+                    rights = quenvelt.rights_in(api, world, who)
+                    found, _ = quenvelt.full_control(api, who, rights, quenvelt.Release("9.3.1"))
+                    self.assertEqual(quenvelt.is_sure(found), not denied)
+
+    def test_own_role_edit_does_not_erase_a_deeper_denial(self):
+        for token in (False, True):
+            api, world, who = self.grant_world(("/nodes",), editor=True, token=token)
+            rights = quenvelt.rights_in(api, world, who)
+            found, _ = quenvelt.full_control(api, who, rights, quenvelt.Release("9.3.1"))
+            self.assertFalse(quenvelt.is_sure(found))
+
+    def test_root_grant_keeps_hidden_token_memberships_conditional(self):
+        api, world, who = self.grant_world(token=True)
+        acl = [dict(path="/", type=kind, ugid=name, roleid="Grant", propagate=0)
+               for kind, name in (("user", "bob@pve"), ("token", who))]
+        acl.append(dict(path="/vms/100", type="group", ugid="hidden",
+                        roleid="NoAccess", propagate=1))
+        world = world.changed(acl=quenvelt.World(acl, world.roles, {}).acl)
+        world.groups, world.unseen, world.first = {"hidden": set()}, {"hidden"}, world
+        rights = quenvelt.rights_in(api, world, who)
+        found, _ = quenvelt.full_control(api, who, rights, quenvelt.Release("9.3.1"))
+        self.assertEqual(len(found), 1)
+        self.assertFalse(quenvelt.is_sure(found))
+        self.assertIn('bob@pve is not in the group "hidden"', found[0]["only"])
+
+    def test_root_denial_does_not_end_the_search_for_another_account(self):
+        for denied, expected in ((("/access", "/nodes"), False), (("/nodes",), True)):
+            with self.subTest(denied=denied):
+                api, world, who = self.grant_world(denied)
+                search = quenvelt.Climb(api, who, world, quenvelt.Release("9.3.1"))
+                full, _, _ = search.find()
+                self.assertEqual(bool(full), expected)
+                self.assertTrue(all(state.world.can_control(state.who) for state in full))
+                if expected:
+                    self.assertTrue(any("create a new user" in str(state.did) for state in full))
+
     def test_a_role_that_it_can_change(self):
         """Who has Sys.Modify on /access can put every right into any role that is not built in."""
         own, edits = "put every right into its own role on /, which is not built in", "Sys.Modify"
@@ -6729,7 +6796,8 @@ class Random(unittest.TestCase):
                 continue
             seen.add(state)
             found += [(did, some) for some in rights.values()]
-            if any(ADMIN in some["/"] for some in rights.values()) or len(did) > 2:
+            if any(all(ADMIN in privs for privs in some.values())
+                   for some in rights.values()) or len(did) > 2:
                 continue
             for name in who:
                 there, users = rights[name], [*self.USERS, *(n for n in who if "new" in n)]
@@ -6835,7 +6903,7 @@ class Random(unittest.TestCase):
         for seed in range(110):
             me, cluster = self.world(random.Random(seed))
             report, found = cluster.examine(), self.everything(cluster, me)
-            full = any(ADMIN in rights["/"] for _, rights in found)
+            full = any(all(ADMIN in privs for privs in rights.values()) for _, rights in found)
             says = [step for step in report["full_control"] if "only" not in step]
             known = not report["unknown"] and "Pool.Audit" in cluster.on("/pool/lab")
             with self.subTest(seed=seed, me=me, acl=cluster.acl, groups=cluster.groups,
@@ -12588,7 +12656,8 @@ class Changes(unittest.TestCase):
             for role in ("PVEAuditor", "Joins"):
                 found = full(kind, *joins, entry("look", role, "/access/groups"), sees=some,
                              names=("eve@pve",), groups=groups)
-                self.assertEqual(found, {words + end: f"{unsure} and {gone}"})
+                self.assertEqual(found[words + end], f"{unsure} and {gone}")
+                self.assertTrue(all(unsure in only and gone in only for only in found.values()))
         self.assertEqual(self.cluster(
             sees, entry("eve@pve", "Administrator"), entry("bob@pve", "Realms", REALMS, 0),
             entry("ann@corp", "Change", "/access"), who=(), roles=roles, **{
@@ -12676,11 +12745,11 @@ class Changes(unittest.TestCase):
 
         old = entry("old", "Administrator")
         found = full(old)
-        self.assertEqual(how(found), ['create the group "old" again and add bob@pve to the group '
+        self.assertEqual(how(found), ['create the group "old" again and create a new user in the group '
                                       f'"old"{end}'])
         self.assertIn("Group.Allocate on /access/groups", found[0]["needs"])
         self.assertEqual(how(full(old, groups={"old": set()})),
-                         ['add bob@pve to the group "old", which can do everything'])
+                         ['create a new user in the group "old", which can do everything'])
         self.assertEqual(full(old, who=users), [])  # it cannot make a group
         self.assertEqual(self.report["unknown"], [])
         # A user that is gone, and one that is not
@@ -12789,8 +12858,8 @@ class Changes(unittest.TestCase):
         for acl, version, want in (
             (top, "8.4.21", first + root),
             (beside, "8.4.21", root),
-            (top, "9.3.1", f"{first}{ops}, which can do everything"),
-            (beside, "9.3.1", f"{ops}, which can do everything"),
+            (top, "9.3.1", f'{first}create a new user in the group "ops", which can do everything'),
+            (beside, "9.3.1", f'{first}create a new user in the group "ops", which can do everything'),
         ):
             found = self.cluster(*acl, entry("ops", "Administrator"), who=(), roles=roles,
                                  groups={"ops": set()},
@@ -12804,7 +12873,7 @@ class Changes(unittest.TestCase):
                 self.assertEqual(found["full_control"][0]["how"], want)
         found = self.cluster(*top, entry("ops", "Other"), who=(), roles=roles,
                              groups={"ops": set()}).examine()["full_control"][0]
-        self.assertEqual(found["how"], f"{first}the role Other and {ops}")
+        self.assertEqual(found["how"], f'{first}the role Other and create a new user in the group "ops"')
 
     def test_a_role_in_a_group_that_nobody_sees(self):
         """A group that it cannot see can take a right away again, from it or from another user."""
@@ -12998,7 +13067,7 @@ class Changes(unittest.TestCase):
         found = self.cluster(*acl, who=(), roles=roles, groups={"top": set()}, **{
             "/access/domains": [{"realm": "corp", "type": "openid"}],
             "/access/users": [{"userid": "bob@pve"}]}).examine()["full_control"]
-        self.assertIn('and add this new user to the group "top"', found[0]["how"])
+        self.assertIn('and move this new user from its groups to the group "top"', found[0]["how"])
 
     def test_which_groups_a_user_leaves(self):
         """A move to other groups says so, even if the user only has to leave one."""
@@ -13163,8 +13232,8 @@ class Changes(unittest.TestCase):
         see, ops = entry("ann@corp", "See", "/vms"), entry("ops-corp", "Administrator")
         for kind, words in (("openid", send), ("ldap", again)):
             found = full(see, ops, kind=kind, **{"ops-corp": set()})
-            self.assertEqual(found, [f'{words} that puts ann@corp into the group "ops-corp" and '
-                                     + end])
+            self.assertEqual(found, [f'{words} and log in as a new user in the group "ops-corp", '
+                                     'which gives it every right'])
         # This user has two groups, and may only be in one of them.
         both = {"ops-corp": {"ann@corp"}, "deny": {"ann@corp"}}
         found = full(entry("ops-corp", "Edit"), deny, **both)
@@ -15105,8 +15174,9 @@ class Report(unittest.TestCase):
         self.assertEqual(others({"/sdn": ["SDN.Allocate"]}, ("one", "two"))[0],
                          [("change the networks of the cluster", ["SDN.Allocate on /sdn"])])
         found, text = others({"/": [ADMIN], "/nodes/one": ["Sys.PowerMgmt"]})
-        self.assertEqual(found, [])
-        self.assertNotIn("may lead further", text)
+        self.assertTrue(found)
+        self.assertIn("Full control of Proxmox: MAYBE", text)
+        self.assertIn("deeper permission entry", text)
 
     def test_a_linux_password_on_one_of_the_nodes(self):
         """It counts what the node allows that somebody connects to, not only the first one."""

@@ -918,6 +918,20 @@ class World:
             here["token", who] = {"Administrator": True}
         return self.changed(acl={**self.acl, path: {**self.acl.get(path, {}), **here}})
 
+    def can_control(self, who):
+        """Can a root grant reach every known path, including deeper overrides?"""
+        if who == "root@pam":
+            return True
+        if "Permissions.Modify" not in self.privs(who, "/") or self.wrong:
+            return False
+        after = self.with_entry(who, "/")
+        paths = after.paths() | after.tops()
+        for path in sorted(paths, key=lambda path: (path.count("/"), path)):
+            if "Permissions.Modify" not in after.privs(who, path):
+                return False
+            after = after.with_entry(who, path)
+        return all("Permissions.Modify" in after.privs(who, path) for path in after.sample())
+
     def without_group(self, name):
         """Deleting a group also removes its permissions, but leaves its users in place."""
         acl = {path: {owner: here[owner] for owner in here if owner != ("group", name)}
@@ -1500,6 +1514,20 @@ def delegates(path, mine):
     return f"{name} on {path}" if name in mine else None
 
 
+ROOT_ENTRIES = (
+    "if no deeper permission entry takes away Permissions.Modify after it gives itself rights on /"
+)
+
+
+def root_condition(world, who):
+    """What a root grant still depends on when some group memberships are hidden."""
+    if world is None:
+        return ROOT_ENTRIES
+    after = world.with_entry(who, "/")
+    held = {name for path in world.acl for name in after.may_count(who, path)}
+    return f"if {not_in(user_of(who), held)}" if held else None
+
+
 def full_control(api, user, rights, version):
     """Ways to get every right on every object.
 
@@ -1510,8 +1538,10 @@ def full_control(api, user, rights, version):
     maybe, version = {"groups": [], "users": [], "tokens": []}, Release(version)
     if user == "root@pam":
         return [way("this is root@pam, the built-in administrator")], maybe
-    if "Permissions.Modify" in rights.ask("/"):
-        return [way("give itself every right", "Permissions.Modify on /")], maybe
+    world = rights.world
+    if "Permissions.Modify" in rights.ask("/") and (world is None or world.can_control(user)):
+        only = root_condition(world, user)
+        return [way("give itself every right", "Permissions.Modify on /", only=only)], maybe
 
     token = token_of(user)
     me = user_of(user)
@@ -1555,8 +1585,15 @@ def full_control(api, user, rights, version):
         special = [privs_of(name) for name in roles if is_special(name)]
         return bool(mine.difference(*(privs for privs in special if privs <= mine)))
 
-    itself = way("put every right into its own role on /, which is not built in", editor)
-    if editor and can_grow(rights.ask("/"), limited):
+    grows = world and editor and world.changed(roles={
+        name: world.roles["Administrator"] if name in world.own_roles(user) else privs
+        for name, privs in world.roles.items()
+    })
+    itself = way("put every right into its own role on /, which is not built in", editor,
+                 only=root_condition(grows, user))
+    if editor and can_grow(rights.ask("/"), limited) and (
+        world is None or grows and grows.can_control(user)
+    ):
         return [itself], maybe
 
     def gain(account, names, path="/"):
@@ -1582,6 +1619,15 @@ def full_control(api, user, rights, version):
             if not own or not changes:
                 return None
             fill.append(own[0])
+        if world is not None and path == "/":
+            after = world.changed(
+                roles={name: world.roles["Administrator"] if name in fill else privs
+                       for name, privs in world.roles.items()},
+                groups={name: users - {account} | ({account} if name in names else set())
+                        for name, users in world.groups.items()},
+            )
+            if not after.can_control(user if token and account == me else account):
+                return None
         return sorted(set(fill))
 
     grown = {}  # where it only has a right after a change of its own role, and where that one is
@@ -1736,6 +1782,10 @@ def full_control(api, user, rights, version):
             continue
         there = rights_of(name, "/") if sees else set()
         grows = "Permissions.Modify" not in there
+        if sees and world is not None:
+            its = {group for group in groups if name in groups[group]}
+            if gain(name, its) is None:
+                continue
         if sees and grows:
             changes = editor or held(rights_of(name, "/access"), "Sys.Modify")
             its = {group for group in groups if name in groups[group]}
@@ -2426,7 +2476,7 @@ class Climb:
 
             tries, known = 0, [(look(mine), state.world.acl) for state, mine in seen]
             for number, (state, mine) in enumerate(seen):
-                if ("/", "Permissions.Modify") in mine:
+                if state.world.can_control(state.who):
                     continue
                 others = known[:number] + known[number + 1 :] if briefly else ()
                 if beaten(*known[number], others):
@@ -2440,7 +2490,7 @@ class Climb:
                         continue
                     seen.append((new, then))
                     known.append((look(then), new.world.acl))
-                    if ("/", "Permissions.Modify") in then:
+                    if new.world.can_control(new.who):
                         if new.only not in {state.only for state in full}:
                             full.append(new)
                         if not new.only:
@@ -2481,6 +2531,7 @@ class Climb:
         last = dict(last or {"how": None, "needs": []})
         did = filter(None, [*(did or put for did in state.did), last["how"]])
         only = also(state.only, last.pop("only", None))
+        only = re.sub(MADE_UP, "this new user", only)
         did = re.sub(MADE_UP, "this new user", " and ".join(did))
         return {**last, **way(did, *state.needs, *last["needs"], only=only)}
 

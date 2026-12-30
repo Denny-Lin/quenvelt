@@ -2,6 +2,16 @@
 
 ## 0.2.0 — unreleased
 
+- Keep deeper permission overrides when judging a root grant or a role change.
+  A hidden ACL keeps the root grant conditional; the search continues for other accounts
+  when granting rights to the current account cannot reach every path.
+- Ignore empty and whitespace-only pieces in property strings, as the node does.
+  A leading empty piece no longer hides an enabled guest agent or a disk's volume.
+- Match the node's interpretation of backup dates when counting what pruning can remove.
+  Keep files whose archive parsing failed out of the standard-name retention groups.
+- Use readable current guest settings for locks, rather than the cluster's cached lock.
+  Configuration paths retain the unlock prerequisite, obsolete cached locks no longer block
+  them, and an unreadable configuration keeps the cached lock as a fallback.
 - Read the current node status when the cluster lists a transient QMP state, such as
   `prelaunch`, or omits the state. A failed status read remains unknown, so cloning a running
   guest cannot lose its stop prerequisite and a stale state does not hide a valid restore.
@@ -23,3 +33,4 @@
   datasource and installed boot system as prerequisites, and check for a usable CD slot.
 - Recognize booting another already-attached disk without requiring image-upload rights.
   Keep the usable administrator login and unencrypted data disks as conditions.
+- Include the contributor agreement linked from the contribution guide in source distributions.

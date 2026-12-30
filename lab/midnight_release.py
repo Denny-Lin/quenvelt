@@ -3,23 +3,25 @@ import json
 import hashlib
 from pathlib import Path
 import shlex
+import subprocess
 import types
 import uuid
 
 
-def previous_property_tool(current):
-    """Replay the exact preceding source against the same real API responses."""
-    source = Path(current.__file__).read_bytes()
-    change = b"        if not part.strip():\n            continue\n"
-    assert source.count(change) == 1, "the candidate parser changed"
-    previous = source.replace(change, b"", 1)
-    assert hashlib.sha256(previous).hexdigest() == (
-        "0a91cf2fbab5c6f86814fdf44c474a78415087730a114e1137690e634cf6d4eb"
-    ), "the historical source no longer matches"
-    module = types.ModuleType("previous_property_tool")
+def historical_tool(current, commit, digest):
+    """Replay an immutable, hash-checked source against the same real API responses."""
+    previous = subprocess.run(["git", "show", commit + ":quenvelt.py"], check=True,
+                              capture_output=True).stdout
+    assert hashlib.sha256(previous).hexdigest() == digest, "the historical source does not match"
+    module = types.ModuleType("historical_tool")
     module.__file__ = current.__file__
     exec(compile(previous, "previous-property-tool.py", "exec"), module.__dict__)
     return module
+
+
+def previous_property_tool(current):
+    return historical_tool(current, "0a07be84f683d19a0ab58463d63c9ed9c41380a0",
+                           "0a91cf2fbab5c6f86814fdf44c474a78415087730a114e1137690e634cf6d4eb")
 
 
 def root_denial(env):
@@ -27,6 +29,16 @@ def root_denial(env):
     from next_release import Fixture
     number = 835895
     fixture = Fixture(env, {number})
+    current = env["quenvelt"]
+    previous_hash = "bc684e1ca666363d04ecaca72ad361e4581dc336731b795a7330f0d2b550607c"
+    previous = historical_tool(current, "1fdda2cd1f70638e3ff12a4bf25bf1697b2bb70e", previous_hash)
+
+    def old_report(identity):
+        try:
+            env["quenvelt"] = previous
+            return env["look"](*identity)
+        finally:
+            env["quenvelt"] = current
     try:
         base = fixture.make("qemu", number)
         role = fixture.role("RootGrant", ["Permissions.Modify"])
@@ -42,6 +54,7 @@ def root_denial(env):
                         "PUT", "/access/acl", path=path, users=user, roles="NoAccess", propagate=1)[0], 200)
                     fixture.grants.append((path, user, "NoAccess"))
             report = env["look"](*identity)
+            old = old_report(identity)
             advertised = [w for w in report["full_control"]
                           if w["how"] == "give itself every right" and
                           "Permissions.Modify on /" in w["needs"]]
@@ -63,8 +76,46 @@ def root_denial(env):
             unqualified = any(not w.get("only") for w in advertised)
             print("ROOT_GRANT_OBSERVATION " + json.dumps(dict(
                 denied=denied, advertised=advertised, resulting_permissions=permissions,
-                unqualified=unqualified, every_named_path=all_paths)), flush=True)
-            env["same"]("root grant: advertised grant matches actual named rights", unqualified, all_paths)
+                unqualified=unqualified, every_named_path=all_paths,
+                previous_sha256=previous_hash,
+                previous_unqualified=any(not w.get("only") and w["how"] == "give itself every right"
+                                         for w in old["full_control"]))), flush=True)
+            fixture.expect("root grant: no unqualified claim contradicts actual rights",
+                           unqualified and not all_paths, False)
+            fixture.expect("root grant: keep a qualified warning when the ACL is hidden",
+                           bool(advertised), True)
+            after_report = env["look"](*identity)
+            fixture.expect("root grant: certainty after the actual grant",
+                           current.is_sure(after_report["full_control"]), not denied)
+
+        # A different account has no direct denial. This verifies a real alternate
+        # route, so recognizing the ineffective self grant must not end the search.
+        for path in paths:
+            if path != "/nodes":
+                fixture.expect("root grant: release only this actor's denial at " + path, fixture.root(
+                    "PUT", "/access/acl", path=path, users=user, roles="NoAccess", delete=1)[0], 200)
+        alternate = env["look"](*identity)
+        fixture.expect("root grant: keep the fresh-account route", any(
+            "create a new user" in w["how"] and not w.get("only")
+            for w in alternate["full_control"]), True)
+        fresh, secret = fixture.tag + "fresh@pve", "lab-" + uuid.uuid4().hex
+        fixture.expect("root grant: actor creates the owned fresh account", actor(
+            "POST", "/access/users", userid=fresh, password=secret)[0], 200)
+        fixture.users.append(fresh)
+        fixture.expect("root grant: actor grants the owned fresh account", actor(
+            "PUT", "/access/acl", path="/", users=fresh, roles="Administrator", propagate=1)[0], 200)
+        fixture.grants.append(("/", fresh, "Administrator"))
+        other = env["Client"](fresh, secret)
+        fixture.expect("root grant: fresh account reads the owned guest", other(
+            "GET", base + "/config")[0], 200)
+        fixture.expect("root grant: remove only the actor's Administrator entry", fixture.root(
+            "PUT", "/access/acl", path="/", users=user, roles="Administrator", delete=1)[0], 200)
+        fixture.role("RootGrant", ["VM.Audit"])
+        fixture.expect("root grant: missing Permissions.Modify refuses the grant", actor(
+            "PUT", "/access/acl", path="/", users=user, roles="Administrator", propagate=1)[0], 403)
+        missing = env["look"](*identity)
+        fixture.expect("root grant: missing right does not advertise the self grant", any(
+            w["how"] == "give itself every right" for w in missing["full_control"]), False)
     finally:
         fixture.finish()
 
