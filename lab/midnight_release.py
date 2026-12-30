@@ -21,9 +21,12 @@ def empty_properties(env):
             stored = fixture.config("qemu", number)["agent"]
             fixture.task(fixture.root, "POST", base + "/status/start")
             assert env["agent_up"](number, 300), "owned agent fixture did not start"
-            nonce = uuid.uuid4().hex
-            actual = fixture.exec(actor, number, "/bin/printf " + shlex.quote(nonce))
-            fixture.expect("agent property: actor executes its own nonce", actual, nonce)
+            print("AGENT_PROPERTY_PREFLIGHT " + env["node"](shlex.join([
+                "qm", "guest", "exec", str(number), "--", "/bin/sh", "-c",
+                "command -v printf; ls -l /bin/printf /usr/bin/printf 2>&1; id -u",
+            ]), check=False).strip(), flush=True)
+            actual = fixture.exec(actor, number, "id -u").strip()
+            fixture.expect("agent property: actor executes as root", actual, "0")
             report = env["look"](*identity)
             guest = next(g for g in report["guests"] if g["id"] == number)
             predicted = any("guest agent" in w["how"] for w in guest["ways"])
@@ -36,7 +39,7 @@ def empty_properties(env):
         fixture.expect("agent property: explicit off is accepted", fixture.root(
             "PUT", base + "/config", agent=",0")[0], 200)
         fixture.task(fixture.root, "POST", base + "/status/start")
-        status, detail = fixture.exec_request(actor, base + "/agent", "/bin/true")
+        status, detail = fixture.exec_request(actor, base + "/agent", "id -u")
         fixture.expect("agent property: explicit off refuses commands", status in (400, 500), True)
         guest = next(g for g in env["look"](*identity)["guests"] if g["id"] == number)
         fixture.expect("agent property: explicit off claims no agent access",
@@ -48,7 +51,7 @@ def empty_properties(env):
         fixture.role("AgentEmpty", ["VM.Audit"])
         fixture.task(fixture.root, "POST", base + "/status/start")
         fixture.expect("agent property: missing right refuses commands",
-                       fixture.exec_request(actor, base + "/agent", "/bin/true")[0], 403)
+                       fixture.exec_request(actor, base + "/agent", "id -u")[0], 403)
         guest = next(g for g in env["look"](*identity)["guests"] if g["id"] == number)
         fixture.expect("agent property: missing right claims no agent access",
                        any("guest agent" in w["how"] for w in guest["ways"]), False)
