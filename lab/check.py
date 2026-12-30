@@ -294,13 +294,13 @@ def full_admin_now(client):
     return all("Permissions.Modify" in permissions[path] for path in paths)
 
 
-def prove_new_administrator(client, label):
+def prove_new_administrator(client, label, group="admins"):
     """Perform the reported fresh-account route and remove only its nonce user."""
     from next_release import Fixture
     fixture = Fixture(globals(), ())
     name, secret = fixture.tag + "proof@pve", os.urandom(16).hex()
     try:
-        status, _ = client("POST", "/access/users", userid=name, password=secret, groups="admins")
+        status, _ = client("POST", "/access/users", userid=name, password=secret, groups=group)
         if status == 200:
             fixture.users.append(name)
         fixture.expect(label + ": creates the owned administrator", status, 200)
@@ -1508,11 +1508,12 @@ def hidden_things():
     me = user("quiet1", ("/access", "PVEUserAdmin"), ("/access", "PVEAuditor"), groups="quiet")
     r, c = look(*me), Client(*me)
     if NINE:
-        same("NoAccess: claimed", full(r)[0], f'move {me[0]} from its groups to the group "admins", which can do everything')
+        same("NoAccess: claimed", full(r)[0], CREATE)
     same("NoAccess: joins admins", c("PUT", f"/access/users/{me[0]}", groups="admins", append=1)[0], 200)
     same("NoAccess: is no admin", admin_now(c), False)
     same("NoAccess: makes a user", c("POST", "/access/users", userid="fresh@pve", password="fresh-password", groups="admins")[0], 200)
     same("NoAccess: this one is admin", admin_now(Client("fresh@pve", "fresh-password")), True)
+    same("NoAccess: new user covers all ACL paths", full_admin_now(Client("fresh@pve", "fresh-password")), True)
     node("pveum user delete fresh@pve; pveum user delete quiet1@pve; pveum group delete quiet")
 
     role("Whole", "Datastore.Allocate")
@@ -1558,9 +1559,11 @@ def hidden_group():
     me = user("usermgr4", ("/access", "PVEUserAdmin"), ("/access", "PVEAuditor"), ("/access/groups/admins", "NoAccess"))
     r, c = look(*me), Client(*me)
     same("hidden group: not listed", "admins" in [g["groupid"] for g in c("GET", "/access/groups")[1]], False)
-    same("hidden group: claimed", JOIN.format(me[0]) in full(r), NINE)
+    same("hidden group: claimed", CREATE in full(r), NINE)
+    prove_new_administrator(c, "hidden group")
     same("hidden group: joins it", c("PUT", f"/access/users/{me[0]}", groups="admins", append=1)[0], 200)
     same("hidden group: is admin now", admin_now(c), True)
+    same("hidden group: joining alone retains deeper overrides", full_admin_now(c), False)
     node("pveum user delete usermgr4@pve")
 
 
@@ -2476,16 +2479,19 @@ def groups_without_access():
     node("pveum group add locked; pveum acl modify / --groups locked --roles NoAccess")
     me = user("lockedmgr", ("/access", "PVEUserAdmin"), ("/access", "PVEAuditor"), groups="locked")
     r, c = look(*me), Client(*me)
-    want = f'move {me[0]} from its groups to the group "admins", which can do everything'
+    want = CREATE
     same("locked: claimed", (want in full(r), JOIN.format(me[0]) in full(r)), (True, False))
+    prove_new_administrator(c, "locked")
     same("locked: joining is not enough", (c("PUT", f"/access/users/{me[0]}", groups="admins", append=1)[0], admin_now(c)), (200, False))
     same("locked: moves", (c("PUT", f"/access/users/{me[0]}", groups="admins")[0], admin_now(c)), (200, True))
+    same("locked: moving alone retains the access override", full_admin_now(c), False)
     node(f"pveum user delete {me[0]}; pveum group delete locked")
     me = user("weakmgr", ("/access", "PVEUserAdmin"), ("/access", "PVEAuditor"))
     t = token(me[0], "strong", 1, ("/", "Administrator"))
     r, c = look(*t), Client(*t)
     same("strong token: is no admin yet", admin_now(c), False)
-    same("strong token: claimed", JOIN.format(me[0]) in full(r), True)
+    same("strong token: claimed", CREATE in full(r), True)
+    prove_new_administrator(c, "strong token")
     same("strong token: joins", (c("PUT", f"/access/users/{me[0]}", groups="admins", append=1)[0], admin_now(c)), (200, True))
     node(f"pveum user delete {me[0]}")
 
@@ -4877,7 +4883,7 @@ def permissions_of_the_gone():
     node("pveum acl delete / --groups admins --roles Administrator", check=False)
     me = user("maker", ("/access", "PVEAuditor"), ("/access", "PVEUserAdmin"))
     c = Client(*me)
-    for kind, entry, want in (("group", "@ghosts", 'create the group "ghosts" again and add maker@pve to the group "ghosts", which gives it every right'),
+    for kind, entry, want in (("group", "@ghosts", 'create the group "ghosts" again and create a new user in the group "ghosts", which gives it every right'),
                               ("user", "ghost@pve", "create the user ghost@pve again, which gives it every right")):
         node(f"echo 'acl:1:/:{entry}:Administrator:' >> /etc/pve/user.cfg; sleep 5")
         found = full(look(*me))
@@ -4889,6 +4895,8 @@ def permissions_of_the_gone():
             print("   ", node("grep -E 'ghost' /etc/pve/user.cfg", check=False))
             same("gone group: joins", c("PUT", "/access/users/maker@pve", groups="ghosts", append=1)[0], 200)
             same("gone group: is admin", admin_now(c), True)
+            same("gone group: joining alone retains the access override", full_admin_now(c), False)
+            prove_new_administrator(c, "gone group", group="ghosts")
         else:
             same("gone user: makes it", c("POST", "/access/users", userid="ghost@pve", password="ghost-password", groups="staff")[0], 200)
             same("gone user: is admin", admin_now(Client("ghost@pve", "ghost-password")), True)
