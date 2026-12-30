@@ -78,6 +78,10 @@ Restoring over a protected guest first requires removing its protection, with
 `VM.Config.Options` on that guest. The answer includes that preceding change when the account
 can make it. For a restore into another pool, these are the rights before the pool changes.
 For a restore over another existing guest, this right must be on that destination.
+
+Attaching a CD or adding a managed cloud-init drive needs a free drive slot or an ordinary CD
+drive to replace. If all of those slots hold hard disks, replacing a secondary disk drive
+requires `VM.Config.Disk`, and the guest must be able to spare that drive.
 | turn a template back into a guest | `VM.Config.Options`. For virtual machines since qemu-server 9.2.25, `VM.Allocate` and any `VM.Config.*` instead. In most storages the disks of a template are read-only, and it also has to move them, with `VM.Config.Disk` and space in a storage |
 | read the memory of a virtual machine, or reset it and type into its boot menu | `Sys.Audit` or `Sys.Modify` on it, and `Sys.Modify` on `/`, on Proxmox VE 9 |
 

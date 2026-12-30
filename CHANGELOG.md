@@ -10,6 +10,8 @@
   a provider the account can configure. Keep one suitable helper per realm.
 - Include restores after removing a guest's protection when the account has `VM.Config.Options`.
   Attribute that right to the guest whose protection must be removed, before restoring.
+- Check for room before adding a CD or managed cloud-init drive. Replacing an attached hard
+  disk requires `VM.Config.Disk` and a drive the guest can spare.
 - Recognize a restore with `start=1` when the account can start the guest before a pool change
   and can open it afterwards, while keeping the two sets of rights separate.
 - Recognize an ordinary NoCloud data CD without a managed cloud-init drive. Keep the guest's
