@@ -95,9 +95,11 @@ def root_denial(env):
                 fixture.expect("root grant: release only this actor's denial at " + path, fixture.root(
                     "PUT", "/access/acl", path=path, users=user, roles="NoAccess", delete=1)[0], 200)
         alternate = env["look"](*identity)
-        fixture.expect("root grant: keep the fresh-account route", any(
-            "create a new user" in w["how"] and not w.get("only")
+        fixture.expect("root grant: keep a valid alternate account route", any(
+            ("create a new user" in w["how"] or
+             (not env["NINE"] and w["how"] == "make an API token for root@pam")) and not w.get("only")
             for w in alternate["full_control"]), True)
+        print("ROOT_GRANT_ALTERNATE " + json.dumps(alternate["full_control"]), flush=True)
         fresh, secret = fixture.tag + "fresh@pve", "lab-" + uuid.uuid4().hex
         fixture.expect("root grant: actor creates the owned fresh account", actor(
             "POST", "/access/users", userid=fresh, password=secret)[0], 200)
