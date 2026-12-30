@@ -2,6 +2,7 @@
 
 ## 0.2.0 — unreleased
 
+- Report a denied pool-list read instead of silently losing ways through pools.
 - Follow delegated pool roles into nested pools when another account can use them.
   Keep unpropagated roles local, and use conservative propagation when group entries disagree.
   A smaller propagated role is retained when a larger local role covers the same privileges.

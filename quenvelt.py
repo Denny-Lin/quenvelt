@@ -3730,6 +3730,10 @@ class Guests:
         except (Refused, NoAnswer) as error:
             if error.status != 403:
                 self.old_pools = {path[len("/pool/") :] for path in pools}
+            if error.status != 403 or any(
+                "Pool.Audit" in mine for path, mine in asker.entries.items()
+                if path == "/" or path == "/pool" or path.startswith("/pool/")
+            ):
                 self.notes.append(f"the pools could not be read: {error}")
         self.pools = {path[len("/pool/") :]: rights.ask(path) for path in sorted(pools)}
         for name in sorted(rights.world.unread) if rights.world else ():
