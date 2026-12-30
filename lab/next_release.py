@@ -19,6 +19,7 @@ class Fixture:
         self.tag = "nx" + uuid.uuid4().hex[:10]
         self.guests, self.roles, self.users, self.pools = {}, {}, [], []
         self.grants, self.archives, self.images = [], [], []
+        self.groups, self.group_grants = [], []
         status, acl = self.root("GET", "/access/acl")
         assert status == 200 and not any(a["path"] in {f"/vms/{n}" for n in numbers}
                                          for a in acl), "reserved VMID has an ACL"
@@ -62,6 +63,13 @@ class Fixture:
         if number is not None:
             status, value = self.root("PUT", f"/pools/{name}", vms=number)
             assert status == 200, (status, value)
+        return name
+
+    def group(self, suffix):
+        name = self.tag + suffix
+        status, value = self.root("POST", "/access/groups", groupid=name, comment=self.tag)
+        assert status == 200, (status, value)
+        self.groups.append(name)
         return name
 
     def base(self, kind, number):
@@ -210,12 +218,22 @@ class Fixture:
                                       roles=role, delete=1, propagate=1)
             if status != 200:
                 errors.append((path, status, value))
+        for path, group, role in reversed(self.group_grants):
+            status, value = self.root("PUT", "/access/acl", path=path, groups=group,
+                                      roles=role, delete=1, propagate=1)
+            if status != 200:
+                errors.append((path, status, value))
         for path in [*("/pools/" + p for p in self.pools),
                      *("/access/users/" + u for u in self.users),
+                     *("/access/groups/" + g for g in self.groups),
                      *("/access/roles/" + r for r in self.roles.values())]:
             status, value = self.root("DELETE", path)
             if status != 200:
                 errors.append((path, status, value))
+        if self.groups:
+            status, values = self.root("GET", "/access/groups")
+            if status != 200 or set(self.groups) & {v["groupid"] for v in values}:
+                errors.append(("group cleanup", status, values))
         for path, field, reserved in (("/access/users", "userid", set(self.users)),
                                       ("/access/roles", "roleid", set(self.roles.values())),
                                       ("/pools", "poolid", set(self.pools))):
@@ -292,11 +310,11 @@ def restore_pool_start(env):
                 commands = (f"printf 'N01_UID='; id -u; cat {marker}; "
                             f"printf '\\n%s%s\\n' 'N01_DONE_' '{done}'\n")
                 shown = actor.shell(base, [("\n", 3), (commands, 90,
-                                   rf"(?:^|[\r\n])N01_DONE_{done}\r?\n")], trace=label)
+                                   rf"(?:^|[\r\n])N01_DONE_{done}\r*\n")], trace=label)
                 f.expect(label + ": actor reads pre-existing marker",
-                         bool(re.search(r"(?:^|[\r\n])" + expected + r"\r?\n", shown)), True)
+                         bool(re.search(r"(?:^|[\r\n])" + expected + r"\r*\n", shown)), True)
                 f.expect(label + ": console is root",
-                         bool(re.search(r"(?:^|[\r\n])N01_UID=0\r?\n", shown)), True)
+                         bool(re.search(r"(?:^|[\r\n])N01_UID=0\r*\n", shown)), True)
         finally:
             f.finish()
 
@@ -360,7 +378,8 @@ def cloud_seed_cd(env):
             result = actor.task("POST", base + "/status/start")
             if missing == "VM.PowerMgmt":
                 f.expect(label + ": start refused", result.startswith("403 "), True)
-                f.expect(label + ": report waits", env["quenvelt"].LATER in routes[0]["only"], True)
+                f.expect(label + ": report waits",
+                         "once somebody starts it" in routes[0]["only"], True)
                 continue
             f.expect(label + ": original OS starts", result, "OK")
             assert env["agent_up"](number, 300), "original guest agent did not start"
@@ -392,9 +411,11 @@ def attached_boot_disk(env):
         base = f.make("qemu", number)
         path, expected = f.marker("qemu", number, "other-disk")
         original = f.config("qemu", number)["scsi0"]
-        status, value = f.root("PUT", base + "/config",
-            virtio1="disks:0,import-from=/var/lib/vz/template/iso/alpine-virt.iso",
-            ostype="win11", agent=0, serial0="socket")
+        # Only the actual root account can import an absolute host path. The observer's
+        # root API token is deliberately not treated as that special account by PVE.
+        env["node"](shlex.join(["qm", "set", str(number), "--virtio1",
+            "disks:0,format=qcow2,import-from=/var/lib/vz/template/iso/alpine-virt.iso"]))
+        status, value = f.root("PUT", base + "/config", ostype="win11", agent=0, serial0="socket")
         assert status == 200, (status, value)
         # This is a Linux disk fixture; the Windows hint only isolates the boot-disk route.
         rights = {"VM.Audit", "VM.Config.Disk", "VM.Console", "VM.PowerMgmt"}
@@ -421,7 +442,8 @@ def attached_boot_disk(env):
             result = actor.task("POST", base + "/status/start")
             if missing == "VM.PowerMgmt":
                 f.expect(label + ": start refused", result.startswith("403 "), True)
-                f.expect(label + ": report waits", env["quenvelt"].LATER in routes[0]["only"], True)
+                f.expect(label + ": report waits",
+                         "once somebody starts it" in routes[0]["only"], True)
                 continue
             f.expect(label + ": start accepted", result, "OK")
             if missing == "VM.Console":
@@ -438,15 +460,15 @@ def attached_boot_disk(env):
             shown = actor.shell(base, [
                 ("", 300, r"(?:^|[\r\n])[^\r\n]*login:\s*$"),
                 ("root\n", 180, r"(?:^|[\r\n])[^\r\n]*[~/:][^\r\n]*# ?$"),
-                (command, 180, rf"(?:^|[\r\n])N03_DONE_{done}\r?\n"),
+                (command, 180, rf"(?:^|[\r\n])N03_DONE_{done}\r*\n"),
             ], trace=label)
             shown = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", shown)
             f.expect(label + ": rescue has an in-memory root",
-                     bool(re.search(r"(?:^|[\r\n])N03_ROOT=(?:rootfs|tmpfs)\r?\n", shown)), True)
+                     bool(re.search(r"(?:^|[\r\n])N03_ROOT=(?:rootfs|tmpfs)\r*\n", shown)), True)
             f.expect(label + ": actor is root",
-                     bool(re.search(r"(?:^|[\r\n])N03_UID=0\r?\n", shown)), True)
+                     bool(re.search(r"(?:^|[\r\n])N03_UID=0\r*\n", shown)), True)
             f.expect(label + ": reads original private marker",
-                     bool(re.search(r"(?:^|[\r\n])" + expected + r"\r?\n", shown)), True)
+                     bool(re.search(r"(?:^|[\r\n])" + expected + r"\r*\n", shown)), True)
             current = f.config("qemu", number)
             f.expect(label + ": retains original disk", current["scsi0"], original)
             f.expect(label + ": boot order names attached disk", current["boot"], "order=virtio1")
@@ -496,8 +518,75 @@ def current_template_config(env):
                 done = uuid.uuid4().hex
                 text = f"cat {path}; printf '\\n%s%s\\n' 'T01_DONE_' '{done}'\n"
                 shown = actor.shell(base, [("\n", 3), (text, 90,
-                                   rf"(?:^|[\r\n])T01_DONE_{done}\r?\n")], trace="T01 CT")
+                                   rf"(?:^|[\r\n])T01_DONE_{done}\r*\n")], trace="T01 CT")
                 f.expect("T01: actual console reads original marker",
-                         bool(re.search(r"(?:^|[\r\n])" + expected + r"\r?\n", shown)), True)
+                         bool(re.search(r"(?:^|[\r\n])" + expected + r"\r*\n", shown)), True)
+    finally:
+        f.finish()
+
+
+def inactive_helper(env):
+    """Re-enable an otherwise powerless helper before granting it group privileges."""
+    number = 835840
+    f = Fixture(env, {number})
+    try:
+        base = f.make("qemu", number)
+        path, expected = f.marker("qemu", number, "helper")
+        f.task(f.root, "POST", base + "/status/start")
+        weak, strong = f.group("weak"), f.group("strong")
+        edit_weak = f.role("Weak", {"Sys.Audit", "User.Modify"})
+        edit_strong = f.role("Strong", {"Sys.Audit", "User.Modify"})
+        see = f.role("See", {"VM.Audit", "Sys.Audit"})
+        agent = f.role("Agent", {"VM.Audit", "VM.GuestAgent.Unrestricted"
+                                 if env["NINE"] else "VM.Monitor"})
+        status, value = f.root("PUT", "/access/acl", path=f"/vms/{number}", groups=strong,
+                               roles=agent, propagate=1)
+        assert status == 200, (status, value)
+        f.group_grants.append((f"/vms/{number}", strong, agent))
+        helper, _ = f.user("helper", [])
+        me, actor = f.user("editor", [("/access", see), (f"/vms/{number}", see),
+                                      ("/access/groups/" + weak, edit_weak),
+                                      ("/access/groups/" + strong, edit_strong)])
+        for state, missing in (("disabled", None), ("expired", None),
+                               ("disabled", "weak"), ("disabled", "strong")):
+            status, value = f.root("PUT", "/access/users/" + helper[0], groups=weak,
+                                   enable=int(state != "disabled"),
+                                   expire=1 if state == "expired" else 0)
+            assert status == 200, (status, value)
+            f.role("Weak", {"Sys.Audit"} | ({"User.Modify"} if missing != "weak" else set()))
+            f.role("Strong", {"Sys.Audit"} | ({"User.Modify"} if missing != "strong" else set()))
+            env["settle"]()
+            label = f"N04 {state} missing={missing}"
+            report = env["look"](*me)
+            routes = [w for g in report["guests"] if g["id"] == number for w in g["ways"]
+                      if "make an API token for " + helper[0] in w["how"]]
+            f.expect(label + ": reported", bool(routes), not env["NINE"] and missing is None)
+            if routes:
+                f.expect(label + ": reports reactivation prerequisite",
+                         all("switched off" in w.get("only", "") for w in routes), True)
+            f.expect(label + ": actor has no direct agent access",
+                     actor("POST", base + "/agent/exec", command="id")[0], 403)
+            status, value = actor("PUT", "/access/users/" + helper[0], enable=1, expire=0)
+            if missing == "weak":
+                f.expect(label + ": cannot reactivate helper", status, 403)
+                continue
+            f.expect(label + ": can reactivate helper", status, 200)
+            status, value = actor("PUT", "/access/users/" + helper[0],
+                                   groups=weak + "," + strong)
+            if missing == "strong":
+                f.expect(label + ": cannot add useful group", status, 403)
+                continue
+            f.expect(label + ": can add useful group", status, 200)
+            token = "read" + uuid.uuid4().hex[:10]
+            status, made = actor("POST", f"/access/users/{helper[0]}/token/{token}", privsep=0)
+            if env["NINE"]:
+                f.expect(label + ": unrestricted foreign token rejected", status, 403)
+                continue
+            f.expect(label + ": unrestricted foreign token accepted", status, 200)
+            client = env["Client"](helper[0] + "!" + token, made["value"])
+            f.expect(label + ": helper reads original guest marker",
+                     f.exec(client, number, "cat " + path).strip(), expected)
+            f.expect(label + ": helper executes as root",
+                     f.exec(client, number, "id -u").strip(), "0")
     finally:
         f.finish()
