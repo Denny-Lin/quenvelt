@@ -7414,7 +7414,7 @@ class Guests:
                     guest["files"] = {file for some in files_of(config) for file in some}
                     guest["uid"] = uid_of(config)
                     # The list can still say what was right some seconds ago.
-                    guest["template"] = is_on(config.get("template")) or guest.get("template")
+                    guest["template"] = is_on(config.get("template"))
                     guest.setdefault("name", config.get("name") or config.get("hostname"))
                 except (Refused, NoAnswer) as error:
                     doubt(guest, f"{UNSEEN}: {error}")

@@ -1336,10 +1336,45 @@ class Guests(unittest.TestCase):
                 for step in report["guests"][0]["ways"]:
                     self.assertRegex(step["how"], "restore it with template=0|open a clone of")
 
+    def test_a_guest_that_is_no_template_any_more(self):
+        """The node's current settings also win when the cluster still calls it a template."""
+        for version in ("8.4.21", "9.3.1"):
+            agent = "VM.Monitor" if version.startswith("8.") else AGENT_RIGHT
+            for kind, config, mine in (
+                ("qemu", {"agent": 1}, [agent]),
+                ("lxc", {"cmode": "shell"}, ["VM.Console"]),
+            ):
+                for normal in ({}, {"template": 0}, {"template": "0"}):
+                    report = self.examine(
+                        {"/vms/100": mine}, {**config, **normal}, kind=kind, version=version,
+                        guest={"status": "running", "template": 1},
+                    )
+                    found = report["guests"][0]
+                    self.assertFalse(found["template"], (kind, normal, version))
+                    self.assertTrue(found["ways"], (kind, normal, version))
+                    self.assertNotIn("clone", str(found["ways"]))
+
+    def test_a_former_template_still_has_to_stop_for_a_clone(self):
+        """A stale flag must not bypass the restriction on cloning a running container."""
+        for version in ("8.4.21", "9.3.1"):
+            rights = {"/vms/100": ["VM.Clone"], "/storage/disks": SPACE}
+            report = self.examine(
+                rights, {"cmode": "shell", "rootfs": "disks:subvol-100-disk-0"},
+                kind="lxc", version=version,
+                new=["VM.Allocate", "VM.PowerMgmt", "VM.Console"],
+                stores=[{**DISKS, "type": "zfspool"}],
+                guest={"status": "running", "template": 1},
+            )
+            found = report["guests"][0]
+            self.assertFalse(found["template"])
+            self.assertTrue(found["ways"])
+            for step in found["ways"]:
+                self.assertEqual(step["only"], "once somebody stops it")
+
     def test_a_template_never_runs(self):
-        config = {"agent": 1, "ide2": "disks:vm-100-cloudinit,media=cdrom"}
+        config = {"agent": 1, "ide2": "disks:vm-100-cloudinit,media=cdrom", "template": 1}
         privs = ["VM.GuestAgent.Unrestricted", "VM.Config.Cloudinit", "VM.PowerMgmt"]
-        self.assertEqual(self.ways(privs, config, guest={"template": 1}), [])
+        self.assertEqual(self.ways(privs, config, guest={"template": 1, "status": "stopped"}), [])
 
     def test_a_guest_that_is_not_listed(self):
         fake = Fake({"/vms/100": ["VM.GuestAgent.Unrestricted", "VM.Console", "VM.Config.Options"]})
@@ -2679,16 +2714,18 @@ class Guests(unittest.TestCase):
         net = {**disk, "net0": "virtio=AA:BB,bridge=vmbr0"}
         self.assertEqual(self.copy(["VM.Clone"], net, "qemu", new=new), [])
         given = {"new": new, "guest": {"template": 1}}
+        disk = {**disk, "template": 1}
         want = ["clone it as a new guest and open that"]
         self.assertEqual(how(self.copy(["VM.Clone"], disk, "qemu", **given)), want)
         # It is the easier way, also if a backup would do.
         self.assertEqual(how(self.copy(["VM.Backup", "VM.Clone"], disk, "qemu", **given)), want)
         given["new"] = [*new, "VM.Clone", "VM.Config.Options"]
-        found = self.copy(["VM.Backup", "VM.Clone"], {"ostype": "debian"}, "lxc", **given)
+        found = self.copy(
+            ["VM.Backup", "VM.Clone"], {"ostype": "debian", "template": 1}, "lxc", **given)
         self.assertEqual(how(found), want)
 
     def test_a_copy_of_a_template_from_a_backup(self):
-        disk = {"ide2": "disks:vm-100-cloudinit,media=cdrom"}
+        disk = {"ide2": "disks:vm-100-cloudinit,media=cdrom", "template": 1}
         given = {"new": ["VM.Allocate", "VM.PowerMgmt", "VM.Config.Cloudinit"]}
         given["guest"] = {"template": 1}
         found = self.copy(["VM.Backup"], disk, "qemu", **given)
@@ -2705,20 +2742,21 @@ class Guests(unittest.TestCase):
         found = self.copy(["VM.Backup"], disk, "qemu", version="8.4.1", **given)
         self.assertIn("VM.Config.Options", found[0]["needs"][-1])
         # The backup of a container always becomes a template again.
+        template = {"template": 1, "unprivileged": 1}
         given["new"] = ["VM.Allocate", "VM.PowerMgmt", "VM.Console", "VM.Config.Options"]
-        self.assertEqual(self.copy(["VM.Backup"], {}, **given), [])
+        self.assertEqual(self.copy(["VM.Backup"], template, **given), [])
         given["new"].append("VM.Clone")
-        found = self.copy(["VM.Backup"], {}, **given)
+        found = self.copy(["VM.Backup"], template, **given)
         want = ["back it up, restore it as a new guest and open a clone of that"]
         self.assertEqual(how(found), want)
         self.assertIn("VM.Allocate, VM.Clone, VM.PowerMgmt", found[0]["needs"][-1])
         given["new"] = [ADMIN]
-        self.assertEqual(how(self.copy(["VM.Backup"], {}, **given)), want)
+        self.assertEqual(how(self.copy(["VM.Backup"], template, **given)), want)
         # The restore cannot start the clone that is opened, also on version 8.
         given["new"] = ["VM.Allocate", "VM.Console", "VM.Config.Options", "VM.Clone"]
-        self.assertEqual(self.copy(["VM.Backup"], {}, version="8.4.1", **given), [])
+        self.assertEqual(self.copy(["VM.Backup"], template, version="8.4.1", **given), [])
         given["new"].append("VM.PowerMgmt")
-        found = self.copy(["VM.Backup"], {}, version="8.4.1", **given)
+        found = self.copy(["VM.Backup"], template, version="8.4.1", **given)
         self.assertEqual(how(found), want)
         self.assertIn("VM.PowerMgmt", found[0]["needs"][-1])
 
@@ -2811,7 +2849,7 @@ class Guests(unittest.TestCase):
             answers = {
                 "/version": {"version": version},
                 "/cluster/resources": [guest(100, kind, template=1), guest(101, kind)],
-                f"/nodes/one/{kind}/100/config": {},
+                f"/nodes/one/{kind}/100/config": {"template": 1},
                 f"/nodes/one/{kind}/101/config": {"ostype": "win11"},
                 "/nodes/one/storage": [BACKUPS, DISKS],
                 listed: [],
@@ -3496,7 +3534,8 @@ class Guests(unittest.TestCase):
         new.append("VM.Config.Options")
         self.assertIn("stops it", self.copy(["VM.Clone"], {}, new=new)[0]["only"])
         for more in ({"status": "stopped"}, {"template": 1}):
-            self.assertNotIn("only", self.copy(["VM.Clone"], {}, new=new, guest=more)[0])
+            self.assertNotIn("only", self.copy(
+                ["VM.Clone"], {"template": more.get("template", 0)}, new=new, guest=more)[0])
         found = self.copy(["VM.Clone", "VM.PowerMgmt"], {}, new=new)
         self.assertEqual(how(found), ["stop it, clone it as a new guest and open that"])
         self.assertEqual(found[0]["needs"][:2], ["VM.Clone", "VM.PowerMgmt"])
@@ -3650,7 +3689,8 @@ class Guests(unittest.TestCase):
         broken = {"old": quenvelt.Refused(500, "x")}
         self.assertIn("its snapshot old could not be read", self.back(tty, broken, console)[1][0])
         for state in ({"template": 1}, {"template": 1, "status": "stopped"}):
-            self.assertEqual(self.back(tty, {"old": shell}, console, guest=state)[0], [])
+            self.assertEqual(self.back(
+                {**tty, "template": 1}, {"old": shell}, console, guest=state)[0], [])
         found = self.back(tty, {"old": shell}, console, guest={"lock": "backup"})[0]
         self.assertEqual(found[0]["only"], "once it is not locked any more (backup)")
         # The start takes a right in newer versions, except if the guest runs before as well.
@@ -3902,7 +3942,7 @@ class Guests(unittest.TestCase):
             self.assertEqual(found[0]["needs"][-1], "Permissions.Modify on a new guest")
             self.assertEqual(self.copy(["VM.Backup"], {**config, "hostpci0": "x"}, **given), [])
         given["guest"] = {"template": 1}
-        found = self.copy(["VM.Backup"], {"agent": 1, **stick}, **given)
+        found = self.copy(["VM.Backup"], {"agent": 1, "template": 1, **stick}, **given)
         self.assertIn("restore it with usb0=spice and template=0 as", found[0]["how"])
 
     def test_storage_of_another_node(self):
@@ -4231,7 +4271,7 @@ class Guests(unittest.TestCase):
         found = self.examine(paths, {}, **given)["guests"][1]["ways"]
         self.assertTrue(found[0]["needs"][-1].startswith("VM.Backup, "))
         self.assertEqual(self.examine(paths, {"protection": 1}, **given)["guests"][1]["ways"], [])
-        template = self.examine(paths, {}, guest={"template": 1}, **given)
+        template = self.examine(paths, {"template": 1}, guest={"template": 1}, **given)
         self.assertEqual(template["guests"][1]["ways"], [])
         other_kind = self.examine(paths, {}, "lxc", **given)
         self.assertEqual(other_kind["guests"][1]["ways"], [])
@@ -4326,7 +4366,9 @@ class Guests(unittest.TestCase):
         self.assertEqual(ways(*mine, guest={"status": "running"}), [])
         self.assertEqual(ways(*mine, config={"cmode": "shell", "protection": 1}), [])
         self.assertEqual(ways(*mine, stores=[BACKUPS]), [])
-        self.assertEqual(ways(*mine, guest={"status": "stopped", "template": 1}), [])
+        self.assertEqual(ways(
+            *mine, config={"cmode": "shell", "template": 1},
+            guest={"status": "stopped", "template": 1}), [])
         # Nobody asks for a right on a backup that is already there, or for more than one of two.
         for right in ("VM.Backup", "VM.Allocate"):
             found = ways(right, "VM.Console", stores=[DISKS])
@@ -4769,7 +4811,7 @@ class Guests(unittest.TestCase):
         self.assertEqual(len(ways(["VM.Allocate"], **agent)), 1)
         pool["/pool/p"] = ["VM.Allocate", "VM.Console", "Pool.Audit"]
         self.assertEqual(ways(pool="p2", version="9.3.1"), [])
-        self.assertEqual(ways(template=1), [])
+        self.assertEqual(ways(template=1, config={**config, "template": 1}), [])
         # It does not see the pools, but the name of one is enough.
         given = {"stores": [DISKS], "version": "8.4.1", "paths": {"/storage/disks": SPACE}}
         for home, words in ((None, "a pool"), ("Kunde", "a pool with a name before Kunde")):
@@ -4830,7 +4872,9 @@ class Guests(unittest.TestCase):
             for more in ({"protection": 1}, {"hostpci0": "0000:01:00.0"}):
                 self.assertEqual(ways(version=version, config={**config, **more}), [])
             for guest in ({"template": 1}, {"status": "running", "pool": "dev"}):
-                self.assertEqual(ways(version=version, guest=guest), [])
+                self.assertEqual(ways(
+                    version=version, guest=guest,
+                    config={**config, "template": guest.get("template", 0)}), [])
             found = ways(version=version, guest={"status": "running"})
             self.assertTrue(found[0]["only"].startswith("once somebody stops it"))
             found = ways(["VM.Backup", "VM.PowerMgmt"], version=version,
@@ -4958,7 +5002,8 @@ class Guests(unittest.TestCase):
         off = {"status": "stopped"}
         for template, count in ((0, 1), (1, 0)):
             guest = {**off, "template": template}
-            found = self.ways(["VM.Backup"], {"ostype": "l26"}, paths=paths, guest=guest, **given)
+            found = self.ways(["VM.Backup"], {"ostype": "l26", "template": template},
+                              paths=paths, guest=guest, **given)
             self.assertEqual(len(found), count)
         listed = {"/nodes/one/storage/bk/content?backup": [backup(300, 1)], SAVED: "ostype: l26\n"}
         report = self.examine(paths, {}, new=["VM.Audit", "VM.Backup"], **given, **listed)
@@ -5044,7 +5089,8 @@ class Guests(unittest.TestCase):
         self.assertIn("VM.Config.Cloudinit", found[0]["needs"])
         jobs = {"/cluster/replication": [{"guest": 100}]}
         for more in ({"guest": {"hastate": "started"}}, {"guest": {"template": 1}}, jobs):
-            self.assertEqual(self.ways(mine, disk, version="8.4.1", **more), [])
+            config = {**disk, "template": more.get("guest", {}).get("template", 0)}
+            self.assertEqual(self.ways(mine, config, version="8.4.1", **more), [])
         jobs = {"/cluster/replication": quenvelt.Refused(500, "broken")}
         self.assertEqual(self.ways(mine, disk, version="8.4.1", **jobs)[0]["only"],
                          f"{reach} and if it is not replicated to another node")
@@ -7774,7 +7820,8 @@ class Roots(unittest.TestCase):
         self.assertEqual(self.monitor("VM.Console"), [])
         self.assertEqual(self.monitor("VM.Monitor", kind="lxc"), [])
         self.assertEqual(self.monitor("VM.Monitor", version="9.0.3"), [])
-        template = {"/cluster/resources": [guest(100, status="stopped", template=1)]}
+        template = {"/cluster/resources": [guest(100, status="stopped", template=1)],
+                    "config": {"template": 1}}
         self.assertEqual(self.monitor("VM.Monitor", "VM.PowerMgmt", **template), [])
         # One that is off has to be started.
         found = self.monitor("VM.Monitor", "VM.PowerMgmt", status="stopped")
@@ -10800,7 +10847,7 @@ class Disks(unittest.TestCase):
             "/nodes": [{"node": "one", "status": "online"}, {"node": "two", "status": "online"}],
             "/cluster/resources": [*guests, guest(103, "lxc"), guest(104, template=1)],
             "/nodes/one/lxc/103/config": {"rootfs": "disks:subvol-103-disk-0"},
-            "/nodes/one/qemu/104/config": {"scsi0": "disks:base-104-disk-0"},
+            "/nodes/one/qemu/104/config": {"scsi0": "disks:base-104-disk-0", "template": 1},
             **{f"/nodes/{g['node']}/qemu/{g['vmid']}/config": configs[g["vmid"]] for g in guests},
             **{f"/nodes/{node}/storage": [disks] for node in ("one", "two")},
             **{f"/nodes/{node}/storage/disks/content": [] for node in ("one", "two")},
