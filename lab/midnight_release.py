@@ -1,13 +1,32 @@
 """Owned, disposable backup-name fixtures and authoritative pruning previews."""
 import json
+import hashlib
+from pathlib import Path
 import shlex
+import types
 import uuid
+
+
+def previous_property_tool(current):
+    """Replay the exact preceding source against the same real API responses."""
+    source = Path(current.__file__).read_bytes()
+    change = b"        if not part.strip():\n            continue\n"
+    assert source.count(change) == 1, "the candidate parser changed"
+    previous = source.replace(change, b"", 1)
+    assert hashlib.sha256(previous).hexdigest() == (
+        "0a91cf2fbab5c6f86814fdf44c474a78415087730a114e1137690e634cf6d4eb"
+    ), "the historical source no longer matches"
+    module = types.ModuleType("previous_property_tool")
+    module.__file__ = current.__file__
+    exec(compile(previous, "previous-property-tool.py", "exec"), module.__dict__)
+    return module
 
 
 def empty_properties(env):
     from next_release import Fixture
     number = 835890
     fixture = Fixture(env, {number})
+    previous = previous_property_tool(env["quenvelt"])
     try:
         base = fixture.make("qemu", number)
         right = "VM.GuestAgent.Unrestricted" if env["NINE"] else "VM.Monitor"
@@ -30,8 +49,18 @@ def empty_properties(env):
             report = env["look"](*identity)
             guest = next(g for g in report["guests"] if g["id"] == number)
             predicted = any("guest agent" in w["how"] for w in guest["ways"])
+            current = env["quenvelt"]
+            try:
+                env["quenvelt"] = previous
+                old_report = env["look"](*identity)
+            finally:
+                env["quenvelt"] = current
+            old_guest = next(g for g in old_report["guests"] if g["id"] == number)
+            old_predicted = any("guest agent" in w["how"] for w in old_guest["ways"])
             print("AGENT_PROPERTY_OBSERVATION " + json.dumps(dict(
                 requested=setting, stored=stored, actual=True, predicted=predicted,
+                previous_predicted=old_predicted,
+                previous_sha256="0a91cf2fbab5c6f86814fdf44c474a78415087730a114e1137690e634cf6d4eb",
                 ways=guest["ways"], unknown=guest["unknown"])), flush=True)
             env["same"]("agent property: report matches a successful command", predicted, True)
 
