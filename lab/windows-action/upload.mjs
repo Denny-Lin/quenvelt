@@ -12,7 +12,7 @@ if (!files.some(path => path.endsWith('/windows-screen.ppm')) ||
     !files.some(path => path.endsWith('/windows-checkpoint.json'))) {
   throw new Error('Unexpected checkpoint file');
 }
-const result = await new DefaultArtifactClient().uploadArtifact(process.argv[2], files, {
+const result = await new DefaultArtifactClient().uploadArtifact(process.argv[2], files, root, {
   retentionDays: 1, compressionLevel: 6
 });
 console.log('WINDOWS_CHECKPOINT_ARTIFACT ' + JSON.stringify({id: result.id, digest: result.digest}));

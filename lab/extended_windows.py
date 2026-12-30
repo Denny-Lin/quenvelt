@@ -59,8 +59,8 @@ def wait_pve(client, *, seconds=180):
 def wait_windows(root, number, secret, *, seconds=5400, checkpoint=None):
     began = time.monotonic()
     last_log = began - 60
-    last_screen = began - 285
     screenshots = 0
+    screenshot_times = (15, 120, 300, 600, 1200, 1800, 2700, 3600)
     last = None
     while time.monotonic() - began < seconds:
         try:
@@ -80,11 +80,10 @@ def wait_windows(root, number, secret, *, seconds=5400, checkpoint=None):
         if time.monotonic() - last_log > 60:
             emit("WINDOWS_BOOT_WAIT", dict(seconds=int(time.monotonic()-began), last=last))
             last_log = time.monotonic()
-        interval = 600 if screenshots else 300
-        if checkpoint and screenshots < 8 and time.monotonic() - last_screen > interval:
+        if (checkpoint and screenshots < len(screenshot_times)
+                and time.monotonic() - began >= screenshot_times[screenshots]):
             checkpoint(int(time.monotonic()-began))
             screenshots += 1
-            last_screen = time.monotonic()
         time.sleep(10)
     raise RuntimeError("Windows did not finish its genuine boot/agent/authentication preflight: " + str(last))
 
@@ -228,7 +227,7 @@ def main():
                     source_sha256=result["source_sha256"], pve_version=result["pve_version"],
                     nested_kvm=result["nested_kvm_available"], phase="boot; no acceptance claim"), indent=2) + "\n")
                 uploaded = command([os.environ.get("WINDOWS_CHECKPOINT_NODE", "node"), "lab/windows-action/upload.mjs",
-                    f"windows-{os.environ['PVE']}-boot-{elapsed}", str(path), str(metadata)],
+                    f"windows-{os.environ['PVE']}-{nonce}-boot-{elapsed}", str(path), str(metadata)],
                     timeout=180, check=False)
                 for line in uploaded.stdout.splitlines():
                     if line.startswith("WINDOWS_CHECKPOINT_ARTIFACT "):
