@@ -15031,6 +15031,43 @@ class Report(unittest.TestCase):
 
 
 class HelperAccounts(unittest.TestCase):
+    def test_a_helper_can_join_a_group_before_logging_in_at_its_provider(self):
+        for version, state, missing, pam_peer in itertools.product(
+            ("8.4.21", "9.3.1"), ({}, {"enable": 0}, {"expire": 1}),
+            (None, "editable", "strong", "realm"), (False, True),
+        ):
+            with self.subTest(version=version, state=state, missing=missing, peer=pam_peer):
+                agent = "VM.Monitor" if version.startswith("8") else AGENT_RIGHT
+                roles = {"Edit": ["User.Modify"], "Read": ["Sys.Audit"],
+                         "Agent": [agent], "Realm": ["Realm.Allocate"]}
+                acl = [entry("bob@pve", "Read", "/access", 0),
+                       entry("strong", "Agent", "/vms/100")]
+                acl += [entry("bob@pve", "Edit", "/access/groups/" + name)
+                        for name in ("editable", "strong") if name != missing]
+                if missing != "realm":
+                    acl.append(entry("bob@pve", "Realm", "/access/realm"))
+                peers = {"eve@pam"} if pam_peer else set()
+                fake = Cluster("bob@pve", acl, roles,
+                               groups={"editable": {"ann@corp", *peers}, "strong": set()}, **{
+                    "/version": {"version": version},
+                    "/access/users": [{"userid": "bob@pve"}, {"userid": "ann@corp", **state},
+                                      *({"userid": name} for name in peers)],
+                    "/access/domains": [{"realm": "corp", "type": "openid"},
+                                        {"realm": "pam", "type": "pam"}],
+                    "/cluster/resources": [guest(100)],
+                    "/nodes/one/qemu/100/config": {"agent": 1, "ostype": "win11"},
+                })
+                report = fake.examine()
+                found = [step for target in report["guests"] if target["id"] == 100
+                         for step in target["ways"]]
+                wanted = missing not in ("editable", "strong") and (
+                    version.startswith("8") or missing != "realm")
+                self.assertEqual(bool(found), wanted, found)
+                if wanted and version.startswith("9"):
+                    self.assertIn("OpenID provider", found[0]["how"])
+                    self.assertIn("ann@corp", found[0]["how"])
+                    self.assertEqual("switched off" in found[0].get("only", ""), bool(state))
+
     def test_an_inactive_helper_can_be_enabled_before_joining_a_group(self):
         for version, state, missing, active_peer in itertools.product(
             ("8.4.21", "9.3.1"), ({}, {"enable": 0}, {"expire": 1}),

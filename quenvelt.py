@@ -2272,7 +2272,13 @@ class Climb:
                         yield words, with_groups(name, chosen, True)
 
         logins = self.users.union(*(world.groups[name] for name in self.strong))
-        outside = self.passwords.elsewhere(rights, logins)
+        outside = self.passwords.elsewhere(rights, logins | set(others))
+        helpers = {}
+        for name in others:
+            realm = name.rpartition("@")[2]
+            if realm in outside:
+                helpers.setdefault(realm, name)
+        logins.update(helpers.values())
         if passwords and not state.no_password or self.refused is not True or self.older:
             self.blind |= world.unseen & set(editable)
         if outside:
