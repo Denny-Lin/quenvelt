@@ -2,6 +2,9 @@
 
 ## 0.2.0 — unreleased
 
+- Keep deeper permission overrides when judging a root grant or a role change.
+  A hidden ACL keeps the root grant conditional; the search continues for other accounts
+  when granting rights to the current account cannot reach every path.
 - Ignore empty and whitespace-only pieces in property strings, as the node does.
   A leading empty piece no longer hides an enabled guest agent or a disk's volume.
 - Match the node's interpretation of backup dates when counting what pruning can remove.
