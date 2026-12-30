@@ -3,7 +3,7 @@ name: Lab
 
 on:
   push:
-    branches: [lab]
+    branches: [lab, test/next-release]
 
 permissions:
   contents: read

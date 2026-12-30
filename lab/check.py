@@ -5677,7 +5677,27 @@ def disk_copy_folder_helper():
     disk_folder_helper_gap_cases(sys.modules[__name__])
 
 
-ISOLATED_CASES = frozenset(['missing_realm_accounts', 'disk_reassignment_paths', 'fixed_disk_helpers', 'disk_copy_folder_helper', 'settings_across_pools', 'split_template_destinations', 'creation_starts_a_container', 'restore_without_a_missing_cd', 'boot_an_already_attached_cd', 'complementary_guest_permissions', 'password_before_group_deletion'])
+def next_restore_pool_start():
+    import next_release
+    next_release.restore_pool_start(globals())
+
+
+def next_cloud_seed_cd():
+    import next_release
+    next_release.cloud_seed_cd(globals())
+
+
+def next_attached_boot_disk():
+    import next_release
+    next_release.attached_boot_disk(globals())
+
+
+def next_current_template_config():
+    import next_release
+    next_release.current_template_config(globals())
+
+
+ISOLATED_CASES = frozenset(['next_restore_pool_start', 'next_cloud_seed_cd', 'next_attached_boot_disk', 'next_current_template_config', 'missing_realm_accounts', 'disk_reassignment_paths', 'fixed_disk_helpers', 'disk_copy_folder_helper', 'settings_across_pools', 'split_template_destinations', 'creation_starts_a_container', 'restore_without_a_missing_cd', 'boot_an_already_attached_cd', 'complementary_guest_permissions', 'password_before_group_deletion'])
 
 
 ROOT = None  # a token of root@pam, only to look things up
@@ -5699,7 +5719,8 @@ def main():
     same("guest 100 is up", agent_up(100), True)
     same("guest 102 is up", agent_up(102), True)
     only, part = sys.argv[1:], os.environ.get("PART")
-    cases = (missing_realm_accounts, disk_reassignment_paths, fixed_disk_helpers, disk_copy_folder_helper, settings_across_pools, split_template_destinations, creation_starts_a_container, restore_without_a_missing_cd, boot_an_already_attached_cd, complementary_guest_permissions, password_before_group_deletion,
+    cases = (next_restore_pool_start, next_cloud_seed_cd, next_attached_boot_disk, next_current_template_config,
+                 missing_realm_accounts, disk_reassignment_paths, fixed_disk_helpers, disk_copy_folder_helper, settings_across_pools, split_template_destinations, creation_starts_a_container, restore_without_a_missing_cd, boot_an_already_attached_cd, complementary_guest_permissions, password_before_group_deletion,
                  withdrawn_change, back_to_a_snapshot, folder_and_memory, folder_with_a_new_guest, copy_opens_all, containers_open_disks, new_guest_opens_a_disk, monitor_keys, passing_on, groups_of_a_provider, permissions_of_the_gone, groups_that_a_token_does_not_see, example, auditor, user_manager, user_manager_seeing, helpdesk, permission_editor, roles_that_can_change, groups_that_change_their_role, groups_on_the_same_path, hotplug_switched_off,
                  terraform, terraform_guide, terraform_scoped, bpg_guide,
                  monitoring, tenant, customer_without_new_guests, backup_server, commvault, pool_and_group, vm_user, vm_admin, cloud_init_by_network, hidden_guest,

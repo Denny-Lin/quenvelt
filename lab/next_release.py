@@ -1,0 +1,481 @@
+"""Owned fixtures for restore stages, ordinary cloud metadata and attached boot disks."""
+
+import json
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import tempfile
+import time
+import uuid
+
+
+class Fixture:
+    def __init__(self, env, numbers):
+        self.e, self.numbers = env, set(numbers)
+        self.root = env["Client"](*env["ROOT"])
+        self.tag = "nx" + uuid.uuid4().hex[:10]
+        self.guests, self.roles, self.users, self.pools = {}, {}, [], []
+        self.grants, self.archives, self.images = [], [], []
+        status, acl = self.root("GET", "/access/acl")
+        assert status == 200 and not any(a["path"] in {f"/vms/{n}" for n in numbers}
+                                         for a in acl), "reserved VMID has an ACL"
+        for number in numbers:
+            status, value = self.root("GET", "/cluster/nextid", vmid=number)
+            assert status == 200 and int(value) == number, (number, status, value)
+            for store in ("disks", "nightly"):
+                status, files = self.root("GET", f"/nodes/pve/storage/{store}/content", vmid=number)
+                assert status == 200 and not files, (number, store, status, files)
+
+    def expect(self, name, actual, wanted):
+        self.e["same"](name, actual, wanted)
+        assert actual == wanted, (name, actual, wanted)
+
+    def role(self, key, rights):
+        name = self.roles.get(key, "Nx" + self.tag[2:] + key)
+        method, args = ("PUT", {}) if key in self.roles else ("POST", {"roleid": name})
+        path = f"/access/roles/{name}" if key in self.roles else "/access/roles"
+        status, value = self.root(method, path, privs=" ".join(sorted(rights)), **args)
+        assert status == 200, (status, value)
+        self.roles[key] = name
+        return name
+
+    def user(self, key, assignments):
+        name, secret = self.tag + key + "@pve", "lab-" + uuid.uuid4().hex
+        status, value = self.root("POST", "/access/users", userid=name, password=secret)
+        assert status == 200, (status, value)
+        self.users.append(name)
+        for path, role in assignments:
+            status, value = self.root("PUT", "/access/acl", path=path, users=name,
+                                      roles=role, propagate=1)
+            assert status == 200, (path, status, value)
+            self.grants.append((path, name, role))
+        return (name, secret), self.e["Client"](name, secret)
+
+    def pool(self, prefix, number=None):
+        name = prefix + "-" + self.tag
+        status, value = self.root("POST", "/pools", poolid=name)
+        assert status == 200, (status, value)
+        self.pools.append(name)
+        if number is not None:
+            status, value = self.root("PUT", f"/pools/{name}", vms=number)
+            assert status == 200, (status, value)
+        return name
+
+    def base(self, kind, number):
+        assert number in self.numbers
+        return f"/nodes/pve/{kind}/{number}"
+
+    def config(self, kind, number):
+        status, config = self.root("GET", self.base(kind, number) + "/config")
+        assert status == 200, (number, status, config)
+        return config
+
+    def task(self, client, method, path, **params):
+        result = client.task(method, path, **params)
+        assert result == "OK", (path, result)
+
+    def make(self, kind, number):
+        name = self.tag + "-" + str(number)
+        if kind == "qemu":
+            result = self.root.task("POST", "/nodes/pve/qemu/102/clone", newid=number,
+                                    full=1, storage="disks", name=name, description=self.tag)
+        else:
+            status, templates = self.root("GET", "/nodes/pve/storage/local/content",
+                                           content="vztmpl")
+            assert status == 200 and templates, (status, templates)
+            result = self.root.task("POST", "/nodes/pve/lxc", vmid=number,
+                                    ostemplate=templates[0]["volid"], rootfs="disks:1",
+                                    unprivileged=1, cmode="shell", hostname=name,
+                                    description=self.tag)
+        # A failed create may have left a partial guest. Claim it only by its random name.
+        status, current = self.root("GET", self.base(kind, number) + "/config")
+        if status == 200 and current.get("name", current.get("hostname")) == name:
+            self.guests[kind, number] = name
+        assert result == "OK", (kind, number, result)
+        assert (kind, number) in self.guests, "new fixture lost its ownership label"
+        config = self.config(kind, number)
+        if kind == "qemu":
+            deleted = [k for k in config if re.fullmatch(r"net\d+", k)]
+            deleted += [k for k, v in config.items() if re.fullmatch(r"(?:ide|sata|scsi)\d+", k)
+                        and self.e["quenvelt"].is_cloud_init(v)]
+            if deleted:
+                status, value = self.root("PUT", self.base(kind, number) + "/config",
+                                          delete=",".join(deleted))
+                assert status == 200, (status, value)
+            status, value = self.root("PUT", self.base(kind, number) + "/config",
+                                      boot="order=scsi0", agent=1)
+            assert status == 200, (status, value)
+        return self.base(kind, number)
+
+    def stop(self, kind, number):
+        base = self.base(kind, number)
+        status, state = self.root("GET", base + "/status/current")
+        assert status == 200, (status, state)
+        if state["status"] != "stopped":
+            self.task(self.root, "POST", base + "/status/stop")
+
+    def reserve_image(self, name):
+        assert name.startswith(self.tag) and re.fullmatch(r"[a-z0-9-]+\.iso", name)
+        status, files = self.root("GET", "/nodes/pve/storage/local/content", content="iso")
+        assert status == 200 and not any(v["volid"] == "local:iso/" + name for v in files)
+        self.images.append(name)
+        return name
+
+    def exec(self, client, number, command, seconds=180):
+        base = self.base("qemu", number) + "/agent"
+        end, error = time.monotonic() + seconds, None
+        while time.monotonic() < end:
+            status, value = client("POST", base + "/exec", command=command)
+            if status == 200:
+                break
+            error = (status, value)
+            time.sleep(3)
+        else:
+            raise AssertionError(("agent never accepted command", error))
+        while time.monotonic() < end:
+            status, result = client("GET", base + "/exec-status", pid=value["pid"])
+            assert status == 200, (status, result)
+            if result.get("exited"):
+                assert result.get("exitcode") == 0, result
+                return result.get("out-data", "")
+            time.sleep(2)
+        raise AssertionError("guest command timed out")
+
+    def marker(self, kind, number, label):
+        path, value = "/root/" + self.tag + "-" + label, label + "-" + uuid.uuid4().hex
+        self.task(self.root, "POST", self.base(kind, number) + "/status/start")
+        command = "printf '%s\\n' " + shlex.quote(value) + " > " + shlex.quote(path)
+        if kind == "qemu":
+            assert self.e["agent_up"](number, 300), "fixture agent did not start"
+            # The observer writes the marker before granting the actor its permissions.
+            self.e["node"](shlex.join(["qm", "guest", "exec", str(number), "--", "sh", "-c",
+                                       command]))
+        else:
+            self.e["node"](shlex.join(["pct", "exec", str(number), "--", "sh", "-c", command]))
+        self.stop(kind, number)
+        return path, value
+
+    def finish(self):
+        errors = []
+        for (kind, number), name in reversed(list(self.guests.items())):
+            try:
+                config = self.config(kind, number)
+                assert config.get("name", config.get("hostname")) == name, "ownership changed"
+                assert config.get("description", "").strip() == self.tag, "owner nonce changed"
+                self.stop(kind, number)
+                self.task(self.root, "DELETE", self.base(kind, number), purge=1)
+                for store in ("disks",):
+                    status, files = self.root("GET", f"/nodes/pve/storage/{store}/content",
+                                               vmid=number)
+                    assert status == 200 and not files, (number, store, status, files)
+                status, available = self.root("GET", "/cluster/nextid", vmid=number)
+                assert status == 200 and int(available) == number, (number, status, available)
+            except Exception as error:
+                errors.append(f"{kind}/{number}: {error}")
+        if not errors:
+            for archive in self.archives:
+                try:
+                    self.e["node"](shlex.join(["pvesm", "free", archive]))
+                except Exception as error:
+                    errors.append(str(error))
+            for image in self.images:
+                try:
+                    assert re.fullmatch(self.tag + r"[-a-z0-9]*\.iso", image)
+                    self.e["node"](shlex.join(["rm", "-f", "--",
+                                               "/var/lib/vz/template/iso/" + image]))
+                except Exception as error:
+                    errors.append(str(error))
+        for path, user, role in reversed(self.grants):
+            status, value = self.root("PUT", "/access/acl", path=path, users=user,
+                                      roles=role, delete=1, propagate=1)
+            if status != 200:
+                errors.append((path, status, value))
+        for path in [*("/pools/" + p for p in self.pools),
+                     *("/access/users/" + u for u in self.users),
+                     *("/access/roles/" + r for r in self.roles.values())]:
+            status, value = self.root("DELETE", path)
+            if status != 200:
+                errors.append((path, status, value))
+        for path, field, reserved in (("/access/users", "userid", set(self.users)),
+                                      ("/access/roles", "roleid", set(self.roles.values())),
+                                      ("/pools", "poolid", set(self.pools))):
+            status, values = self.root("GET", path)
+            if status != 200 or reserved & {v[field] for v in values}:
+                errors.append(("cleanup inventory", path, status, values))
+        for number in self.numbers:
+            status, files = self.root("GET", "/nodes/pve/storage/nightly/content", vmid=number)
+            if status != 200 or files:
+                errors.append(("backup cleanup", number, status, files))
+        self.expect(self.tag + ": complete owned cleanup", errors, [])
+
+
+def restore_pool_start(env):
+    """A start at restore time uses the old pool, not only the resulting pool."""
+    for offset, (kind, missing) in enumerate((k, m) for k in ("qemu", "lxc")
+                                            for m in (True, False)):
+        number = 835800 + offset
+        f = Fixture(env, {number})
+        try:
+            base = f.make(kind, number)
+            marker, expected = f.marker(kind, number, "restore")
+            old_pool, new_pool = f.pool("z", number), f.pool("a")
+            old = f.role("Old", {"VM.Audit", "VM.Backup"} |
+                         (set() if missing else {"VM.PowerMgmt"}))
+            ability = ("VM.GuestAgent.Unrestricted" if env["NINE"] else "VM.Monitor") \
+                if kind == "qemu" else "VM.Console"
+            new = f.role("New", {"VM.Audit", "Pool.Audit", ability})
+            reader = f.role("Read", {"Sys.Audit", "Pool.Audit"})
+            store = f.role("Store", {"Datastore.Audit", "Datastore.AllocateSpace"})
+            me, actor = f.user("restore", [("/pool/" + old_pool, old), ("/pool/" + new_pool, new),
+                                          ("/access", reader), ("/pool", reader),
+                                          ("/nodes/pve", reader), ("/storage/disks", store),
+                                          ("/storage/nightly", store)])
+            f.task(actor, "POST", "/nodes/pve/vzdump", vmid=number, storage="nightly", mode="stop")
+            archive = env["newest_backup"](actor, number)
+            f.archives.append(archive)
+            env["settle"]()
+            report = env["look"](*me)
+            ways = [w for g in report["guests"] if g["id"] == number for w in g["ways"]]
+            label = f"N01 {kind} missing-before-power={missing}"
+            wanted = not (env["NINE"] and missing)
+            restored = [w for w in ways if "restore" in w["how"] and new_pool in w["how"]]
+            f.expect(label + ": reported", bool(restored), wanted)
+            if env["NINE"] and wanted:
+                f.expect(label + ": start is part of restore",
+                         any("start=1" in w["how"] for w in restored), True)
+            params = {"archive": archive} if kind == "qemu" else {
+                "ostemplate": archive, "restore": 1}
+            result = actor.task("POST", f"/nodes/pve/{kind}", vmid=number, force=1,
+                                pool=new_pool, storage="disks", start=1, **params)
+            if not wanted:
+                f.expect(label + ": restore-start rejected", result.startswith("403 "), True)
+                continue
+            f.expect(label + ": restore-start accepted", result, "OK")
+            status, state = f.root("GET", base + "/status/current")
+            f.expect(label + ": running after restore",
+                     (status, state.get("status")), (200, "running"))
+            status, rights = actor("GET", "/access/permissions", path=f"/vms/{number}")
+            assert status == 200, (status, rights)
+            f.expect(label + ": resulting rights have no power",
+                     "VM.PowerMgmt" in rights.get(f"/vms/{number}", {}), False)
+            f.expect(label + ": separate start rejected",
+                     actor("POST", base + "/status/start")[0], 403)
+            f.expect(label + ": separate stop rejected",
+                     actor("POST", base + "/status/stop")[0], 403)
+            if kind == "qemu":
+                output = f.exec(actor, number, "cat " + marker)
+                f.expect(label + ": actor reads pre-existing marker", output.strip(), expected)
+                f.expect(label + ": agent executes as root",
+                         f.exec(actor, number, "id -u").strip(), "0")
+            else:
+                done = uuid.uuid4().hex
+                commands = f"id -u; cat {marker}; printf '\\n%s%s\\n' 'N01_DONE_' '{done}'\n"
+                shown = actor.shell(base, [("\n", 3), (commands, 90,
+                                   rf"(?:^|[\r\n])N01_DONE_{done}\r?\n")], trace=label)
+                f.expect(label + ": actor reads pre-existing marker",
+                         bool(re.search(r"(?:^|[\r\n])" + expected + r"\r?\n", shown)), True)
+        finally:
+            f.finish()
+
+
+def cloud_seed_cd(env):
+    """An ordinary cidata ISO changes the installed guest without a managed CI drive."""
+    number = 835810
+    f = Fixture(env, {number})
+    try:
+        base = f.make("qemu", number)
+        initial = f.config("qemu", number)
+        path, marker = "/root/" + f.tag + "-cloud", "cloud-" + uuid.uuid4().hex
+        iso = f.reserve_image(f.tag + ".iso")
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder / "user-data").write_text("#cloud-config\nwrite_files:\n"
+                f"  - path: {path}\n    permissions: '0600'\n    content: {marker}\n")
+            (folder / "meta-data").write_text(f"instance-id: {f.tag}\nlocal-hostname: {f.tag}\n")
+            subprocess.run(["cloud-localds", str(folder / iso), str(folder / "user-data"),
+                            str(folder / "meta-data")], check=True, timeout=120)
+            data = (folder / iso).read_bytes()
+        rights = {"VM.Audit", "VM.Config.CDROM", "VM.PowerMgmt"}
+        store_rights = {"Datastore.Audit", "Datastore.AllocateTemplate"}
+        guest_role, store_role = f.role("Guest", rights), f.role("Iso", store_rights)
+        me, actor = f.user("cloud", [(f"/vms/{number}", guest_role),
+                                    ("/storage/local", store_role)])
+        # Complete a real actor upload before testing permission to attach its existing volume.
+        f.expect("N02: actor uploads seed ISO", env["upload"](actor, "local", iso, data), 200)
+        for _ in range(60):
+            status, files = f.root("GET", "/nodes/pve/storage/local/content", content="iso")
+            if status == 200 and any(v["volid"] == "local:iso/" + iso for v in files):
+                break
+            time.sleep(2)
+        else:
+            raise AssertionError("uploaded seed ISO did not arrive")
+        for missing in ("Datastore.AllocateTemplate", "Datastore.Audit", "VM.Config.CDROM",
+                        "VM.PowerMgmt", None):
+            f.stop("qemu", number)
+            if "ide2" in f.config("qemu", number):
+                assert f.root("PUT", base + "/config", delete="ide2")[0] == 200
+            f.role("Guest", rights - {missing})
+            f.role("Iso", store_rights - {missing})
+            env["settle"]()
+            label = "N02 missing=" + str(missing)
+            report = env["look"](*me)
+            routes = [w for g in report["guests"] if g["id"] == number for w in g["ways"]
+                      if "CD image with cloud-init settings" in w["how"]]
+            f.expect(label + ": reported", bool(routes), missing in (None, "VM.PowerMgmt"))
+            if missing == "Datastore.AllocateTemplate":
+                f.expect(label + ": upload refused", env["upload"](actor, "local", iso, data), 403)
+                continue
+            status, value = actor("PUT", base + "/config", ide2="local:iso/" + iso + ",media=cdrom")
+            if missing in ("Datastore.Audit", "VM.Config.CDROM"):
+                f.expect(label + ": attach refused", status, 403)
+                continue
+            f.expect(label + ": attach accepted", status, 200)
+            f.expect(label + ": cannot set managed cloud-init fields",
+                     actor("PUT", base + "/config", cipassword="unused-lab-password")[0], 403)
+            f.expect(label + ": cannot use the agent", actor("POST", base + "/agent/exec",
+                                                            command="id")[0], 403)
+            result = actor.task("POST", base + "/status/start")
+            if missing == "VM.PowerMgmt":
+                f.expect(label + ": start refused", result.startswith("403 "), True)
+                f.expect(label + ": report waits", env["quenvelt"].LATER in routes[0]["only"], True)
+                continue
+            f.expect(label + ": original OS starts", result, "OK")
+            assert env["agent_up"](number, 300), "original guest agent did not start"
+            end, output = time.monotonic() + 180, ""
+            while time.monotonic() < end:
+                try:
+                    output = f.exec(f.root, number, "cat " + path, seconds=20)
+                except AssertionError:
+                    time.sleep(3)
+                    continue
+                if output.strip() == marker:
+                    break
+            f.expect(label + ": original guest applied ISO data", output.strip(), marker)
+            current = f.config("qemu", number)
+            f.expect(label + ": original disk unchanged", current["scsi0"], initial["scsi0"])
+            f.expect(label + ": still boots original disk", current["boot"], "order=scsi0")
+            f.expect(label + ": no managed cloud-init drive", any(
+                env["quenvelt"].is_cloud_init(v) for k, v in current.items()
+                if re.fullmatch(env["quenvelt"].DRIVE, k)), False)
+    finally:
+        f.finish()
+
+
+def attached_boot_disk(env):
+    """Start an attached rescue disk and read a marker from the original installed disk."""
+    number = 835820
+    f = Fixture(env, {number})
+    try:
+        base = f.make("qemu", number)
+        path, expected = f.marker("qemu", number, "other-disk")
+        original = f.config("qemu", number)["scsi0"]
+        status, value = f.root("PUT", base + "/config",
+            virtio1="disks:0,import-from=/var/lib/vz/template/iso/alpine-virt.iso",
+            ostype="win11", agent=0, serial0="socket")
+        assert status == 200, (status, value)
+        # This is a Linux disk fixture; the Windows hint only isolates the boot-disk route.
+        rights = {"VM.Audit", "VM.Config.Disk", "VM.Console", "VM.PowerMgmt"}
+        role = f.role("Boot", rights)
+        me, actor = f.user("boot", [(f"/vms/{number}", role)])
+        refused_iso = f.reserve_image(f.tag + "-refused.iso")
+        for missing in ("VM.Config.Disk", "VM.Console", "VM.PowerMgmt", None):
+            f.stop("qemu", number)
+            assert f.root("PUT", base + "/config", boot="order=scsi0")[0] == 200
+            f.role("Boot", rights - {missing})
+            env["settle"]()
+            label = "N03 missing=" + str(missing)
+            report = env["look"](*me)
+            routes = [w for g in report["guests"] if g["id"] == number for w in g["ways"]
+                      if "set its boot disk to virtio1" in w["how"]]
+            f.expect(label + ": reported", bool(routes), missing in (None, "VM.PowerMgmt"))
+            f.expect(label + ": cannot upload another disk",
+                     env["upload"](actor, "local", refused_iso, b"test"), 403)
+            status, value = actor("PUT", base + "/config", boot="order=virtio1")
+            if missing == "VM.Config.Disk":
+                f.expect(label + ": boot change refused", status, 403)
+                continue
+            f.expect(label + ": boot change accepted", status, 200)
+            result = actor.task("POST", base + "/status/start")
+            if missing == "VM.PowerMgmt":
+                f.expect(label + ": start refused", result.startswith("403 "), True)
+                f.expect(label + ": report waits", env["quenvelt"].LATER in routes[0]["only"], True)
+                continue
+            f.expect(label + ": start accepted", result, "OK")
+            if missing == "VM.Console":
+                f.expect(label + ": console refused", actor("POST", base + "/termproxy")[0], 403)
+                continue
+            done = uuid.uuid4().hex
+            command = ("printf 'N03_ROOT='; awk '$2==\"/\"{print $3; exit}' /proc/mounts; "
+                       "printf 'N03_UID='; id -u; ls -d /media/*/apks; "
+                       "modprobe ext4; mkdir -p /disk; "
+                       "for d in /dev/sda /dev/sda[1-9]; do "
+                       "mount -o ro,noload $d /disk 2>/dev/null || continue; "
+                       f"cat /disk{path}; umount /disk; done; "
+                       f"printf '\\n%s%s\\n' 'N03_DONE_' '{done}'\n")
+            shown = actor.shell(base, [
+                ("", 300, r"(?:^|[\r\n])[^\r\n]*login:\s*$"),
+                ("root\n", 180, r"(?:^|[\r\n])[^\r\n]*[~/:][^\r\n]*# ?$"),
+                (command, 180, rf"(?:^|[\r\n])N03_DONE_{done}\r?\n"),
+            ], trace=label)
+            shown = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", shown)
+            f.expect(label + ": rescue has an in-memory root",
+                     bool(re.search(r"(?:^|[\r\n])N03_ROOT=(?:rootfs|tmpfs)\r?\n", shown)), True)
+            f.expect(label + ": actor is root",
+                     bool(re.search(r"(?:^|[\r\n])N03_UID=0\r?\n", shown)), True)
+            f.expect(label + ": reads original private marker",
+                     bool(re.search(r"(?:^|[\r\n])" + expected + r"\r?\n", shown)), True)
+            current = f.config("qemu", number)
+            f.expect(label + ": retains original disk", current["scsi0"], original)
+            f.expect(label + ": boot order names attached disk", current["boot"], "order=virtio1")
+            f.expect(label + ": rescue is a hard disk", "media=cdrom" in current["virtio1"], False)
+    finally:
+        f.finish()
+
+
+def current_template_config(env):
+    """Controlled stale cluster data against genuine current settings and live operations."""
+    f = Fixture(env, {835830, 835831})
+    try:
+        reader = f.role("Read", {"VM.Audit", "VM.Console", "VM.Clone",
+                                  "VM.GuestAgent.Unrestricted" if env["NINE"] else "VM.Monitor"})
+        for kind, number in (("qemu", 835830), ("lxc", 835831)):
+            base = f.make(kind, number)
+            path, expected = f.marker(kind, number, "current-config")
+            me, actor = f.user(kind, [(f"/vms/{number}", reader)])
+            f.task(f.root, "POST", base + "/status/start")
+            env["settle"]()
+            api = env["quenvelt"].Api(env["HOST"], env["PORT"], True)
+            api.login(*me, None)
+            get = api.get
+            changed = []
+
+            def stale(*path, **params):
+                result = get(*path, **params)
+                if path == ("/cluster/resources",):
+                    result = [{**g, "template": 1} if g.get("vmid") == number else g
+                              for g in result]
+                    assert any(g.get("vmid") == number and g["template"] for g in result)
+                    changed.append(number)
+                return result
+
+            api.get = stale
+            report = env["quenvelt"].examine(api, me[0])
+            guest = next(g for g in report["guests"] if g["id"] == number)
+            print(env["quenvelt"].show(report), flush=True)
+            f.expect(f"T01 {kind}: injected the requested stale flag", bool(changed), True)
+            f.expect(f"T01 {kind}: config wins over injected stale cluster flag",
+                     guest["template"], False)
+            f.expect(f"T01 {kind}: direct access still reported", bool(guest["ways"]), True)
+            if kind == "qemu":
+                f.expect("T01: actual agent reads original marker",
+                         f.exec(actor, number, "cat " + path).strip(), expected)
+            else:
+                done = uuid.uuid4().hex
+                text = f"cat {path}; printf '\\n%s%s\\n' 'T01_DONE_' '{done}'\n"
+                shown = actor.shell(base, [("\n", 3), (text, 90,
+                                   rf"(?:^|[\r\n])T01_DONE_{done}\r?\n")], trace="T01 CT")
+                f.expect("T01: actual console reads original marker",
+                         bool(re.search(r"(?:^|[\r\n])" + expected + r"\r?\n", shown)), True)
+    finally:
+        f.finish()
