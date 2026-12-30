@@ -99,6 +99,8 @@ class Fixture:
             deleted = [k for k in config if re.fullmatch(r"net\d+", k)]
             deleted += [k for k, v in config.items() if re.fullmatch(r"(?:ide|sata|scsi)\d+", k)
                         and self.e["quenvelt"].is_cloud_init(v)]
+            deleted += [k for k in config if k in {"ciuser", "cipassword", "sshkeys", "cicustom"}
+                        or re.fullmatch(r"ipconfig\d+", k)]
             if deleted:
                 status, value = self.root("PUT", self.base(kind, number) + "/config",
                                           delete=",".join(deleted))
@@ -145,7 +147,7 @@ class Fixture:
     def marker(self, kind, number, label):
         path, value = "/root/" + self.tag + "-" + label, label + "-" + uuid.uuid4().hex
         self.task(self.root, "POST", self.base(kind, number) + "/status/start")
-        command = "printf '%s\\n' " + shlex.quote(value) + " > " + shlex.quote(path)
+        command = "printf '%s\\n' " + shlex.quote(value) + " > " + shlex.quote(path) + "; sync"
         if kind == "qemu":
             assert self.e["agent_up"](number, 300), "fixture agent did not start"
             # The observer writes the marker before granting the actor its permissions.
