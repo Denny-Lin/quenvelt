@@ -1,0 +1,4 @@
+include CHANGELOG.md
+include CONTRIBUTING.md
+include test_quenvelt.py
+recursive-include docs *.md
