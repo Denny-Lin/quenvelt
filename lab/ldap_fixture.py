@@ -2,6 +2,7 @@
 import contextlib
 from pathlib import Path
 import re
+import resource
 import socket
 import subprocess
 import tempfile
@@ -28,7 +29,7 @@ def provider(tag, password):
             "include /etc/ldap/schema/cosine.schema\n"
             "include /etc/ldap/schema/inetorgperson.schema\n"
             f"pidfile {folder / 'slapd.pid'}\nargsfile {folder / 'slapd.args'}\n"
-            "modulepath /usr/lib/ldap\nmoduleload back_mdb\n"
+            "modulepath /usr/lib/ldap\nmoduleload back_mdb\nthreads 2\n"
             f"database mdb\nsuffix \"{suffix}\"\n"
             f"rootdn \"cn=admin,{suffix}\"\nrootpw \"{password}\"\n"
             f"directory {database}\n"
@@ -47,13 +48,16 @@ def provider(tag, password):
                        check=True, capture_output=True, text=True, timeout=30)
         with (folder / "server.log").open("w+") as log:
             process = subprocess.Popen(["/usr/sbin/slapd", "-f", str(config), "-h",
-                                        f"ldap://127.0.0.1:{port}", "-d", "0"],
-                                       stdout=log, stderr=subprocess.STDOUT)
+                                        f"ldap://127.0.0.1:{port}", "-d", "1"],
+                                       stdout=log, stderr=subprocess.STDOUT,
+                                       preexec_fn=lambda: resource.setrlimit(
+                                           resource.RLIMIT_NOFILE, (1024, 1024)))
             try:
                 for _ in range(80):
                     if process.poll() is not None:
                         log.seek(0)
-                        raise AssertionError("owned LDAP process exited: " + log.read()[-1500:])
+                        raise AssertionError(f"owned LDAP process exited {process.returncode}: "
+                                             + log.read()[-1500:])
                     try:
                         with socket.create_connection(("127.0.0.1", port), timeout=1):
                             break
