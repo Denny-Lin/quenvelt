@@ -7,6 +7,8 @@ import shlex
 import subprocess
 import tempfile
 import time
+import urllib.error
+import urllib.request
 import uuid
 
 
@@ -128,9 +130,10 @@ class Fixture:
         base = self.base("qemu", number) + "/agent"
         end, error = time.monotonic() + seconds, None
         while time.monotonic() < end:
-            status, value = client("POST", base + "/exec", command=command)
+            status, value = self.exec_request(client, base, command)
             if status == 200:
                 break
+            assert status not in (400, 401, 403, 404), ("agent request rejected", status, value)
             error = (status, value)
             time.sleep(3)
         else:
@@ -139,10 +142,24 @@ class Fixture:
             status, result = client("GET", base + "/exec-status", pid=value["pid"])
             assert status == 200, (status, result)
             if result.get("exited"):
+                print(f"    guest {number} agent result: {json.dumps(result)}", flush=True)
                 assert result.get("exitcode") == 0, result
                 return result.get("out-data", "")
             time.sleep(2)
         raise AssertionError("guest command timed out")
+
+    def exec_request(self, client, base, command):
+        # PVE 8 and 9 take an array, not a shell command in one string.
+        body = json.dumps({"command": shlex.split(command)}).encode()
+        url = f"https://{self.e['HOST']}:{self.e['PORT']}/api2/json{base}/exec"
+        headers = {**client.head, "Content-Type": "application/json"}
+        request = urllib.request.Request(url, body, headers, method="POST")
+        try:
+            with urllib.request.urlopen(request, context=self.e["TLS"], timeout=120) as response:
+                return response.status, json.loads(response.read())["data"]
+        except urllib.error.HTTPError as error:
+            with error:
+                return error.code, error.read().decode("utf-8", "replace")[:300]
 
     def marker(self, kind, number, label):
         path, value = "/root/" + self.tag + "-" + label, label + "-" + uuid.uuid4().hex
@@ -272,11 +289,14 @@ def restore_pool_start(env):
                          f.exec(actor, number, "id -u").strip(), "0")
             else:
                 done = uuid.uuid4().hex
-                commands = f"id -u; cat {marker}; printf '\\n%s%s\\n' 'N01_DONE_' '{done}'\n"
+                commands = (f"printf 'N01_UID='; id -u; cat {marker}; "
+                            f"printf '\\n%s%s\\n' 'N01_DONE_' '{done}'\n")
                 shown = actor.shell(base, [("\n", 3), (commands, 90,
                                    rf"(?:^|[\r\n])N01_DONE_{done}\r?\n")], trace=label)
                 f.expect(label + ": actor reads pre-existing marker",
                          bool(re.search(r"(?:^|[\r\n])" + expected + r"\r?\n", shown)), True)
+                f.expect(label + ": console is root",
+                         bool(re.search(r"(?:^|[\r\n])N01_UID=0\r?\n", shown)), True)
         finally:
             f.finish()
 

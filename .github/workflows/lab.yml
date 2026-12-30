@@ -16,6 +16,7 @@ jobs:
         pve: ["9", "8"]
         # After "Only " in the message of a commit come the names of the cases to try.
         part: ${{ fromJSON(startsWith(github.event.head_commit.message, 'Only ') && '["1/1"]' || '["1/6", "2/6", "3/6", "4/6", "5/6", "6/6"]') }}
+        scope: ${{ fromJSON(github.ref == 'refs/heads/test/next-release' && startsWith(github.event.head_commit.message, 'Only next_') && '["next_restore_pool_start", "next_cloud_seed_cd", "next_attached_boot_disk", "next_current_template_config"]' || '["all"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     # A wrong answer only shows in the log and sends no mail. "WRONG" marks each of them there.
@@ -24,6 +25,7 @@ jobs:
       PVE: ${{ matrix.pve }}
       PART: ${{ matrix.part }}
       MESSAGE: ${{ github.event.head_commit.message }}
+      SCOPE: ${{ matrix.scope }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -82,6 +84,7 @@ jobs:
           PATH="$PWD/work/bin:$PATH" bash lab/vm.sh start
           bash lab/vm.sh run 'cat /sys/devices/virtual/misc/hw_random/rng_current'
           case "$MESSAGE" in "Only "*) set -- ${MESSAGE#Only };; esac
+          if [ "$SCOPE" != all ]; then set -- "$SCOPE"; fi
           python3 lab/check.py "$@"
       - if: always()
         uses: actions/upload-artifact@v7
