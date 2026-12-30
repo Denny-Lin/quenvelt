@@ -20,3 +20,4 @@
   datasource and installed boot system as prerequisites, and check for a usable CD slot.
 - Recognize booting another already-attached disk without requiring image-upload rights.
   Keep the usable administrator login and unencrypted data disks as conditions.
+- Include the contributor agreement linked from the contribution guide in source distributions.
