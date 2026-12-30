@@ -144,7 +144,11 @@ def main():
         print(node.run("set -eu; test \"$(findmnt -n -o SOURCE /)\" = /dev/vda1; "
                        "test \"$(findmnt -n -o FSTYPE /)\" = ext4; "
                        "command -v growpart >/dev/null || apt-get -qy install cloud-guest-utils; "
-                       "growpart /dev/vda 1; resize2fs /dev/vda1; df -h /").stdout, flush=True)
+                       "if growpart /dev/vda 1 > /tmp/extended-growpart.log 2>&1; then "
+                       "cat /tmp/extended-growpart.log; else code=$?; cat /tmp/extended-growpart.log; "
+                       "test \"$code\" -eq 1 && grep -q '^NOCHANGE:' /tmp/extended-growpart.log; fi; "
+                       "resize2fs /dev/vda1; "
+                       "test \"$(blockdev --getsize64 /dev/vda1)\" -gt 100000000000; df -h /").stdout, flush=True)
         lab.node = lambda command_, check=True: node.run(command_, check=check).stdout
         root_token = "windows" + nonce
         lab.ROOT = lab.token("root@pam", root_token, 0)

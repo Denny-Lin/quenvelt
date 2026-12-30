@@ -139,7 +139,20 @@ def main():
         check("private node-to-node link is reachable", second.run(
             "ping -c 2 -W 2 10.77.0.11", check=False).returncode == 0)
         public = second.run("cat /root/.ssh/id_rsa.pub").stdout.strip()
-        first.run("printf '%s\\n' " + shlex.quote(public) + " >> /root/.ssh/authorized_keys")
+        # Rewrite through Proxmox's own pmxcfs helper, preserving all existing
+        # management keys. A shell append failed on the real cluster filesystem.
+        print(first.run("pvecm status; stat -Lc '%a %U %s %n' /root/.ssh/authorized_keys").stdout, flush=True)
+        first.run("perl -MPVE::Tools -e " + shlex.quote(r'''
+my $key = do { local $/; <STDIN> };
+chomp $key;
+die "invalid public key" if $key !~ /^ssh-rsa [A-Za-z0-9+\/=]+(?: .*)?$/;
+my $path = '/etc/pve/priv/authorized_keys';
+my $old = PVE::Tools::file_get_contents($path);
+PVE::Tools::file_set_contents('/root/authorized_keys.before-extended', $old, 0600);
+my $new = $old . ($old =~ /\n$/ ? '' : "\n") . $key . "\n";
+PVE::Tools::file_set_contents($path, $new, 0600);
+die "key write did not persist" if PVE::Tools::file_get_contents($path) ne $new;
+'''), input=public + "\n")
         host_key = first.run("cat /etc/ssh/ssh_host_ed25519_key.pub").stdout.split()[:2]
         known = "10.77.0.11 " + " ".join(host_key)
         second.run("printf '%s\\n' " + shlex.quote(known) + " >> /root/.ssh/known_hosts")
@@ -269,13 +282,15 @@ def scan_migration(lab, root, check, result, nonce):
                 ways = [w for g in report["guests"] if g["id"] == number for w in g["ways"]]
                 check(f"agent report through {port} on {expected_node}", any(
                     "with the guest agent" in w["how"] for w in ways), ways=ways)
-            task(root, "POST", f"/nodes/{expected_node}/qemu/{number}/status/stop")
             if expected_node == "pve":
+                task(root, "POST", f"/nodes/{expected_node}/qemu/{number}/status/stop")
                 task(root, "POST", f"/nodes/pve/qemu/{number}/migrate", target="pve2",
                      with_local_disks=1, targetstorage="disks", seconds=1800)
                 location = "pve2"
                 rows = root("GET", "/cluster/resources", type="vm")[1]
                 check("own guest actually migrated", next(r for r in rows if int(r["vmid"]) == number)["node"] == location)
+        check("remote guest stays running for the missing-right negative", root(
+            "GET", f"/nodes/pve2/qemu/{number}/status/current")[1].get("status") == "running")
         assert root("PUT", "/access/roles/" + role, privs="VM.Audit")[0] == 200
         check("remote missing agent right really refused", actor(
             "POST", f"/nodes/pve2/qemu/{number}/agent/exec", command="/bin/sh", input_data="id\n")[0] == 403)
