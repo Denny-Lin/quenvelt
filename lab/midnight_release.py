@@ -118,6 +118,40 @@ def root_denial(env):
         missing = env["look"](*identity)
         fixture.expect("root grant: missing right does not advertise the self grant", any(
             w["how"] == "give itself every right" for w in missing["full_control"]), False)
+
+        # Editing only the root role does not edit a different role below it.
+        edit = fixture.role("RootEdit", ["Sys.Modify", "Sys.Audit"])
+        leaf = fixture.role("RootLeaf", ["VM.Audit"])
+        other_identity, editor = fixture.user("edit", [("/", edit), ("/nodes", leaf)])
+        before = env["look"](*other_identity)
+        old_before = old_report(other_identity)
+        fixture.expect("root role: historical source claims the incomplete root-only edit", any(
+            w["how"] == "put every right into its own role on /, which is not built in"
+            and not w.get("only") for w in old_before["full_control"]), True)
+        fixture.expect("root role: do not claim the root role alone is enough", any(
+            w["how"] == "put every right into its own role on /, which is not built in"
+            and not w.get("only") for w in before["full_control"]), False)
+        status, roles = fixture.root("GET", "/access/roles")
+        assert status == 200
+        every = next(role["privs"] for role in roles if role["roleid"] == "Administrator")
+        fixture.expect("root role: actor edits only its root role", editor(
+            "PUT", "/access/roles/" + edit, privs=every)[0], 200)
+        status, rights = editor("GET", "/access/permissions", path="/nodes")
+        fixture.expect("root role: read resulting node rights", status, 200)
+        fixture.expect("root role: separate leaf still restricts permissions",
+                       "Permissions.Modify" in (rights or {}).get("/nodes", {}), False)
+        fixture.expect("root role: actual child ACL remains refused", editor(
+            "PUT", "/access/acl", path="/nodes/pve", users=other_identity[0],
+            roles="NoAccess", delete=1)[0], 403)
+        print("ROOT_ROLE_OBSERVATION " + json.dumps(dict(
+            root_role=edit, leaf_role=leaf, advertised=before["full_control"],
+            previous_advertised=old_before["full_control"], previous_sha256=previous_hash,
+            after_root_role_rights=(rights or {}).get("/nodes", {}))), flush=True)
+        fixture.expect("root role: actor may also edit the separate leaf", editor(
+            "PUT", "/access/roles/" + leaf, privs=every)[0], 200)
+        status, rights = editor("GET", "/access/permissions", path="/nodes/pve")
+        fixture.expect("root role: both named edits reach node permissions",
+                       (status, "Permissions.Modify" in (rights or {}).get("/nodes/pve", {})), (200, True))
     finally:
         fixture.finish()
 

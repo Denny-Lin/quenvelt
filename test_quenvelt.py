@@ -257,6 +257,34 @@ class FullControl(unittest.TestCase):
         self.assertFalse(quenvelt.is_sure(found))
         self.assertIn('bob@pve is not in the group "hidden"', found[0]["only"])
 
+    def test_root_role_edit_names_a_separate_deeper_role(self):
+        api, world, who = self.grant_world(editor=True)
+        world = world.changed(roles={**world.roles, "Leaf": {"VM.Audit"}}, acl={
+            **world.acl, "/nodes": {("user", who): {"Leaf": True}},
+        })
+        api.answers["/access/acl"].append(dict(path="/nodes", type="user", ugid=who,
+                                               roleid="Leaf", propagate=1))
+        api.answers["/access/roles"].append(dict(roleid="Leaf", privs="VM.Audit", special=0))
+        rights = quenvelt.rights_in(api, world, who)
+        found, _ = quenvelt.full_control(api, who, rights, quenvelt.Release("9.3.1"))
+        self.assertNotIn("put every right into its own role on /, which is not built in", how(found))
+        full, _, _ = quenvelt.Climb(api, who, world, quenvelt.Release("9.3.1")).find()
+        self.assertTrue(full)
+        self.assertTrue(all("Leaf" in quenvelt.Climb.told(state)["how"] for state in full))
+
+    def test_editing_both_token_and_user_root_roles_names_both(self):
+        api, world, who = self.grant_world(editor=True, token=True)
+        world = world.changed(roles={**world.roles, "TokenEdit": world.roles["Edit"]}, acl={
+            "/": {("user", "bob@pve"): {"Edit": True},
+                  ("token", who): {"TokenEdit": True}},
+        })
+        api.answers["/access/acl"][1]["roleid"] = "TokenEdit"
+        api.answers["/access/roles"].append(dict(roleid="TokenEdit", privs="Sys.Modify,Sys.Audit", special=0))
+        api.answers["/access/users/bob%40pve/token/t"] = {"privsep": 1}
+        found, _ = quenvelt.full_control(api, who, quenvelt.rights_in(api, world, who),
+                                         quenvelt.Release("9.3.1"))
+        self.assertEqual(how(found), ["put every right into the roles Edit and TokenEdit"])
+
     def test_root_denial_does_not_end_the_search_for_another_account(self):
         for denied, expected in ((("/access", "/nodes"), False), (("/nodes",), True)):
             with self.subTest(denied=denied):
