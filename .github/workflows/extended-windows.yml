@@ -3,8 +3,14 @@ name: Windows guest validation
 on:
   push:
     branches: [test/extended-validation]
-    paths: ["lab/windows_assets.py", "lab/windows_setup.ps1", "lab/extended_windows.py", "lab/extended_common.py", "lab/windows-action/**", ".github/workflows/extended-windows.yml"]
+    paths: ["lab/windows_assets.py", "lab/windows_setup.ps1", "lab/windows_offline.py", "lab/extended_windows.py", "lab/extended_common.py", "lab/windows-action/**", ".github/workflows/extended-windows.yml"]
   workflow_dispatch:
+    inputs:
+      pve:
+        description: PVE version
+        type: choice
+        default: both
+        options: [both, "8", "9"]
 
 permissions:
   contents: read
@@ -33,7 +39,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pve: ["8", "9"]
+        pve: ${{ fromJSON(inputs.pve == '8' && '["8"]' || inputs.pve == '9' && '["9"]' || '["8","9"]') }}
     env:
       PVE: ${{ matrix.pve }}
     steps:
@@ -49,7 +55,7 @@ jobs:
           python3 -m venv work/windows-host
           work/windows-host/bin/python -m pip install pywinrm
           npm install --prefix work/checkpoint-tools --no-audit --no-fund @actions/artifact@6.3.1
-          python3 -m py_compile lab/windows_assets.py lab/extended_windows.py lab/extended_common.py
+          python3 -m py_compile lab/windows_assets.py lab/windows_offline.py lab/extended_windows.py lab/extended_common.py
           nproc
           free -m
           df -h .

@@ -88,7 +88,7 @@ def wait_windows(root, number, secret, *, seconds=5400, checkpoint=None):
     raise RuntimeError("Windows did not finish its genuine boot/agent/authentication preflight: " + str(last))
 
 
-def screenshot(node, number):
+def screenshot(node, number, *, failure=False):
     """Use only this job's QMP endpoint and this fixture's private destination."""
     script = r'''
 import json,socket,time
@@ -110,7 +110,7 @@ ask({'execute':'screendump','arguments':{'filename':'/var/tmp/extended-windows-s
             "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR", "root@127.0.0.1",
             "cat /var/tmp/extended-windows-screen.ppm"]
     value = subprocess.run(args, capture_output=True, timeout=30, check=True)
-    path = ROOT / "work/extended/windows-screen.ppm"
+    path = ROOT / "work/extended" / ("windows-failure-screen.ppm" if failure else "windows-screen.ppm")
     path.write_bytes(value.stdout)
     return path
 
@@ -215,6 +215,7 @@ def main():
             time.sleep(5)
             root("PUT", f"/nodes/pve/qemu/{number}/sendkey", key="ret")
         def boot_screen(elapsed):
+            observed = None
             try:
                 path = screenshot(node, number)
                 observed = command(["tesseract", str(path), "stdout", "--psm", "6"],
@@ -236,6 +237,8 @@ def main():
                     emit("WINDOWS_CHECKPOINT_UNAVAILABLE", dict(exitcode=uploaded.returncode))
             except Exception as error:
                 emit("WINDOWS_SCREEN", dict(seconds=elapsed, unavailable=type(error).__name__))
+            if observed and re.search(r"operating system wasn.t found", observed, re.I):
+                raise RuntimeError("Windows returned to its no-OS boot screen during setup")
 
         state = wait_windows(root, number, initial, checkpoint=boot_screen)
         result["windows_boot"] = state
@@ -280,9 +283,15 @@ def main():
         traceback.print_exc()
         if node and made_vm:
             try:
-                screenshot(node, number)
+                screenshot(node, number, failure=True)
             except Exception as shot_error:
                 result["screenshot_error"] = str(shot_error)
+            if not result.get("windows_boot"):
+                try:
+                    from windows_offline import setup_logs
+                    result["offline_setup"] = setup_logs(node, root, number, name, nonce, secrets_in_use)
+                except Exception as setup_error:
+                    result["offline_setup_error"] = str(setup_error)
     finally:
         if node:
             try:
