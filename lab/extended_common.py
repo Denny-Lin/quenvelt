@@ -26,6 +26,8 @@ def emit(kind, value):
 
 
 def load_lab():
+    # Cached base disks do not run vm.sh, which normally creates this directory.
+    (ROOT / "work/out").mkdir(parents=True, exist_ok=True)
     path = ROOT / "lab/check.py"
     tree = ast.parse(path.read_text())
     last = tree.body[-1]
