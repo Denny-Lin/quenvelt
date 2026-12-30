@@ -50,7 +50,9 @@ list`, and you have to look up what they may do.
 | give itself every right on the guest | `Permissions.Modify` on it or on `/vms` |
 | run commands, set a password, write or read files with the guest agent | `VM.GuestAgent.Unrestricted` for all of it, `VM.GuestAgent.FileWrite` or `VM.GuestAgent.FileRead` for files. On Proxmox VE 8, `VM.Monitor` for all of it. With `VM.GuestAgent.Audit`, `VM.GuestAgent.Unrestricted` or, on Proxmox VE 8, `VM.Monitor`, `quenvelt` asks the agent which commands it allows. Without one of these, the way has a condition. If you connect to a node with one version and the guest is on a node with the other, it takes the privileges of both |
 | set a new password or SSH key with cloud-init | `VM.Config.Cloudinit`, and `VM.Config.CDROM` if there is no cloud-init drive. Before qemu-server 9.2.11, `VM.Config.Network` is enough if there is one. It only works if cloud-init is installed in the guest, or Cloudbase-Init in Windows |
+| give Linux cloud-init settings through an ordinary data CD | `VM.Config.CDROM`, `Datastore.AllocateTemplate` and a right to read ISO images on a storage. The guest must accept NoCloud settings from that CD and still boot its installed system. `VM.Config.Disk` can select that system disk if the boot order excludes it |
 | start a virtual machine from a CD already attached to it, another CD, or a CD or disk image that the account uploads | an attached CD: `VM.Console` and `VM.PowerMgmt`. Another medium: `VM.Config.CDROM` or `VM.Config.Disk`, and a right on a storage with images |
+| start a virtual machine from another disk already attached to it and open its other disks | `VM.Config.Disk` and `VM.Console`. The selected disk must boot a system whose administrator login the account can use, and the other disks must not be encrypted. This needs no right to upload another image |
 | get a root shell from the boot menu of a virtual machine | `VM.Console`, and `VM.PowerMgmt` to restart or reset it, unless Ctrl+Alt+Del restarts it |
 | turn the console of a container into a root shell | `VM.Console` and `VM.Config.Options`. If it is one already, `VM.Console` is enough |
 | give a container another start command | `VM.Config.Options`, since pve-container 6.0.15 |
@@ -71,6 +73,14 @@ list`, and you have to look up what they may do.
 A missing cloud-init drive can be added to a Windows guest too, with
 `VM.Config.Cloudinit` and `VM.Config.CDROM`. The result remains conditional on
 Cloudbase-Init being installed in that guest; the drive alone does not establish this.
+
+An ordinary NoCloud seed is a data CD, not a bootable rescue system. It needs a free CD slot or
+an ordinary CD drive whose medium the account can replace. This method does not replace an
+existing managed cloud-init drive: changing that drive also needs `VM.Config.Cloudinit`.
+The guest must accept the supplied settings; an installed cloud-init package alone is not proof.
+This route is currently considered for Linux, including guests whose operating system is unknown.
+See the [NoCloud datasource documentation](https://docs.cloud-init.io/en/latest/reference/datasources/nocloud.html)
+for the seed format and guest requirements.
 
 An attached CD does not require permission to replace its medium or use another image from a
 storage. Its system must be bootable and the firmware must allow choosing it. The report keeps
@@ -97,6 +107,14 @@ Creating a guest can also start it in the same step without `VM.PowerMgmt` befor
 qemu-server 9.1.10 or pve-container 6.1.12. This counts when a new guest opens disks
 or a folder. It does not grant permission to restart that guest later or start a
 clone. If the package version cannot be read, the report states the version it needs.
+
+A restore into another pool can change the rights on an existing guest. On versions that require
+`VM.PowerMgmt`, a request with `start=1` checks it before changing the pool membership.
+The resulting pool can give access to
+the guest agent or a container's root-shell console even if it gives no right to start or stop it.
+The report keeps that initial start separate from a restart after the restore. A later setting
+change cannot use the earlier start to put that change into effect.
+It recognizes this for an already enabled guest agent or a console that is already a root shell.
 
 ### Copies
 

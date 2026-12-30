@@ -1,0 +1,12 @@
+# Changes
+
+## 0.2.0 — unreleased
+
+- Use readable current settings when a template becomes an ordinary guest again.
+  A stale cluster template flag no longer hides direct access or the stop requirement for cloning.
+- Recognize a restore with `start=1` when the account can start the guest before a pool change
+  and can open it afterwards, while keeping the two sets of rights separate.
+- Recognize an ordinary NoCloud data CD without a managed cloud-init drive. Keep the guest's
+  datasource and installed boot system as prerequisites, and check for a usable CD slot.
+- Recognize booting another already-attached disk without requiring image-upload rights.
+  Keep the usable administrator login and unencrypted data disks as conditions.
