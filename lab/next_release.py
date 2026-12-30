@@ -192,6 +192,10 @@ class Fixture:
                 assert config.get("name", config.get("hostname")) == name, "ownership changed"
                 assert config.get("description", "").strip() == self.tag, "owner nonce changed"
                 self.stop(kind, number)
+                if config.get("protection") in (1, "1"):
+                    status, value = self.root("PUT", self.base(kind, number) + "/config",
+                                              protection=0)
+                    assert status == 200, ("clear owned protection", number, status, value)
                 self.task(self.root, "DELETE", self.base(kind, number), purge=1)
                 for store in ("disks",):
                     status, files = self.root("GET", f"/nodes/pve/storage/{store}/content",
@@ -323,6 +327,134 @@ def restore_pool_start(env):
                          bool(re.search(r"(?:^|[\r\n])N01_UID=0\r*\n", shown)), True)
         finally:
             f.finish()
+
+
+def restore_protection(env):
+    """Clear protection with the actor's option privilege before either restore destination."""
+    number = 835850
+    f = Fixture(env, {number})
+    try:
+        base = f.make("qemu", number)
+        marker, expected = f.marker("qemu", number, "protection-pool")
+        old_pool, new_pool = f.pool("z", number), f.pool("a")
+        rights = {"VM.Audit", "VM.Backup", "VM.PowerMgmt"}
+        old = f.role("Old", rights)
+        ability = "VM.GuestAgent.Unrestricted" if env["NINE"] else "VM.Monitor"
+        new = f.role("New", {"VM.Audit", "Pool.Audit", ability})
+        reader = f.role("Read", {"Sys.Audit", "Pool.Audit"})
+        store = f.role("Store", {"Datastore.Audit", "Datastore.AllocateSpace"})
+        me, actor = f.user("protected", [("/pool/" + old_pool, old),
+                                         ("/pool/" + new_pool, new), ("/access", reader),
+                                         ("/pool", reader), ("/nodes/pve", reader),
+                                         ("/storage/disks", store), ("/storage/nightly", store)])
+        f.expect("N06 pool: observer protects fixture",
+                 f.root("PUT", base + "/config", protection=1)[0], 200)
+        f.task(actor, "POST", "/nodes/pve/vzdump", vmid=number, storage="nightly", mode="stop")
+        archive = env["newest_backup"](actor, number)
+        f.archives.append(archive)
+        original = f.config("qemu", number)["scsi0"]
+        for missing in (True, False):
+            f.role("Old", rights | (set() if missing else {"VM.Config.Options"}))
+            env["settle"]()
+            label = f"N06 pool missing-options={missing}"
+            report = env["look"](*me)
+            ways = [w for g in report["guests"] if g["id"] == number for w in g["ways"]
+                    if "restore" in w["how"] and new_pool in w["how"]]
+            f.expect(label + ": reported", bool(ways), not missing)
+            if ways:
+                f.expect(label + ": clearing protection is explicit",
+                         ways[0]["how"].startswith("remove its protection, "), True)
+                f.expect(label + ": option right is retained",
+                         any("VM.Config.Options" in n for n in ways[0]["needs"]), True)
+            f.expect(label + ": actor cannot open the original guest",
+                     actor("POST", base + "/agent/exec", command="id")[0], 403)
+            status, value = actor("PUT", base + "/config", protection=0)
+            f.expect(label + ": clearing protection", status, 403 if missing else 200)
+            result = actor.task("POST", "/nodes/pve/qemu", vmid=number, archive=archive,
+                                force=1, pool=new_pool, storage="disks", start=1)
+            if missing:
+                f.expect(label + ": protected restore is refused",
+                         result != "OK" and "protect" in result.lower(), True)
+                f.expect(label + ": original disk preserved",
+                         f.config("qemu", number)["scsi0"], original)
+                continue
+            f.expect(label + ": restore-start accepted", result, "OK")
+            status, state = f.root("GET", base + "/status/current")
+            f.expect(label + ": restored guest runs", (status, state.get("status")),
+                     (200, "running"))
+            status, permissions = actor("GET", "/access/permissions", path=f"/vms/{number}")
+            assert status == 200, (status, permissions)
+            f.expect(label + ": no option or power privilege after pool change",
+                     bool({"VM.Config.Options", "VM.PowerMgmt"} &
+                          set(permissions.get(f"/vms/{number}", {}))), False)
+            f.expect(label + ": original marker is readable",
+                     f.exec(actor, number, "cat " + marker).strip(), expected)
+            f.expect(label + ": agent runs as root", f.exec(actor, number, "id -u").strip(), "0")
+    finally:
+        f.finish()
+
+    source, target = 835851, 835852
+    f = Fixture(env, {source, target})
+    try:
+        source_base, target_base = f.make("qemu", source), f.make("qemu", target)
+        marker, expected = f.marker("qemu", source, "protection-target")
+        source_role = f.role("Source", {"VM.Audit", "VM.Backup"})
+        ability = "VM.GuestAgent.Unrestricted" if env["NINE"] else "VM.Monitor"
+        rights = {"VM.Audit", "VM.Allocate", "VM.PowerMgmt", ability}
+        target_role = f.role("Target", rights)
+        reader = f.role("Read", {"Sys.Audit"})
+        store = f.role("Store", {"Datastore.Audit", "Datastore.AllocateSpace"})
+        me, actor = f.user("target", [(f"/vms/{source}", source_role),
+                                      (f"/vms/{target}", target_role), ("/nodes/pve", reader),
+                                      ("/storage/disks", store), ("/storage/nightly", store)])
+        f.expect("N06 target: observer protects fixture",
+                 f.root("PUT", target_base + "/config", protection=1)[0], 200)
+        f.task(actor, "POST", "/nodes/pve/vzdump", vmid=source, storage="nightly", mode="stop")
+        archive = env["newest_backup"](actor, source)
+        f.archives.append(archive)
+        original = f.config("qemu", target)["scsi0"]
+        for missing in (True, False):
+            f.role("Target", rights | (set() if missing else {"VM.Config.Options"}))
+            env["settle"]()
+            label = f"N06 target missing-options={missing}"
+            report = env["look"](*me)
+            ways = [w for g in report["guests"] if g["id"] == source for w in g["ways"]
+                    if f"over guest {target}" in w["how"]]
+            f.expect(label + ": reported", bool(ways), not missing)
+            if ways:
+                f.expect(label + ": names the protected destination",
+                         "after removing its protection" in ways[0]["how"], True)
+                f.expect(label + ": attributes options to destination",
+                         any("VM.Config.Options" in n and f"guest {target}" in n
+                             for n in ways[0]["needs"]), True)
+            f.expect(label + ": actor cannot open source",
+                     actor("POST", source_base + "/agent/exec", command="id")[0], 403)
+            status, value = actor("PUT", target_base + "/config", protection=0)
+            f.expect(label + ": clearing protection", status, 403 if missing else 200)
+            params = {"allow-identity-mismatch": 1} if env["NINE"] else {}
+            result = actor.task("POST", "/nodes/pve/qemu", vmid=target, archive=archive,
+                                force=1, storage="disks", start=1, **params)
+            if missing:
+                f.expect(label + ": protected restore is refused",
+                         result != "OK" and "protect" in result.lower(), True)
+                f.expect(label + ": original destination disk preserved",
+                         f.config("qemu", target)["scsi0"], original)
+                continue
+            f.expect(label + ": restore-start accepted", result, "OK")
+            # A restore copies the known source name. Retain the nonce and verify this exact
+            # owned-source transition before updating the cleanup name for the owned target.
+            config = f.config("qemu", target)
+            f.expect(label + ": restored ownership nonce", config.get("description", "").strip(),
+                     f.tag)
+            f.expect(label + ": restored source name", config.get("name"),
+                     f.guests["qemu", source])
+            f.guests["qemu", target] = config["name"]
+            f.expect(label + ": source marker is readable on target",
+                     f.exec(actor, target, "cat " + marker).strip(), expected)
+            f.expect(label + ": target agent runs as root",
+                     f.exec(actor, target, "id -u").strip(), "0")
+    finally:
+        f.finish()
 
 
 def cloud_seed_cd(env):
