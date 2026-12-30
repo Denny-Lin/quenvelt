@@ -2244,12 +2244,12 @@ class Climb:
                             yield self.next(prepared, f"log in as {name}", who=name,
                                             no_password=False)
 
-        def asks(name):
+        def asks(name, there):
             """May this user change others? Proxmox asks for the password of the user then."""
             top, changes = "/access/groups", {"Permissions.Modify", "Sys.Modify", "User.Modify"}
-            paths = ["/access", top, *(path for path in world.acl if path.startswith(top))]
-            whole = "Permissions.Modify" in world.privs(name, "/")  # it does not need to
-            return not whole and any(changes & world.privs(name, path).keys() for path in paths)
+            paths = ["/access", top, *(path for path in there.acl if path.startswith(top))]
+            whole = "Permissions.Modify" in there.privs(name, "/")  # it does not need to
+            return not whole and any(changes & there.privs(name, path).keys() for path in paths)
 
         by_realm, joins = self.passwords.joins(rights, self.strong)
         newer, can_name = self.release.has(OPENID_GROUPS), self.release.since(OPENID_GROUPS)
@@ -2296,11 +2296,20 @@ class Climb:
                     )
             elif realm in outside and (right or not off):
                 removes = right and not state.no_password
-                tries = list(self.passwords.by_server(name, off, right, removes, asks(name)))
-                just_groups = not tries[0][2]
-                if just_groups:  # OpenID is only better here if the groups change with the login
-                    tries.append((self.passwords.sends(realm, "openid"), tries[0][1], True))
-                for (did, only, none), before in itertools.product(tries, in_groups(name)):
+                choices = []
+                for before in in_groups(name):
+                    needs_password = asks(name, before.world)
+                    tries = list(self.passwords.by_server(
+                        name, off, right, removes, needs_password,
+                    ))
+                    just_groups = not tries[0][2]
+                    if just_groups:  # OpenID is only better if the groups change with the login
+                        tries.append((self.passwords.sends(realm, "openid"), tries[0][1], True))
+                    choices.extend((index, choice, before, just_groups)
+                                   for index, choice in enumerate(tries))
+                # Keep the preference between providers across the prepared group states.
+                for _, choice, before, just_groups in sorted(choices, key=lambda each: each[0]):
+                    did, only, none = choice
                     needs = [outside[realm], *([right] if off or "remove " in did else [])]
                     there = [("", before.world)]
                     for words, after in said(name, realm) if none and before is state else there:
