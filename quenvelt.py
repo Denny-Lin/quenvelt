@@ -2822,6 +2822,8 @@ def parts_of(setting, first=""):
     """
     parts = {}
     for part in str(setting).split(","):
+        if not part.strip():
+            continue
         name, named, value = part.partition("=")
         parts.setdefault(name if named else first, value if named else part)
     return parts

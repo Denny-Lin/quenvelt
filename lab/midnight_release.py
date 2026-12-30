@@ -14,7 +14,7 @@ def empty_properties(env):
         role = fixture.role("AgentEmpty", ["VM.Audit", right])
         identity, actor = fixture.user("agent", [(f"/vms/{number}", role)])
 
-        for setting in ("1", ",1", ", ,on,type=virtio"):
+        for setting in ("1", ",1", ", ,enabled=on,type=virtio"):
             fixture.stop("qemu", number)
             fixture.expect("agent property: accepted by the node", fixture.root(
                 "PUT", base + "/config", agent=setting)[0], 200)

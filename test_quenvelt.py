@@ -1067,6 +1067,18 @@ class Guests(unittest.TestCase):
         self.assertEqual([step.get("reads", False) for step in files], [False, True])
         self.assertEqual(self.ways(["VM.GuestAgent.Audit"], on), [])
 
+    def test_blank_pieces_in_guest_agent_settings(self):
+        settings = ((",1", True), (",enabled=yes", True), (", ,enabled=on,type=virtio", True),
+                    ("\t,enabled=yes,type=virtio", True), (",0", False),
+                    (", ,enabled=off,type=isa", False), ("", False))
+        for version, (setting, enabled), allowed in itertools.product(
+            ("8.4.21", "9.3.1"), settings, (False, True),
+        ):
+            with self.subTest(version=version, setting=setting, allowed=allowed):
+                right = "VM.Monitor" if version.startswith("8") else AGENT_RIGHT
+                found = self.ways([right] if allowed else [], {"agent": setting}, version=version)
+                self.assertEqual(any("guest agent" in step["how"] for step in found), enabled and allowed)
+
     def test_a_guest_that_does_not_run(self):
         stopped = {"guest": {"status": "stopped"}}
         found = self.ways([AGENT_RIGHT], {"agent": 1}, **stopped)
@@ -6012,6 +6024,16 @@ def backup(number, when, **more):
 
 class Names(unittest.TestCase):
     """What the account may do on one thing does not count for the others."""
+
+    def test_blank_pieces_in_file_properties(self):
+        for property in ("disk:100/vm-100-disk-0.raw", "file=disk:100/vm-100-disk-0.raw",
+                         "volume=disk:100/vm-100-disk-0.raw"):
+            for prefix, suffix in itertools.product(("", ",", ", ,", "\t,"), ("", ",,", ", \t")):
+                with self.subTest(property=property, prefix=prefix, suffix=suffix):
+                    setting = prefix + property + suffix
+                    self.assertEqual(quenvelt.file_of(setting), "disk:100/vm-100-disk-0.raw")
+        # Whitespace inside a nonempty value is preserved, as by the node.
+        self.assertEqual(quenvelt.parts_of("file= a ,media=cdrom")["file"], " a ")
 
     def test_guests_and_storages_with_any_name(self):
         """The rights that all others have come from a name that nobody uses."""
