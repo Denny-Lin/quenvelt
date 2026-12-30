@@ -3426,7 +3426,7 @@ class Guests(unittest.TestCase):
         """A permission can be left over from a pool, and no list says so then."""
         rights = {"/pool/lab": ["Pool.Allocate", "Pool.Audit", "VM.Allocate", ADMIN]}
         for error, only, count in ((quenvelt.Refused(500, "broken"), True, 1),
-                                   (quenvelt.Refused(403, "no"), False, 0)):
+                                   (quenvelt.Refused(403, "no"), False, 1)):
             report = self.examine({**rights, "/vms/100": ["VM.Allocate"]}, {}, **{"/pools": error})
             found = report["guests"][0]["ways"]
             self.assertEqual(len(found), 1)
@@ -11750,6 +11750,52 @@ class WholeAnswers(unittest.TestCase):
 
 class Changes(unittest.TestCase):
     """What an account can do after it changed groups, users or roles, step by step."""
+
+    def test_a_forbidden_pool_list_keeps_a_read_failure_note(self):
+        for version, limited in itertools.product(("8.4.21", "9.3.1"), (False, True)):
+            with self.subTest(version=version, limited=limited):
+                owner = "bob@pve"
+                who = owner + "!t" if limited else owner
+                agent = "VM.Monitor" if version.startswith("8") else AGENT_RIGHT
+                acl = [entry(owner, "PVEAuditor", "/access"),
+                       entry(owner, "Users", "/access/groups/helpers"),
+                       entry(owner, "Realm", "/access/realm/pve"),
+                       entry(owner, "Grant", "/pool/a"),
+                       entry(owner, "NoAccess", "/vms/100")]
+                if limited:
+                    acl += [{**e, "type": "token", "ugid": who} for e in list(acl)]
+                roles = {"Grant": ["Pool.Allocate", "Pool.Audit", "VM.Audit", agent],
+                         "Users": ["User.Modify"], "Realm": ["Realm.AllocateUser"]}
+                fake = Cluster(who, acl, roles, groups={"helpers": set()},
+                               pools={"a": [], "a/b": ["/vms/100"]},
+                               limited={who: 1} if limited else {}, **{
+                                   "/version": {"version": version},
+                                   "/access/users": [{"userid": owner}],
+                                   "/cluster/resources": [guest(100)],
+                                   "/nodes/one/storage": [],
+                                   "/nodes/one/qemu/100/config": quenvelt.Refused(403, "NoAccess"),
+                               })
+                before = fake.examine()
+                self.assertTrue(any("give this user" in w["how"]
+                                    for g in before["guests"] for w in g["ways"]))
+                get = fake.get
+
+                def empty(path, /, **params):
+                    return [] if path == "/pools" and not params else get(path, **params)
+
+                fake.get = empty
+                self.assertFalse(any(n.startswith("the pools could not be read")
+                                     for n in fake.examine()["notes"]))
+
+                def denied(path, /, **params):
+                    if path == "/pools" and not params:
+                        raise quenvelt.Refused(403, "pool list denied")
+                    return get(path, **params)
+
+                fake.get = denied
+                report = fake.examine()
+                self.assertFalse(report["guests"])
+                self.assertIn("the pools could not be read: 403 pool list denied", report["notes"])
 
     def test_a_smaller_propagated_role_survives_a_larger_local_role(self):
         for version in ("8.4.21", "9.3.1"):

@@ -69,6 +69,32 @@ def pool_donation(env):
             env["quenvelt"] = current
         old_predicted = any("give this user" in w["how"] and "/pool/" + parent in w["how"]
                             for g in old_report["guests"] if g["id"] == number for w in g["ways"])
+        # The endpoint normally lists pools for authenticated accounts. A denied
+        # intermediary read must still be distinguished from a successful empty list.
+        pool_before_hash = "86962375ed114e642a7b4240125c2be04200493f6fa0d130186031b2669f43ad"
+        pool_before = historical_tool(current, "0001d367e1b68c253067b31526bba1598ce5f5e5", pool_before_hash)
+        failed_reads = []
+        for tool in (pool_before, current):
+            original_get = tool.Api.get
+
+            def denied_list(api, where, _get=original_get, _tool=tool, **params):
+                if where == "/pools" and not params:
+                    raise _tool.Refused(403, "controlled pool-list denial")
+                return _get(api, where, **params)
+
+            try:
+                tool.Api.get = denied_list
+                env["quenvelt"] = tool
+                blocked = env["look"](*identity)
+                failed_reads.append(any("the pools could not be read: 403" in note
+                                        for note in blocked["notes"]))
+            finally:
+                tool.Api.get = original_get
+                env["quenvelt"] = current
+        print("POOL_LIST_READ_OBSERVATION " + json.dumps(dict(
+            controlled_fault=True, previous_sha256=pool_before_hash,
+            previous_warning=failed_reads[0], warning=failed_reads[1])), flush=True)
+        env["same"]("pool gift: denied inventory keeps a warning", failed_reads, [False, True])
         fresh, secret = fixture.tag + "recipient@pve", "lab-" + uuid.uuid4().hex
         fixture.expect("pool gift: donor creates owned helper", actor(
             "POST", "/access/users", userid=fresh, password=secret, groups=group)[0], 200)
