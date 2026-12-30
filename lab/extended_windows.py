@@ -188,6 +188,9 @@ def main():
         marker = secrets.token_hex(32)
         marker_path = r"C:\Windows\Temp\extended-protected-marker.txt"
         powershell(root, number, "[IO.File]::WriteAllText('" + marker_path + "','" + marker + "'); 'written'")
+        powershell(root, number, "$p='" + marker_path + "'; $a=Get-Acl $p; $a.SetAccessRuleProtection($true,$false); "
+            "foreach($sid in @('S-1-5-18','S-1-5-32-544')) { $i=[Security.Principal.SecurityIdentifier]::new($sid); "
+            "$r=[Security.AccessControl.FileSystemAccessRule]::new($i,'FullControl','Allow'); $a.AddAccessRule($r) }; Set-Acl $p $a; 'restricted'")
         ability = "VM.GuestAgent.Unrestricted" if lab.NINE else "VM.Monitor"
         agent_role = role("Agent", ["VM.Audit", ability])
         agent_id, actor = account("agent", agent_role)

@@ -10,7 +10,24 @@ permissions:
   contents: read
 
 jobs:
+  validate-fixtures:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Parse the actual bootstrap script without executing it
+        shell: powershell
+        run: |
+          $tokens = $null
+          $parseErrors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD 'lab/windows_setup.ps1'), [ref]$tokens, [ref]$parseErrors) | Out-Null
+          if ($parseErrors.Count -gt 0) {
+            $parseErrors | Format-List
+            throw 'The Server bootstrap script has syntax errors'
+          }
   windows-guest:
+    needs: validate-fixtures
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     strategy:

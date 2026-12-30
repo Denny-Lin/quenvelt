@@ -36,6 +36,7 @@ def answer_file(secret):
     E.register_namespace("", ns)
     E.register_namespace("wcm", wcm)
     root = E.Element("{" + ns + "}unattend")
+    settings_by_pass = {}
 
     def node(parent, name, text=None, /, **attrs):
         n = E.SubElement(parent, "{" + ns + "}" + name, attrs)
@@ -43,7 +44,9 @@ def answer_file(secret):
         return n
 
     def component(pass_name, name):
-        settings = node(root, "settings", **{"pass": pass_name})
+        if pass_name not in settings_by_pass:
+            settings_by_pass[pass_name] = node(root, "settings", **{"pass": pass_name})
+        settings = settings_by_pass[pass_name]
         return node(settings, "component", name=name, processorArchitecture="amd64",
                     publicKeyToken="31bf3856ad364e35", language="neutral", versionScope="nonSxS")
 
