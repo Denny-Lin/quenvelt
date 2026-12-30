@@ -566,7 +566,10 @@ def inactive_helper(env):
                          all("switched off" in w.get("only", "") for w in routes), True)
             f.expect(label + ": actor has no direct agent access",
                      actor("POST", base + "/agent/exec", command="id")[0], 403)
-            status, value = actor("PUT", "/access/users/" + helper[0], enable=1, expire=0)
+            # With rights only on individual groups, this endpoint requires a group
+            # parameter even when only changing enable/expire. Keep the existing group.
+            status, value = actor("PUT", "/access/users/" + helper[0], enable=1, expire=0,
+                                   groups=weak, append=1)
             if missing == "weak":
                 f.expect(label + ": cannot reactivate helper", status, 403)
                 continue

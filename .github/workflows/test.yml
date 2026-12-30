@@ -3,6 +3,9 @@ name: Test
 on:
   push:
     branches: [main, test/next-release]
+    paths-ignore:
+      - "lab/**"
+      - ".github/workflows/lab.yml"
   pull_request:
 
 permissions:
