@@ -77,6 +77,8 @@ keeps these prerequisites and the package rules for tokens.
 | move it into a pool where the account may do more, or restore it over itself into such a pool | To move it: `VM.Allocate` on the guest and `Pool.Allocate` on the new pool, and also on the pool where it is now. To restore it: `VM.Backup` or `VM.Allocate` on the guest or, before qemu-server 9.2.13 and pve-container 6.1.15, `VM.Allocate` on the pool. A restore takes `Pool.Allocate` only if the account makes the pool first |
 | remove an entry in the permissions, if the account has more rights without it | the privileges in the role of this entry, which cannot be `NoAccess`, and `VM.Allocate` on the guest, or `Pool.Allocate` on a pool, `Datastore.Allocate` on a storage, or `SDN.Allocate` on a network since libpve-access-control 9.2.3 |
 | migrate it to a Proxmox VE that you control | `VM.Migrate`. Since qemu-server 9.2.13 and pve-container 6.1.15, also `VM.Audit` and `VM.Config.Disk`, and `VM.Config.Cloudinit` for a virtual machine that has a password for cloud-init or the setting `cicustom` |
+| turn a template back into a guest | `VM.Config.Options`. For virtual machines since qemu-server 9.2.25, `VM.Allocate` and any `VM.Config.*` instead. In most storages the disks of a template are read-only, and it also has to move them, with `VM.Config.Disk` and space in a storage |
+| read the memory of a virtual machine, or reset it and type into its boot menu | `Sys.Audit` or `Sys.Modify` on it, and `Sys.Modify` on `/`, on Proxmox VE 9 |
 
 Restoring over a protected guest first requires removing its protection, with
 `VM.Config.Options` on that guest. The answer includes that preceding change when the account
@@ -86,8 +88,6 @@ For a restore over another existing guest, this right must be on that destinatio
 Attaching a CD or adding a managed cloud-init drive needs a free drive slot or an ordinary CD
 drive to replace. If all of those slots hold hard disks, replacing a secondary disk drive
 requires `VM.Config.Disk`, and the guest must be able to spare that drive.
-| turn a template back into a guest | `VM.Config.Options`. For virtual machines since qemu-server 9.2.25, `VM.Allocate` and any `VM.Config.*` instead. In most storages the disks of a template are read-only, and it also has to move them, with `VM.Config.Disk` and space in a storage |
-| read the memory of a virtual machine, or reset it and type into its boot menu | `Sys.Audit` or `Sys.Modify` on it, and `Sys.Modify` on `/`, on Proxmox VE 9 |
 
 A missing cloud-init drive can be added to a Windows guest too, with
 `VM.Config.Cloudinit` and `VM.Config.CDROM`. The result remains conditional on
