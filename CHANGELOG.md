@@ -2,6 +2,8 @@
 
 ## 0.2.0 — unreleased
 
+- Ignore empty and whitespace-only pieces in property strings, as the node does.
+  A leading empty piece no longer hides an enabled guest agent or a disk's volume.
 - Match the node's interpretation of backup dates when counting what pruning can remove.
   Keep files whose archive parsing failed out of the standard-name retention groups.
 - Use readable current guest settings for locks, rather than the cluster's cached lock.
