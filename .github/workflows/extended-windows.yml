@@ -7,10 +7,10 @@ on:
   workflow_dispatch:
     inputs:
       pve:
-        description: PVE version
+        description: PVE version, or native command-input probe only
         type: choice
         default: both
-        options: [both, "8", "9"]
+        options: [both, "8", "9", input]
 
 permissions:
   contents: read
@@ -32,8 +32,11 @@ jobs:
             $parseErrors | Format-List
             throw 'The Server bootstrap script has syntax errors'
           }
+      - name: Exercise only the native PowerShell input wrapper
+        run: python lab/windows_input_probe.py
   windows-guest:
     needs: validate-fixtures
+    if: inputs.pve != 'input'
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     strategy:
