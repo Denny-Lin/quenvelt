@@ -2,6 +2,8 @@
 
 ## 0.2.0 — unreleased
 
+- Match the node's interpretation of backup dates when counting what pruning can remove.
+  Keep files whose archive parsing failed out of the standard-name retention groups.
 - Use readable current guest settings for locks, rather than the cluster's cached lock.
   Configuration paths retain the unlock prerequisite, obsolete cached locks no longer block
   them, and an unreadable configuration keeps the cached lock as a fallback.

@@ -7708,7 +7708,7 @@ class Guests:
 # ---------------------------------------------------------------------- backups
 
 
-def kind_in_name(volume):
+def kind_in_name(volume, subtype=None):
     """The kind of guest in the name that the server gives to a backup. None for other names,
     which it does not prune.
     """
@@ -7717,7 +7717,15 @@ def kind_in_name(volume):
         r"vzdump-(lxc|qemu|openvz)-[1-9]\d{2,8}-(\d{4})_(\d\d)_(\d\d)-(\d\d)_(\d\d)_(\d\d)"
         r"\.(?:tgz|(?:tar|vma)(?:\.(?:gz|lzo|zst|bz2))?)",
         file,
+        flags=re.ASCII,
     )
+    # archive_info reports "unknown" if parsing failed. For early years its
+    # successful subtype is authoritative: Perl and Python interpret them differently.
+    if found and subtype is not None:
+        if subtype != found[1]:
+            return None
+        if int(found[2]) < 1000:
+            return found[1]
     try:
         return datetime.datetime(*map(int, found.groups()[1:])) and found[1] if found else None
     except ValueError:  # there is no such day
@@ -7755,7 +7763,7 @@ def deletes(rights, mine, name, storage, seen):
     def group_of(item):
         """Pruning keeps one backup of each of these groups, the newest."""
         pbs, owner = storage["type"] == "pbs", owner_in_name(item)
-        kind = kind_in_name(item.get("volid"))
+        kind = kind_in_name(item.get("volid"), item.get("subtype"))
         if pbs:
             kind = None if not owner or owner.startswith("0") else backup_kind(item)
         return (item.get("node"), item.get("vmid"), kind) if kind else None
