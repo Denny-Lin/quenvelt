@@ -1,0 +1,17 @@
+name: Windows guest validation - command input
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  command-input:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Exercise only the native PowerShell input wrapper
+        run: python lab/windows_input_probe.py
