@@ -8,6 +8,8 @@
   before adding a useful group. Retain the reactivation prerequisite and token-version rules.
 - Consider preparing an existing realm user by adding a useful group before logging in through
   a provider the account can configure. Keep one suitable helper per realm.
+- Choose the provider after preparing those groups. A helper that becomes a password
+  administrator may need a password-capable LDAP login instead of OpenID.
 - Include restores after removing a guest's protection when the account has `VM.Config.Options`.
   Attribute that right to the guest whose protection must be removed, before restoring.
 - Check for room before adding a CD or managed cloud-init drive. Replacing an attached hard

@@ -43,6 +43,10 @@ An account needs `Sys.Audit` on `/access` to see what groups and other users may
 the answer has the names of the groups and users that it can take over, or `some that it may not
 list`, and you have to look up what they may do.
 
+Where Proxmox asks for the caller's password before changing another user's password, an
+OpenID login cannot supply it. The tool also considers a password-capable LDAP provider
+after preparing the helper's groups, using the rights that the helper will then have.
+
 A user with no useful rights yet can still be a helper. With `User.Modify` on one of its current
 groups and on a group that grants useful rights, the account can prepare that user first.
 It can then use an allowed token or a login at a provider it can configure. A disabled or expired

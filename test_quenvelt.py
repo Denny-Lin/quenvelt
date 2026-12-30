@@ -15144,6 +15144,46 @@ class RestoreProtection(unittest.TestCase):
 
 
 class HelperAccounts(unittest.TestCase):
+    def test_a_provider_is_chosen_after_preparing_a_password_administrator(self):
+        for version, kind, joined, missing in itertools.product(
+            ("8.4.21", "9.3.1"), ("openid", "ldap"), (False, True),
+            (None, "target", "realm_user", "realm"),
+        ):
+            with self.subTest(version=version, kind=kind, joined=joined, missing=missing):
+                agent = "VM.Monitor" if version.startswith("8") else AGENT_RIGHT
+                roles = {"Edit": ["User.Modify"], "Read": ["Sys.Audit"],
+                         "Realm": ["Realm.Allocate"], "Users": ["Realm.AllocateUser"],
+                         "Agent": ["VM.Audit", agent], "SeeGuest": ["VM.Audit"]}
+                acl = [entry("bob@pve", "Read", "/access"),
+                       entry("bob@pve", "SeeGuest", "/vms/100"),
+                       entry("bob@pve", "Edit", "/access/groups/editable"),
+                       entry("bob@pve", "Edit", "/access/groups/strong"),
+                       entry("victor@pve", "Agent", "/vms/100")]
+                if missing != "target":
+                    acl.append(entry("strong", "Edit", "/access/groups/targetusers"))
+                if missing != "realm_user":
+                    acl.append(entry("strong", "Users", "/access/realm/pve"))
+                if missing != "realm":
+                    acl.append(entry("bob@pve", "Realm", "/access/realm"))
+                fake = Cluster("bob@pve", acl, roles,
+                               groups={"editable": {"ann@corp"},
+                                       "strong": {"ann@corp"} if joined else set(),
+                                       "targetusers": {"victor@pve"}}, **{
+                    "/version": {"version": version},
+                    "/access/users": [{"userid": name} for name in
+                                      ("bob@pve", "ann@corp", "victor@pve")],
+                    "/access/domains": [{"realm": "pve", "type": "pve"},
+                                        {"realm": "corp", "type": kind}],
+                    "/cluster/resources": [guest(100)],
+                    "/nodes/one/qemu/100/config": {"agent": 1, "ostype": "win11"},
+                })
+                found = fake.examine()["guests"][0]["ways"]
+                wanted = missing != "target" and (version.startswith("8") or missing is None)
+                self.assertEqual(bool(found), wanted, found)
+                if wanted and version.startswith("9"):
+                    self.assertIn("LDAP server", found[0]["how"])
+                    self.assertIn("set a new password for victor@pve", found[0]["how"])
+
     def test_a_helper_can_join_a_group_before_logging_in_at_its_provider(self):
         for version, state, missing, pam_peer in itertools.product(
             ("8.4.21", "9.3.1"), ({}, {"enable": 0}, {"expire": 1}),
