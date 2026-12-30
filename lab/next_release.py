@@ -395,7 +395,10 @@ def cloud_seed_cd(env):
             f.expect(label + ": original guest applied ISO data", output.strip(), marker)
             current = f.config("qemu", number)
             f.expect(label + ": original disk unchanged", current["scsi0"], initial["scsi0"])
-            f.expect(label + ": still boots original disk", current["boot"], "order=scsi0")
+            # Adding a CD appends it to the boot order even without Config.Disk.
+            # The installed disk must remain first; an appended data CD is harmless here.
+            order = env["quenvelt"].parts_of(current["boot"]).get("order", "").split(";")
+            f.expect(label + ": still boots original disk first", order[0], "scsi0")
             f.expect(label + ": no managed cloud-init drive", any(
                 env["quenvelt"].is_cloud_init(v) for k, v in current.items()
                 if re.fullmatch(env["quenvelt"].DRIVE, k)), False)
