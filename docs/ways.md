@@ -26,6 +26,12 @@ one for containers. If a row names both, only the one for this kind of guest cou
 | run commands on the node with the monitor of a virtual machine | `Sys.Modify` on `/` and `VM.Monitor`, only on Proxmox VE 8. This can also be a new virtual machine, with `VM.Allocate`, or one that the account first moves into a pool where it has `VM.Monitor` |
 | share a folder of the node, such as `/etc`, with a virtual machine | `Mapping.Modify` and `Mapping.Use` on `/mapping/dir` or on one folder mapping in it, `VM.Config.Disk`, and a way into the virtual machine, which can be a new one or a clone. Since Proxmox VE 8.4 |
 
+An Administrator grant on `/` does not remove deeper permission entries. The tool checks
+whether those entries still prevent the account from changing permissions. If it cannot read
+the complete ACL, the root-grant way has a condition. Changing one role also leaves other
+roles in place: a way that needs several role changes names them. The search may instead find
+a way through a different user, whose permissions do not have the same overrides.
+
 The account can also create a virtual machine from another guest's disk, or a copy of that disk.
 If it can get into this new guest and change its disks, it can use it to open other disks.
 With the folder mapping rights above, it can also share a folder of the node with this new guest.

@@ -1586,12 +1586,18 @@ def full_control(api, user, rights, version):
         special = [privs_of(name) for name in roles if is_special(name)]
         return bool(mine.difference(*(privs for privs in special if privs <= mine)))
 
+    own = set(world.roles_on(user, "/")) if world else set()
+    if world and token:
+        own = own | set(world.roles_on(me, "/")) if limited else set(world.roles_on(me, "/"))
+    own -= set(world.built_in) if world else set()
     grows = world and editor and world.changed(roles={
-        name: world.roles["Administrator"] if name in world.own_roles(user) else privs
+        name: world.roles["Administrator"] if name in own else privs
         for name, privs in world.roles.items()
     })
     itself = way("put every right into its own role on /, which is not built in", editor,
                  only=root_condition(grows, user))
+    if len(own) > 1:
+        itself["how"] = "put every right into the roles " + " and ".join(sorted(own))
     if editor and can_grow(rights.ask("/"), limited) and (
         world is None or grows and grows.can_control(user)
     ):
