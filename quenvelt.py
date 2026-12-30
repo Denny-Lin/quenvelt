@@ -948,7 +948,7 @@ class World:
             groups = self.of[who]
         return {("token" if token_of(who) else "user", who)}, {("group", name) for name in groups}
 
-    def roles_on(self, who, path, groups=None):
+    def roles_on(self, who, path, groups=None, conservative=False):
         """The roles of an account on a path, and if they are propagated. Not those of pools.
 
         groups replaces the groups that it is in.
@@ -963,13 +963,14 @@ class World:
                 for owner in owners & set(here):
                     for role, stays in here[owner].items():
                         if stays or end == len(parts):
-                            new[role] = new.get(role) or stays
+                            new[role] = (new.get(role, True) and stays if conservative
+                                         else new.get(role) or stays)
                 if new:
                     found = new
                     break
         return {"NoAccess": False} if "NoAccess" in found else found
 
-    def privs(self, who, path, pools=None):
+    def privs(self, who, path, pools=None, delegation=False):
         """The privileges on a path, and if they are propagated. pools replaces its pools."""
         if who == "root@pam":
             return dict.fromkeys(self.roles["Administrator"], True)
@@ -977,14 +978,14 @@ class World:
             return {}
         token, more = token_of(who), None
         if token:
-            more = self.privs(user_of(who), path, pools)
+            more = self.privs(user_of(who), path, pools, delegation=delegation)
             if not self.limited.get(who, True):
                 return more
         pools = self.pools_of(path) if pools is None else pools
-        roles, others = self.roles_on(who, path), {}
+        roles, others = self.roles_on(who, path, conservative=delegation), {}
         for name in pools:
             name = UNUSED if name is None else name
-            others.update(self.roles_on(who, f"/pool/{name}"))
+            others.update(self.roles_on(who, f"/pool/{name}", conservative=delegation))
         if "NoAccess" not in roles:
             roles = {**dict.fromkeys(others, False), **roles}
         found = {}
@@ -2012,10 +2013,13 @@ class Climb:
         not get all of these rights itself below that path, or the other account has more to add.
         """
         world, who, found = state.world, state.who, []
-        paths = world.paths()
+        paths = world.paths() | {f"/pool/{name}" for name in world.names}
         accounts = self.users.union(*(world.groups[name] for name in self.strong))
         for path in sorted(world.tops() | paths):
-            mine, after = world.privs(who, path), world
+            # Conflicting propagation flags for the same role in two groups can
+            # depend on server iteration order. Only a propagated lower bound is
+            # sufficient for delegating a role with propagation.
+            mine, after = world.privs(who, path, delegation=True), world
             right = "Permissions.Modify" if "Permissions.Modify" in mine else None
             if right:
                 right, roles = f"{right} on {path}", {"Administrator": True}
@@ -2033,9 +2037,16 @@ class Climb:
             for member, pools in world.pools.items() if path in ("/", "/pool") else ():
                 below += [member] if pools else []
             if path.startswith("/pool/"):
-                below += [p for p, pools in world.pools.items() if path[len("/pool/") :] in pools]
+                name = path[len("/pool/") :]
+                below += [p for p, pools in world.pools.items()
+                          if name in pools or any(roles.values()) and any(
+                              pool.startswith(name + "/") for pool in pools)]
+            given = world.changed(acl={**world.acl, path: {
+                **world.acl.get(path, {}), ("user", ""): roles,
+            }})
             bypasses = any(
-                {name for name in what if asked(p, name)} - after.privs(who, p).keys()
+                {name for name in given.privs("", p) if asked(p, name)}
+                - after.privs(who, p).keys()
                 for p in below
                 if p not in world.wrong
             )

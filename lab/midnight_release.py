@@ -29,6 +29,9 @@ def pool_donation(env):
     from next_release import Fixture
     number = 835896
     fixture = Fixture(env, {number})
+    current = env["quenvelt"]
+    previous_hash = "ff574359f788c5ea763997bd5cca74edfe0a970bb8de264c4c607ccb0a71c74d"
+    previous = historical_tool(current, "9d850409b22ee5f470e1c8d492559ed8eeda50d9", previous_hash)
     pools = []
     member = None
     try:
@@ -59,6 +62,13 @@ def pool_donation(env):
         report = env["look"](*identity)
         predicted = any("give this user" in w["how"] and "/pool/" + parent in w["how"]
                         for g in report["guests"] if g["id"] == number for w in g["ways"])
+        try:
+            env["quenvelt"] = previous
+            old_report = env["look"](*identity)
+        finally:
+            env["quenvelt"] = current
+        old_predicted = any("give this user" in w["how"] and "/pool/" + parent in w["how"]
+                            for g in old_report["guests"] if g["id"] == number for w in g["ways"])
         fresh, secret = fixture.tag + "recipient@pve", "lab-" + uuid.uuid4().hex
         fixture.expect("pool gift: donor creates owned helper", actor(
             "POST", "/access/users", userid=fresh, password=secret, groups=group)[0], 200)
@@ -74,6 +84,7 @@ def pool_donation(env):
                        fixture.exec(recipient, number, "id -u").strip(), "0")
         print("POOL_GIFT_OBSERVATION " + json.dumps(dict(
             pool=child, grant_path="/pool/" + parent, predicted=predicted,
+            previous_predicted=old_predicted, previous_sha256=previous_hash,
             actual_root=True, guests=report["guests"], unknown=report["unknown"])), flush=True)
         env["same"]("pool gift: report includes the demonstrated child-pool route", predicted, True)
 
