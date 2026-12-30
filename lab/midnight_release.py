@@ -99,6 +99,37 @@ def pool_donation(env):
         fixture.expect("pool gift: restore helper's propagated grant", actor(
             "PUT", "/access/acl", path="/pool/" + parent, users=fresh,
             roles=grant, propagate=1)[0], 200)
+
+        # The smaller propagated role must not be dropped just because a larger,
+        # unpropagated role contains its privileges.
+        agent_role = fixture.role("PoolAgent", ["Pool.Audit", "VM.Audit", ability])
+        observe = fixture.role("PoolObserve", ["Pool.Audit"])
+        fixture.expect("pool gift: make the donor's larger role local", fixture.root(
+            "PUT", "/access/acl", path="/pool/" + parent, users=identity[0],
+            roles=grant, propagate=0)[0], 200)
+        for path, role in (("/pool/" + parent, agent_role), ("/pool", observe)):
+            fixture.expect("pool gift: add the smaller propagated donor role", fixture.root(
+                "PUT", "/access/acl", path=path, users=identity[0], roles=role, propagate=1)[0], 200)
+            fixture.grants.append((path, identity[0], role))
+        fixture.expect("pool gift: remove the helper grant for split control", fixture.root(
+            "PUT", "/access/acl", path="/pool/" + parent, users=fresh,
+            roles=grant, delete=1)[0], 200)
+        split_report = env["look"](*identity)
+        split_predicted = any("give " in w["how"] and agent_role in w["how"]
+                              for g in split_report["guests"] if g["id"] == number for w in g["ways"])
+        fixture.expect("pool gift: donate the larger role without propagation", actor(
+            "PUT", "/access/acl", path="/pool/" + parent, users=fresh,
+            roles=grant, propagate=0)[0], 200)
+        fixture.expect("pool gift: donate the smaller role with propagation", actor(
+            "PUT", "/access/acl", path="/pool/" + parent, users=fresh,
+            roles=agent_role, propagate=1)[0], 200)
+        fixture.grants.append(("/pool/" + parent, fresh, agent_role))
+        fixture.expect("pool gift: smaller propagated role reaches root command",
+                       fixture.exec(recipient, number, "id -u").strip(), "0")
+        print("POOL_SPLIT_GIFT_OBSERVATION " + json.dumps(dict(
+            predicted=split_predicted, actual_root=True, agent_role=agent_role,
+            guests=split_report["guests"])), flush=True)
+        env["same"]("pool gift: report keeps the smaller propagated role", split_predicted, True)
         fixture.role("PoolGift", ["Pool.Audit", "VM.Audit", ability])
         fixture.expect("pool gift: missing allocation refuses donation", actor(
             "PUT", "/access/acl", path="/pool/" + parent, users=fresh,
