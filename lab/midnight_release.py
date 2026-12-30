@@ -4,6 +4,58 @@ import shlex
 import uuid
 
 
+def empty_properties(env):
+    from next_release import Fixture
+    number = 835890
+    fixture = Fixture(env, {number})
+    try:
+        base = fixture.make("qemu", number)
+        right = "VM.GuestAgent.Unrestricted" if env["NINE"] else "VM.Monitor"
+        role = fixture.role("AgentEmpty", ["VM.Audit", right])
+        identity, actor = fixture.user("agent", [(f"/vms/{number}", role)])
+
+        for setting in ("1", ",1", ", ,on,type=virtio"):
+            fixture.stop("qemu", number)
+            fixture.expect("agent property: accepted by the node", fixture.root(
+                "PUT", base + "/config", agent=setting)[0], 200)
+            stored = fixture.config("qemu", number)["agent"]
+            fixture.task(fixture.root, "POST", base + "/status/start")
+            assert env["agent_up"](number, 300), "owned agent fixture did not start"
+            nonce = uuid.uuid4().hex
+            actual = fixture.exec(actor, number, "/bin/printf " + shlex.quote(nonce))
+            fixture.expect("agent property: actor executes its own nonce", actual, nonce)
+            report = env["look"](*identity)
+            guest = next(g for g in report["guests"] if g["id"] == number)
+            predicted = any("guest agent" in w["how"] for w in guest["ways"])
+            print("AGENT_PROPERTY_OBSERVATION " + json.dumps(dict(
+                requested=setting, stored=stored, actual=True, predicted=predicted,
+                ways=guest["ways"], unknown=guest["unknown"])), flush=True)
+            env["same"]("agent property: report matches a successful command", predicted, True)
+
+        fixture.stop("qemu", number)
+        fixture.expect("agent property: explicit off is accepted", fixture.root(
+            "PUT", base + "/config", agent=",0")[0], 200)
+        fixture.task(fixture.root, "POST", base + "/status/start")
+        status, detail = fixture.exec_request(actor, base + "/agent", "/bin/true")
+        fixture.expect("agent property: explicit off refuses commands", status in (400, 500), True)
+        guest = next(g for g in env["look"](*identity)["guests"] if g["id"] == number)
+        fixture.expect("agent property: explicit off claims no agent access",
+                       any("guest agent" in w["how"] for w in guest["ways"]), False)
+
+        fixture.stop("qemu", number)
+        fixture.expect("agent property: restore ordinary setting", fixture.root(
+            "PUT", base + "/config", agent=1)[0], 200)
+        fixture.role("AgentEmpty", ["VM.Audit"])
+        fixture.task(fixture.root, "POST", base + "/status/start")
+        fixture.expect("agent property: missing right refuses commands",
+                       fixture.exec_request(actor, base + "/agent", "/bin/true")[0], 403)
+        guest = next(g for g in env["look"](*identity)["guests"] if g["id"] == number)
+        fixture.expect("agent property: missing right claims no agent access",
+                       any("guest agent" in w["how"] for w in guest["ways"]), False)
+    finally:
+        fixture.finish()
+
+
 def prune_names(env):
     from next_release import Fixture
     fixture = Fixture(env, ())
