@@ -135,6 +135,50 @@ ask({'execute':'screendump','arguments':{'filename':'/var/tmp/extended-windows-s
     return path
 
 
+def runtime_observation(root, number, result, secrets_in_use, phase):
+    """Read bounded guest diagnostics without starting or repairing Cloudbase."""
+    script = r"""
+$service=Get-CimInstance Win32_Service -Filter "Name='cloudbase-init'"
+$logs=@{}
+foreach($p in @('C:\extended\cloudbase.log','C:\extended\bootstrap-error.txt',
+               'C:\Program Files\Cloudbase Solutions\Cloudbase-Init\conf\cloudbase-init.conf')) {
+    if(Test-Path -LiteralPath $p) { $logs[$p]=(Get-Content -LiteralPath $p -Tail 100 | Out-String) }
+}
+$events=@(Get-WinEvent -FilterHashtable @{LogName='System';ProviderName='Service Control Manager'} -MaxEvents 40 -ErrorAction SilentlyContinue |
+    Where-Object {$_.Message -match 'cloudbase'} | Select-Object -First 8 TimeCreated,Id,Message)
+@{service=($service | Select-Object Name,State,StartMode,StartName,PathName,ExitCode,ProcessId);
+  volumes=@(Get-CimInstance Win32_LogicalDisk | Select-Object DeviceID,VolumeName,DriveType);
+  events=$events;logs=$logs}
+"""
+    try:
+        value = powershell(root, number, script, seconds=120)
+        entry = dict(phase=phase, observation=value)
+    except Exception as error:
+        entry = dict(phase=phase, error=str(error)[-2000:])
+    encoded = json.dumps(entry, default=str)
+    for value in secrets_in_use:
+        encoded = encoded.replace(value, "[redacted]")
+    entry = json.loads(encoded)
+    result.setdefault("runtime_observations", []).append(entry)
+    emit("WINDOWS_RUNTIME", entry)
+    return entry
+
+
+def graceful_shutdown(root, number):
+    """Let Windows flush its configuration before changing the attached media."""
+    powershell(root, number,
+        "& ($env:SystemRoot+'\\System32\\shutdown.exe') /s /t 30 /d p:0:0; "
+        "if($LASTEXITCODE -ne 0){throw 'Windows shutdown was rejected'}; 'scheduled'")
+    end = time.monotonic() + 600
+    while time.monotonic() < end:
+        status, state = root("GET", f"/nodes/pve/qemu/{number}/status/current")
+        assert status == 200, (status, state)
+        if state.get("status") == "stopped":
+            return
+        time.sleep(5)
+    raise RuntimeError("Windows did not complete its normal shutdown")
+
+
 def main():
     os.chdir(ROOT)
     lab = load_lab()
@@ -301,22 +345,23 @@ def main():
         else:
             result["file_scope"] = "PVE8 uses VM.Monitor; separate PVE9 file privileges do not exist"
         cloud_credentials(lab, root, number, account, role, ways, check, result, secret,
-                          marker_path, marker, changed)
+                          marker_path, marker, changed, secrets_in_use)
         result["complete"] = True
     except BaseException as error:
         result["error"] = str(error)
         traceback.print_exc()
         if node and made_vm:
+            if result.get("windows_boot"):
+                runtime_observation(root, number, result, secrets_in_use, "failure before cleanup")
             try:
                 screenshot(node, number, failure=True)
             except Exception as shot_error:
                 result["screenshot_error"] = str(shot_error)
-            if not result.get("windows_boot"):
-                try:
-                    from windows_offline import setup_logs
-                    result["offline_setup"] = setup_logs(node, root, number, name, nonce, secrets_in_use)
-                except Exception as setup_error:
-                    result["offline_setup_error"] = str(setup_error)
+            try:
+                from windows_offline import setup_logs
+                result["offline_setup"] = setup_logs(node, root, number, name, nonce, secrets_in_use)
+            except Exception as setup_error:
+                result["offline_setup_error"] = str(setup_error)
     finally:
         if node:
             try:
@@ -380,10 +425,14 @@ def check_file_permissions(root, number, account, role, ways, powershell_, check
     result["file_scope"] = "Real Windows file read and exec/missing-right negatives passed"
 
 
-def cloud_credentials(lab, root, number, account, role, ways, check, result, secret, marker_path, marker, previous):
+def cloud_credentials(lab, root, number, account, role, ways, check, result, secret,
+                      marker_path, marker, previous, secrets_in_use):
     base = f"/nodes/pve/qemu/{number}"
-    powershell(root, number, "Set-Service cloudbase-init -StartupType Automatic; 'prepared'")
-    task(root, "POST", base + "/status/stop")
+    prepared = powershell(root, number, "Set-Service cloudbase-init -StartupType Automatic; "
+        "Get-CimInstance Win32_Service -Filter \"Name='cloudbase-init'\" | Select-Object StartMode,StartName")
+    check("Cloudbase fixture service is automatic", prepared["StartMode"] == "Auto", observed=prepared)
+    runtime_observation(root, number, result, secrets_in_use, "before normal shutdown")
+    graceful_shutdown(root, number)
     assert root("PUT", base + "/config", delete="ide2,sata1", boot="order=sata0")[0] == 200
     rights = ["VM.Audit", "VM.Config.Cloudinit", "VM.PowerMgmt"]
     cloud_role = role("Cloud", rights)
@@ -402,7 +451,10 @@ def cloud_credentials(lab, root, number, account, role, ways, check, result, sec
               ciuser="Administrator", cipassword=password)[0] == 200)
         check(f"cloud image {attempt} regeneration accepted", actor("PUT", base + "/cloudinit")[0] == 200)
         task(actor, "POST", base + "/status/start")
-        end = time.monotonic() + 1800
+        began = time.monotonic()
+        end = began + 1800
+        next_observation = began + 180
+        last_log = began - 60
         last = None
         while time.monotonic() < end:
             try:
@@ -412,6 +464,14 @@ def cloud_credentials(lab, root, number, account, role, ways, check, result, sec
                     break
             except Exception as error:
                 last = type(error).__name__
+            if time.monotonic() - last_log >= 60:
+                emit("WINDOWS_CLOUD_WAIT", dict(attempt=attempt,
+                    seconds=int(time.monotonic()-began), last=last))
+                last_log = time.monotonic()
+            if time.monotonic() >= next_observation:
+                runtime_observation(root, number, result, secrets_in_use,
+                    f"cloud password {attempt} waiting {int(time.monotonic()-began)}s")
+                next_observation = time.monotonic() + 300
             time.sleep(10)
         else:
             raise RuntimeError(f"Cloudbase password {attempt} never authenticated; last={last}")
@@ -424,7 +484,7 @@ def cloud_credentials(lab, root, number, account, role, ways, check, result, sec
             refused = False
         check(f"Cloudbase password {attempt} rejects the previous credential", refused)
         previous = password
-        task(actor, "POST", base + "/status/stop")
+        graceful_shutdown(root, number)
     result["cloudbase_scope"] = "Initial Windows cloud password and subsequent password change both authenticated; old credentials refused; real protected marker read"
 
 
