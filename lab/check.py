@@ -5689,6 +5689,11 @@ def disk_copy_folder_helper():
     disk_folder_helper_gap_cases(sys.modules[__name__])
 
 
+def midnight_prune_names():
+    import midnight_release
+    midnight_release.prune_names(globals())
+
+
 def next_restore_pool_start():
     import next_release
     next_release.restore_pool_start(globals())
@@ -5758,6 +5763,7 @@ def next_provider_after_groups():
 
 
 ISOLATED_CASES = frozenset({
+    'midnight_prune_names',
     'boot_an_already_attached_cd',
     'complementary_guest_permissions',
     'creation_starts_a_container',
@@ -5802,7 +5808,7 @@ def main():
     same("guest 100 is up", agent_up(100), True)
     same("guest 102 is up", agent_up(102), True)
     only, part = sys.argv[1:], os.environ.get("PART")
-    cases = (next_current_guest_lock, next_current_guest_state, next_provider_after_groups, next_managed_cloud_slots,
+    cases = (midnight_prune_names, next_current_guest_lock, next_current_guest_state, next_provider_after_groups, next_managed_cloud_slots,
                  next_restore_protection, next_realm_helper,
                  next_inactive_helper, next_restore_pool_start,
                  next_cloud_seed_cd, next_attached_boot_disk, next_current_template_config,
