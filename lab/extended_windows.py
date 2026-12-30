@@ -1,0 +1,338 @@
+"""Boot a real evaluation guest, then observe SYSTEM access and Windows authentication."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shlex
+import subprocess
+import time
+import traceback
+
+import winrm
+from winrm.exceptions import InvalidCredentialsError
+
+from extended_common import (ROOT, OuterNode, command, emit, load_lab, qga,
+                             report_at, task)
+
+POWERSHELL = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+
+
+def powershell(client, number, body, *, seconds=180):
+    script = ("$ErrorActionPreference='Stop'; try { $v = & { " + body +
+              " }; [Console]::WriteLine(('EX'+'TENDED_JSON:')+($v|ConvertTo-Json -Compress -Depth 8)) "
+              "} catch { [Console]::Error.WriteLine($_.ToString()); exit 1 }\n")
+    output = qga(client, "pve", number, script, executable=POWERSHELL, seconds=seconds)
+    values = [json.loads(line[len("EXTENDED_JSON:"):]) for line in output.splitlines()
+              if line.startswith("EXTENDED_JSON:")]
+    assert len(values) == 1, output[-3000:]
+    return values[0]
+
+
+def win_login(secret, body):
+    session = winrm.Session("https://127.0.0.1:15986/wsman",
+        auth=(r".\Administrator", secret), transport="ssl", server_cert_validation="ignore",
+        operation_timeout_sec=40, read_timeout_sec=50)
+    value = session.run_ps(body)
+    assert value.status_code == 0, value.std_err.decode("utf-8", "replace")[-1500:]
+    return value.std_out.decode("utf-8-sig", "replace").strip()
+
+
+def wait_windows(root, number, secret, *, seconds=5400):
+    began = time.monotonic()
+    last_log = began - 60
+    last = None
+    while time.monotonic() - began < seconds:
+        try:
+            state = win_login(secret, "if(Test-Path C:\\extended\\bootstrap-error.txt){throw (Get-Content C:\\extended\\bootstrap-error.txt -Raw)}; if(Test-Path C:\\extended\\ready.json){Get-Content C:\\extended\\ready.json -Raw}")
+            if state:
+                parsed = json.loads(state)
+                if parsed.get("stage") == "ready" and root(
+                    "POST", f"/nodes/pve/qemu/{number}/agent/ping")[0] == 200:
+                    return parsed
+        except Exception as error:
+            last = type(error).__name__ + ": " + str(error)[:250]
+        if time.monotonic() - last_log > 60:
+            emit("WINDOWS_BOOT_WAIT", dict(seconds=int(time.monotonic()-began), last=last))
+            last_log = time.monotonic()
+        time.sleep(10)
+    raise RuntimeError("Windows did not finish its genuine boot/agent/authentication preflight: " + str(last))
+
+
+def screenshot(node, number):
+    """Use only this job's QMP endpoint and this fixture's private destination."""
+    script = r'''
+import json,socket,time
+s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+s.connect('/var/run/qemu-server/NUMBER.qmp')
+f=s.makefile('rwb',buffering=0)
+json.loads(f.readline())
+def ask(data):
+    f.write((json.dumps(data)+'\n').encode())
+    while True:
+        r=json.loads(f.readline())
+        if 'return' in r:return r
+        if 'error' in r:raise RuntimeError(r)
+ask({'execute':'qmp_capabilities'})
+ask({'execute':'screendump','arguments':{'filename':'/var/tmp/extended-windows-screen.ppm'}})
+'''.replace("NUMBER", str(number))
+    node.run("python3 -c " + shlex.quote(script), timeout=30)
+    args = ["ssh", "-i", str(node.key), "-p", str(node.ssh_port), "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR", "root@127.0.0.1",
+            "cat /var/tmp/extended-windows-screen.ppm"]
+    value = subprocess.run(args, capture_output=True, timeout=30, check=True)
+    (ROOT / "work/extended/windows-screen.ppm").write_bytes(value.stdout)
+
+
+def main():
+    os.chdir(ROOT)
+    lab = load_lab()
+    number, nonce = 860400, secrets.token_hex(6)
+    name = "extended-windows-" + nonce
+    media = ROOT / "work/windows-media"
+    credentials = json.loads((media / "credentials.json").read_text())
+    initial = credentials["password"]
+    secrets_in_use = [initial]
+    result = dict(kind="real-windows-guest", source_sha256=hashlib.sha256(
+        (ROOT / "quenvelt.py").read_bytes()).hexdigest(), checks=[], pending=[], complete=False)
+    node = tunnel = None
+    root_token = None
+    made_vm = False
+    identities, roles, grants = [], [], []
+
+    def check(label, good, **details):
+        row = dict(case=label, passed=bool(good), **details)
+        result["checks"].append(row)
+        emit("WINDOWS_CHECK", row)
+        assert good, (label, details)
+
+    def secret():
+        value = "Changed-" + secrets.token_hex(18) + "!aA7"
+        secrets_in_use.append(value)
+        print("::add-mask::" + value, flush=True)
+        return value
+
+    def role(label, privileges):
+        n = "Win" + nonce + label
+        method = "PUT" if n in roles else "POST"
+        status, value = root(method, "/access/roles/" + n if method == "PUT" else "/access/roles",
+                             **({} if method == "PUT" else {"roleid": n}), privs=" ".join(privileges))
+        assert status == 200, (status, value)
+        if n not in roles:
+            roles.append(n)
+        return n
+
+    def account(label, role_name):
+        name_, pass_ = "win" + nonce + label + "@pve", secret()
+        assert root("POST", "/access/users", userid=name_, password=pass_, comment=nonce)[0] == 200
+        identities.append(name_)
+        assert root("PUT", "/access/acl", path=f"/vms/{number}", users=name_, roles=role_name)[0] == 200
+        grants.append((name_, role_name))
+        return (name_, pass_), lab.Client(name_, pass_)
+
+    def ways(identity):
+        report = report_at(lab, identity, 8006)
+        return [w for g in report["guests"] if g["id"] == number for w in g["ways"]]
+
+    try:
+        node = OuterNode("windows-pve", ROOT / "work/pve.qcow2", ROOT / "work/key", 2222, 8006,
+                         memory=10240)
+        node.args[node.args.index("-smp") + 1] = "4"
+        command(["qemu-img", "resize", str(node.disk), "96G"])
+        node.start()
+        print(node.run("set -eu; test \"$(findmnt -n -o SOURCE /)\" = /dev/vda1; "
+                       "test \"$(findmnt -n -o FSTYPE /)\" = ext4; "
+                       "command -v growpart >/dev/null || apt-get -qy install cloud-guest-utils; "
+                       "growpart /dev/vda 1; resize2fs /dev/vda1; df -h /").stdout, flush=True)
+        lab.node = lambda command_, check=True: node.run(command_, check=check).stdout
+        root_token = "windows" + nonce
+        lab.ROOT = lab.token("root@pam", root_token, 0)
+        secrets_in_use.append(lab.ROOT[1])
+        print("::add-mask::" + lab.ROOT[1], flush=True)
+        root = lab.Client(*lab.ROOT)
+        result["pve_version"] = root("GET", "/version")[1]
+        print(node.run("set -eu; ip -br a; test -d /sys/class/net/vmbr0; "
+                       "sysctl -w net.ipv4.ip_forward=1; "
+                       "iptables -t nat -A POSTROUTING -s 10.10.10.0/24 ! -d 10.10.10.0/24 -j MASQUERADE").stdout, flush=True)
+        for filename in ("windows.iso", "setup.iso"):
+            dest = f"/var/lib/vz/template/iso/{nonce}-{filename}"
+            command(["scp", "-i", str(node.key), "-P", "2222", "-o", "StrictHostKeyChecking=no",
+                     "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR",
+                     str(media / filename), "root@127.0.0.1:" + dest], timeout=1200)
+        rows = root("GET", "/cluster/resources", type="vm")[1]
+        check("Windows fixture ID unused", number not in {int(r["vmid"]) for r in rows})
+        nested_kvm = node.run("test -c /dev/kvm", check=False).returncode == 0
+        result["nested_kvm_available"] = nested_kvm
+        task(root, "POST", "/nodes/pve/qemu", vmid=number, name=name, description=nonce,
+             ostype="win10", memory=4096, cores=2, sockets=1,
+             kvm=int(nested_kvm), cpu="host" if nested_kvm else "qemu64", agent=1,
+             sata0="disks:64,format=qcow2", sata1=f"local:iso/{nonce}-setup.iso,media=cdrom",
+             ide2=f"local:iso/{nonce}-windows.iso,media=cdrom", net0="e1000,bridge=vmbr0",
+             boot="order=ide2;sata0")
+        made_vm = True
+        tunnel = subprocess.Popen(["ssh", "-N", "-i", str(node.key), "-p", "2222",
+            "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "LogLevel=ERROR", "-o", "ExitOnForwardFailure=yes",
+            "-L", "127.0.0.1:15986:10.10.10.240:5986", "root@127.0.0.1"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        task(root, "POST", f"/nodes/pve/qemu/{number}/status/start")
+        for _ in range(6):
+            time.sleep(5)
+            root("PUT", f"/nodes/pve/qemu/{number}/sendkey", key="ret")
+        state = wait_windows(root, number, initial)
+        result["windows_boot"] = state
+        identity = powershell(root, number, "@{sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;os=(Get-CimInstance Win32_OperatingSystem).Caption;build=(Get-CimInstance Win32_OperatingSystem).BuildNumber}")
+        check("real Windows Server and SYSTEM", identity["sid"] == "S-1-5-18"
+              and "Windows Server" in identity["os"], observed=identity)
+        marker = secrets.token_hex(32)
+        marker_path = r"C:\Windows\Temp\extended-protected-marker.txt"
+        powershell(root, number, "[IO.File]::WriteAllText('" + marker_path + "','" + marker + "'); 'written'")
+        ability = "VM.GuestAgent.Unrestricted" if lab.NINE else "VM.Monitor"
+        agent_role = role("Agent", ["VM.Audit", ability])
+        agent_id, actor = account("agent", agent_role)
+        actual = powershell(actor, number, "@{sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;marker=[IO.File]::ReadAllText('" + marker_path + "')}")
+        check("restricted account really executes as SYSTEM", actual["sid"] == "S-1-5-18")
+        check("restricted account reads the real protected marker", actual["marker"] == marker)
+        check("Windows agent route reported", any("with the guest agent" in w["how"] for w in ways(agent_id)))
+        info_status, info = root("GET", f"/nodes/pve/qemu/{number}/agent/info")
+        check("Windows agent capabilities observed", info_status == 200, info=info)
+
+        changed = secret()
+        check("agent password update accepted", actor("POST", f"/nodes/pve/qemu/{number}/agent/set-user-password",
+              username="Administrator", password=changed)[0] == 200)
+        probe = win_login(changed, "([Security.Principal.WindowsIdentity]::GetCurrent()).User.Value")
+        check("agent password really authenticates", probe.endswith("-500"), observed_sid=probe)
+        role("Agent", ["VM.Audit"])
+        check("missing Windows agent right really refused", actor("POST", f"/nodes/pve/qemu/{number}/agent/exec",
+              command=POWERSHELL, input_data="whoami\n")[0] == 403)
+        check("missing Windows agent right not reported", not any("with the guest agent" in w["how"] for w in ways(agent_id)))
+        role("Agent", ["VM.Audit", ability])
+        if lab.NINE:
+            check_file_permissions(root, number, account, role, ways, powershell, check, result, marker_path, marker)
+        else:
+            result["file_scope"] = "PVE8 uses VM.Monitor; separate PVE9 file privileges do not exist"
+        cloud_credentials(lab, root, number, account, role, ways, check, result, secret,
+                          marker_path, marker, changed)
+        result["complete"] = True
+    except BaseException as error:
+        result["error"] = str(error)
+        traceback.print_exc()
+        if node and made_vm:
+            try:
+                screenshot(node, number)
+            except Exception as shot_error:
+                result["screenshot_error"] = str(shot_error)
+    finally:
+        if node:
+            try:
+                if made_vm:
+                    status, config = root("GET", f"/nodes/pve/qemu/{number}/config")
+                    assert status == 200 and config.get("name") == name and config.get("description", "").strip() == nonce
+                    status, current = root("GET", f"/nodes/pve/qemu/{number}/status/current")
+                    if status == 200 and current.get("status") == "running":
+                        task(root, "POST", f"/nodes/pve/qemu/{number}/status/stop")
+                    task(root, "DELETE", f"/nodes/pve/qemu/{number}", purge=1)
+                for user_, role_ in reversed(grants):
+                    assert root("PUT", "/access/acl", path=f"/vms/{number}", users=user_, roles=role_, delete=1)[0] == 200
+                for user_ in reversed(identities):
+                    assert root("DELETE", "/access/users/" + user_)[0] == 200
+                for role_ in reversed(roles):
+                    assert not any(a["roleid"] == role_ for a in root("GET", "/access/acl")[1])
+                    assert root("DELETE", "/access/roles/" + role_)[0] == 200
+                result["fixture_cleanup"] = True
+            except Exception as error:
+                result["cleanup_error"] = str(error)
+            if root_token:
+                node.run("pveum user token remove root@pam " + root_token, check=False)
+        if tunnel:
+            tunnel.terminate()
+            try:
+                tunnel.wait(15)
+            except subprocess.TimeoutExpired:
+                tunnel.kill(); tunnel.wait()
+        if node:
+            try:
+                node.stop()
+                result["outer_cleanup"] = True
+            except Exception as error:
+                result["outer_cleanup_error"] = str(error)
+        encoded = json.dumps(result, indent=2)
+        for value in secrets_in_use:
+            encoded = encoded.replace(value, "[redacted]")
+        (ROOT / "work/extended/windows-result.json").write_text(encoded + "\n")
+        emit("WINDOWS_RESULT", json.loads(encoded))
+    assert result["complete"] and result.get("fixture_cleanup") and result.get("outer_cleanup"), "Windows validation incomplete"
+
+
+def check_file_permissions(root, number, account, role, ways, powershell_, check, result, path, marker):
+    # Do not enable a capability that the installed agent did not offer by default.
+    _, info = root("GET", f"/nodes/pve/qemu/{number}/agent/info")
+    info = info.get("result", info)
+    enabled = {r["name"] for r in info.get("supported_commands", info.get("supported-commands", [])) if r.get("enabled")}
+    if not {"guest-file-open", "guest-file-read", "guest-file-close"} <= enabled:
+        result["file_scope"] = "Agent does not enable file read by default; no positive file-read claim signed"
+        return
+    file_role = role("Files", ["VM.Audit", "VM.GuestAgent.FileRead"])
+    who, reader = account("files", file_role)
+    status, response = reader("GET", f"/nodes/pve/qemu/{number}/agent/file-read", file=path)
+    check("Windows file-read right really reads the marker", status == 200
+          and marker in str(response), status=status)
+    check("file-read-only cannot execute SYSTEM commands", reader("POST", f"/nodes/pve/qemu/{number}/agent/exec",
+          command=POWERSHELL, input_data="whoami\n")[0] == 403)
+    check("Windows file-read route reported", any("read any file" in w["how"] for w in ways(who)))
+    role("Files", ["VM.Audit"])
+    check("missing Windows file-read right refused", reader("GET", f"/nodes/pve/qemu/{number}/agent/file-read", file=path)[0] == 403)
+    result["file_scope"] = "Real Windows file read and exec/missing-right negatives passed"
+
+
+def cloud_credentials(lab, root, number, account, role, ways, check, result, secret, marker_path, marker, previous):
+    base = f"/nodes/pve/qemu/{number}"
+    powershell(root, number, "Set-Service cloudbase-init -StartupType Automatic; 'prepared'")
+    task(root, "POST", base + "/status/stop")
+    assert root("PUT", base + "/config", delete="ide2,sata1", boot="order=sata0")[0] == 200
+    rights = ["VM.Audit", "VM.Config.Cloudinit", "VM.PowerMgmt"]
+    cloud_role = role("Cloud", rights)
+    identity, actor = account("cloud", cloud_role)
+    cloud_way = lambda: [w for w in ways(identity) if "cloud-init" in w["how"]]
+    check("missing Windows cloud drive is not silently assumed", not cloud_way())
+    check("no CDROM privilege cannot attach the cloud drive", actor("PUT", base + "/config", ide2="disks:cloudinit")[0] == 403)
+    role("Cloud", [*rights, "VM.Config.CDROM"])
+    check("Windows cloud route keeps Cloudbase condition", any(
+        "Cloudbase-Init" in w.get("only", "") for w in cloud_way()))
+    check("restricted account attaches Windows cloud drive", actor("PUT", base + "/config",
+          ide2="disks:cloudinit", citype="configdrive2")[0] == 200)
+    for attempt in (1, 2):
+        password = secret()
+        check(f"cloud password {attempt} accepted by PVE", actor("PUT", base + "/config",
+              ciuser="Administrator", cipassword=password)[0] == 200)
+        check(f"cloud image {attempt} regeneration accepted", actor("PUT", base + "/cloudinit")[0] == 200)
+        task(actor, "POST", base + "/status/start")
+        end = time.monotonic() + 1800
+        last = None
+        while time.monotonic() < end:
+            try:
+                value = win_login(password, "@{sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;marker=[IO.File]::ReadAllText('" + marker_path + "')} | ConvertTo-Json -Compress")
+                actual = json.loads(value)
+                if actual["sid"].endswith("-500") and actual["marker"] == marker:
+                    break
+            except Exception as error:
+                last = type(error).__name__
+            time.sleep(10)
+        else:
+            raise RuntimeError(f"Cloudbase password {attempt} never authenticated; last={last}")
+        check(f"Cloudbase password {attempt} actually authenticates and reads marker", True)
+        try:
+            win_login(previous, "whoami")
+        except InvalidCredentialsError:
+            refused = True
+        else:
+            refused = False
+        check(f"Cloudbase password {attempt} rejects the previous credential", refused)
+        previous = password
+        task(actor, "POST", base + "/status/stop")
+    result["cloudbase_scope"] = "Initial Windows cloud password and subsequent password change both authenticated; old credentials refused; real protected marker read"
+
+
+if __name__ == "__main__":
+    main()

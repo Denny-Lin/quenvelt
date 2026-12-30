@@ -46,6 +46,13 @@ jobs:
         run: |
           bash lab/image.sh
           bash lab/fill.sh
+      - uses: actions/cache/save@v5
+        if: steps.base.outputs.cache-hit != 'true'
+        with:
+          path: |
+            work/pve.qcow2
+            work/key
+          key: pve-${{ matrix.pve }}-c0a04aee43223369119ce6895990bcb0fdd64f4b81febc9619a7b28842f2aaaa
       - name: Check two-node permissions and cross-node disk refusal
         run: python3 lab/extended_cluster.py
       - if: always()

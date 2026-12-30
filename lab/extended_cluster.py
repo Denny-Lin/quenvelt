@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import secrets
 import shlex
@@ -114,6 +115,7 @@ def main():
 
     try:
         network = prepare_network()
+        command(["sudo", "iptables", "-I", "FORWARD", "1", "-i", "qxbridge", "-o", "qxbridge", "-j", "ACCEPT"])
         for name, ssh_port, api_port, tap, mac in (
             ("pve", 2222, 8006, "qxtap1", "52:54:77:00:00:11"),
             ("pve2", 2223, 8007, "qxtap2", "52:54:77:00:00:12"),
@@ -126,6 +128,16 @@ def main():
         bootstrap(first, "pve", "10.77.0.11", "52:54:77:00:00:11", nonce)
         bootstrap(second, "pve2", "10.77.0.12", "52:54:77:00:00:12", nonce, empty=True)
         first.run("pvecm create ext" + nonce + " --link0 10.77.0.11")
+        end = time.monotonic() + 90
+        while time.monotonic() < end:
+            state = first.run("pvecm status", check=False)
+            if state.returncode == 0 and re.search(r"^Quorate:\s+Yes\s*$", state.stdout, re.M):
+                break
+            time.sleep(2)
+        else:
+            raise RuntimeError("the new first node did not obtain quorum: " + state.stdout + state.stderr)
+        check("private node-to-node link is reachable", second.run(
+            "ping -c 2 -W 2 10.77.0.11", check=False).returncode == 0)
         public = second.run("cat /root/.ssh/id_rsa.pub").stdout.strip()
         first.run("printf '%s\\n' " + shlex.quote(public) + " >> /root/.ssh/authorized_keys")
         host_key = first.run("cat /etc/ssh/ssh_host_ed25519_key.pub").stdout.split()[:2]
@@ -213,6 +225,8 @@ def main():
             except Exception as error:
                 result.setdefault("cleanup_errors", []).append(str(error))
         for name in reversed(network):
+            if name == "qxbridge":
+                command(["sudo", "iptables", "-D", "FORWARD", "-i", "qxbridge", "-o", "qxbridge", "-j", "ACCEPT"], check=False)
             if command(["sudo", "ip", "link", "delete", name], check=False).returncode:
                 result.setdefault("cleanup_errors", []).append("could not remove " + name)
         result["outer_cleanup"] = not result.get("cleanup_errors")

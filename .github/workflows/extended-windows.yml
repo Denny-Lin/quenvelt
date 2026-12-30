@@ -1,0 +1,68 @@
+name: Windows guest validation
+
+on:
+  push:
+    branches: [test/extended-validation]
+    paths: ["lab/windows_assets.py", "lab/windows_setup.ps1", "lab/extended_windows.py", ".github/workflows/extended-windows.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-guest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        pve: ["8", "9"]
+    env:
+      PVE: ${{ matrix.pve }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install host tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy qemu-system-x86 qemu-utils cloud-image-utils xorriso
+          sudo chmod 666 /dev/kvm
+          python3 -m venv work/windows-host
+          work/windows-host/bin/python -m pip install pywinrm
+          python3 -m py_compile lab/windows_assets.py lab/extended_windows.py lab/extended_common.py
+          nproc
+          free -m
+          df -h .
+      - name: Download official evaluation media and prepare one-run setup
+        run: python3 lab/windows_assets.py
+      - uses: actions/cache/restore@v5
+        id: base
+        with:
+          path: |
+            work/pve.qcow2
+            work/key
+          key: pve-${{ matrix.pve }}-c0a04aee43223369119ce6895990bcb0fdd64f4b81febc9619a7b28842f2aaaa
+      - name: Build disposable base when cache is absent
+        if: steps.base.outputs.cache-hit != 'true'
+        run: |
+          bash lab/image.sh
+          bash lab/fill.sh
+      - uses: actions/cache/save@v5
+        if: steps.base.outputs.cache-hit != 'true'
+        with:
+          path: |
+            work/pve.qcow2
+            work/key
+          key: pve-${{ matrix.pve }}-c0a04aee43223369119ce6895990bcb0fdd64f4b81febc9619a7b28842f2aaaa
+      - name: Boot Windows and verify actual credentials
+        run: work/windows-host/bin/python lab/extended_windows.py
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-guest-${{ matrix.pve }}
+          path: |
+            work/extended/**/*.json
+            work/extended/**/*.log
+            work/extended/**/*.ppm
