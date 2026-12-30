@@ -5687,6 +5687,12 @@ def next_restore_protection():
     next_release.restore_protection(globals())
 
 
+def next_managed_cloud_slots():
+    import next_release
+    next_release.managed_cloud_slots(globals())
+    next_release.cloud_seed_cd(globals(), full=True)
+
+
 def next_cloud_seed_cd():
     import next_release
     next_release.cloud_seed_cd(globals())
@@ -5730,6 +5736,7 @@ ISOLATED_CASES = frozenset({
     'next_cloud_seed_cd',
     'next_current_template_config',
     'next_inactive_helper',
+    'next_managed_cloud_slots',
     'next_realm_helper',
     'next_restore_pool_start',
     'next_restore_protection',
@@ -5759,7 +5766,8 @@ def main():
     same("guest 100 is up", agent_up(100), True)
     same("guest 102 is up", agent_up(102), True)
     only, part = sys.argv[1:], os.environ.get("PART")
-    cases = (next_restore_protection, next_realm_helper, next_inactive_helper, next_restore_pool_start,
+    cases = (next_managed_cloud_slots, next_restore_protection, next_realm_helper,
+                 next_inactive_helper, next_restore_pool_start,
                  next_cloud_seed_cd, next_attached_boot_disk, next_current_template_config,
                  missing_realm_accounts, disk_reassignment_paths, fixed_disk_helpers, disk_copy_folder_helper, settings_across_pools, split_template_destinations, creation_starts_a_container, restore_without_a_missing_cd, boot_an_already_attached_cd, complementary_guest_permissions, password_before_group_deletion,
                  withdrawn_change, back_to_a_snapshot, folder_and_memory, folder_with_a_new_guest, copy_opens_all, containers_open_disks, new_guest_opens_a_disk, monitor_keys, passing_on, groups_of_a_provider, permissions_of_the_gone, groups_that_a_token_does_not_see, example, auditor, user_manager, user_manager_seeing, helpdesk, permission_editor, roles_that_can_change, groups_that_change_their_role, groups_on_the_same_path, hotplug_switched_off,

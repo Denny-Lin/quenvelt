@@ -128,6 +128,21 @@ class Fixture:
         if state["status"] != "stopped":
             self.task(self.root, "POST", base + "/status/stop")
 
+    def fill_cd_slots(self, number):
+        config = self.config("qemu", number)
+        assert config.get("name") == self.guests["qemu", number], "fixture name changed"
+        assert config.get("description", "").strip() == self.tag, "fixture nonce changed"
+        params = [part for bus, count in (("ide", 4), ("sata", 6), ("scsi", 31))
+                  for n in range(count) if f"{bus}{n}" not in config
+                  for part in ("--" + bus + str(n), "disks:0.001")]
+        self.e["node"](shlex.join(["qm", "set", str(number), *params]))
+        config = self.config("qemu", number)
+        self.expect("N07: all CD slots hold hard disks",
+                    self.e["quenvelt"].has_cd_slot(config), False)
+        self.expect("N07: protect the full fixture",
+                    self.root("PUT", self.base("qemu", number) + "/config", protection=1)[0], 200)
+        return config
+
     def reserve_image(self, name):
         assert name.startswith(self.tag) and re.fullmatch(r"[a-z0-9-]+\.iso", name)
         status, files = self.root("GET", "/nodes/pve/storage/local/content", content="iso")
@@ -457,13 +472,85 @@ def restore_protection(env):
         f.finish()
 
 
-def cloud_seed_cd(env):
+def managed_cloud_slots(env):
+    """A managed CI drive needs a CD slot or permission to replace a spare attached disk."""
+    for full in (False, True):
+        number = 835860 + int(full)
+        f = Fixture(env, {number})
+        try:
+            base = f.make("qemu", number)
+            marker, expected = f.marker("qemu", number, "managed-slots")
+            if full:
+                f.fill_cd_slots(number)
+            else:
+                f.expect("N07: a free CD slot exists",
+                         env["quenvelt"].has_cd_slot(f.config("qemu", number)), True)
+            rights = {"VM.Audit", "VM.Config.Cloudinit", "VM.Config.CDROM",
+                      "VM.PowerMgmt", "VM.Console"}
+            role = f.role("Cloud", rights)
+            me, actor = f.user("cloudslots", [(f"/vms/{number}", role)])
+            missing = "VM.Config.Disk" if full else "VM.Config.CDROM"
+            for lacks in (True, False):
+                chosen = rights | ({"VM.Config.Disk"} if full else set())
+                f.role("Cloud", chosen - ({missing} if lacks else set()))
+                env["settle"]()
+                label = f"N07 full={full} missing-{missing}={lacks}"
+                report = env["look"](*me)
+                routes = [w for g in report["guests"] if g["id"] == number for w in g["ways"]
+                          if "cloud-init drive" in w["how"]]
+                f.expect(label + ": reported", bool(routes), not lacks)
+                if routes:
+                    f.expect(label + ": extra disk privilege is attributed",
+                             "VM.Config.Disk" in routes[0]["needs"], full)
+                    f.expect(label + ": spare-drive prerequisite is explicit",
+                             "if it can spare a disk drive" in routes[0].get("only", ""), full)
+                status, value = actor("PUT", base + "/config", ide2="disks:cloudinit")
+                f.expect(label + ": attach or replace", status, 403 if lacks else 200)
+            if full:
+                f.expect("N07: replacing the drive does not require clearing protection",
+                         f.config("qemu", number).get("protection"), 1)
+            config = f.config("qemu", number)
+            f.expect("N07: original system remains the first boot device",
+                     config["boot"].split("order=", 1)[1].split(";", 1)[0], "scsi0")
+            f.expect("N07: resulting drive is managed cloud-init",
+                     env["quenvelt"].is_cloud_init(config["ide2"]), True)
+            password = "slot-" + uuid.uuid4().hex
+            secret = env["node"](shlex.join(["openssl", "passwd", "-6", "-salt",
+                                            f.tag[2:10], password])).strip()
+            f.expect("N07: actor configures a new root password",
+                     actor("PUT", base + "/config", ciuser="root", cipassword=secret)[0], 200)
+            f.expect("N07: actor cannot execute with the guest agent",
+                     actor("POST", base + "/agent/exec", command="id")[0], 403)
+            f.task(actor, "POST", base + "/status/start")
+            assert env["agent_up"](number, 300), "managed-drive fixture did not start"
+            for _ in range(30):
+                shadow = env["node"](shlex.join(["qm", "guest", "exec", str(number), "--",
+                                                "grep", "^root:", "/etc/shadow"]), check=False)
+                if secret in shadow:
+                    break
+                time.sleep(3)
+            f.expect("N07: guest applied the actor's root password", secret in shadow, True)
+            done = uuid.uuid4().hex
+            command = (f"printf 'N07_UID='; id -u; cat {marker}; "
+                       f"printf '\\n%s%s\\n' 'N07_DONE_' '{done}'\n")
+            shown = actor.shell(base, [("\n", 3), ("root\n", 3), (password + "\n", 4),
+                                       (command, 90, rf"(?:^|[\r\n])N07_DONE_{done}\r*\n")],
+                                trace=f"N07 full={full}")
+            f.expect("N07: password login opens the original root marker",
+                     bool(re.search(r"(?:^|[\r\n])" + expected + r"\r*\n", shown)), True)
+            f.expect("N07: password login is root",
+                     bool(re.search(r"(?:^|[\r\n])N07_UID=0\r*\n", shown)), True)
+        finally:
+            f.finish()
+
+
+def cloud_seed_cd(env, full=False):
     """An ordinary cidata ISO changes the installed guest without a managed CI drive."""
-    number = 835810
+    number = 835862 if full else 835810
     f = Fixture(env, {number})
     try:
         base = f.make("qemu", number)
-        initial = f.config("qemu", number)
+        initial = f.fill_cd_slots(number) if full else f.config("qemu", number)
         path, marker = "/root/" + f.tag + "-cloud", "cloud-" + uuid.uuid4().hex
         iso = f.reserve_image(f.tag + ".iso")
         with tempfile.TemporaryDirectory() as directory:
@@ -474,7 +561,8 @@ def cloud_seed_cd(env):
             subprocess.run(["cloud-localds", str(folder / iso), str(folder / "user-data"),
                             str(folder / "meta-data")], check=True, timeout=120)
             data = (folder / iso).read_bytes()
-        rights = {"VM.Audit", "VM.Config.CDROM", "VM.PowerMgmt"}
+        rights = {"VM.Audit", "VM.Config.CDROM", "VM.PowerMgmt",
+                  *(["VM.Config.Disk"] if full else [])}
         store_rights = {"Datastore.Audit", "Datastore.AllocateTemplate"}
         guest_role, store_role = f.role("Guest", rights), f.role("Iso", store_rights)
         me, actor = f.user("cloud", [(f"/vms/{number}", guest_role),
@@ -488,15 +576,18 @@ def cloud_seed_cd(env):
             time.sleep(2)
         else:
             raise AssertionError("uploaded seed ISO did not arrive")
-        for missing in ("Datastore.AllocateTemplate", "Datastore.Audit", "VM.Config.CDROM",
-                        "VM.PowerMgmt", None):
+        absent = ["Datastore.AllocateTemplate", "Datastore.Audit", "VM.Config.CDROM",
+                  *(["VM.Config.Disk"] if full else []), "VM.PowerMgmt", None]
+        for missing in absent:
             f.stop("qemu", number)
-            if "ide2" in f.config("qemu", number):
+            if full:
+                assert f.root("PUT", base + "/config", ide2=initial["ide2"])[0] == 200
+            elif "ide2" in f.config("qemu", number):
                 assert f.root("PUT", base + "/config", delete="ide2")[0] == 200
             f.role("Guest", rights - {missing})
             f.role("Iso", store_rights - {missing})
             env["settle"]()
-            label = "N02 missing=" + str(missing)
+            label = ("N07 full data CD missing=" if full else "N02 missing=") + str(missing)
             report = env["look"](*me)
             routes = [w for g in report["guests"] if g["id"] == number for w in g["ways"]
                       if "CD image with cloud-init settings" in w["how"]]
@@ -505,7 +596,7 @@ def cloud_seed_cd(env):
                 f.expect(label + ": upload refused", env["upload"](actor, "local", iso, data), 403)
                 continue
             status, value = actor("PUT", base + "/config", ide2="local:iso/" + iso + ",media=cdrom")
-            if missing in ("Datastore.Audit", "VM.Config.CDROM"):
+            if missing in ("Datastore.Audit", "VM.Config.CDROM", "VM.Config.Disk"):
                 f.expect(label + ": attach refused", status, 403)
                 continue
             f.expect(label + ": attach accepted", status, 200)
