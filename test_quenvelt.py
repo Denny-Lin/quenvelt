@@ -15030,6 +15030,67 @@ class Report(unittest.TestCase):
             self.assertNotIn("read files", text)
 
 
+class RestoreProtection(unittest.TestCase):
+    def test_protection_can_be_cleared_before_restoring_into_a_pool(self):
+        for version, protected, options in itertools.product(
+            ("8.4.21", "9.3.1"), (False, True), (False, True),
+        ):
+            with self.subTest(version=version, protected=protected, options=options):
+                agent = "VM.Monitor" if version.startswith("8") else AGENT_RIGHT
+                roles = {"Old": ["Pool.Audit", "VM.Audit", "VM.Backup", "VM.PowerMgmt",
+                                  *(["VM.Config.Options"] if options else [])],
+                         "New": ["Pool.Audit", "VM.Audit", agent],
+                         "Read": ["Sys.Audit", "Pool.Audit"], "Store": [AUDIT, *SPACE]}
+                acl = [entry("bob@pve", role, path) for role, path in (
+                    ("Old", "/pool/z-old"), ("New", "/pool/a-new"),
+                    ("Read", "/access"), ("Read", "/pool"), ("Store", "/storage"))]
+                fake = Cluster("bob@pve", acl, roles,
+                               pools={"z-old": ["/vms/100"], "a-new": []}, **{
+                    "/version": {"version": version},
+                    "/cluster/resources": [guest(100, status="stopped", pool="z-old")],
+                    "/nodes/one/qemu/100/config": {"agent": 1, "ostype": "win11",
+                        "scsi0": "disks:vm-100-disk-0", "protection": int(protected)},
+                    "/nodes/one/storage": [DISKS, BACKUPS],
+                    "/nodes/one/storage/bk/content?backup": [],
+                })
+                found = fake.examine()["guests"][0]["ways"]
+                self.assertEqual(bool(found), not protected or options, found)
+                if protected and options:
+                    self.assertTrue(found[0]["how"].startswith("remove its protection, "))
+                    self.assertIn("VM.Config.Options", found[0]["needs"])
+                    self.assertIn("a-new", found[0]["how"])
+
+    def test_protection_of_an_existing_restore_destination_can_be_cleared(self):
+        for version, protected, options in itertools.product(
+            ("8.4.21", "9.3.1"), (False, True), (False, True),
+        ):
+            with self.subTest(version=version, protected=protected, options=options):
+                agent = "VM.Monitor" if version.startswith("8") else AGENT_RIGHT
+                fake = Fake({
+                    "/vms/100": ["VM.Audit", "VM.Backup"],
+                    "/vms/101": ["VM.Audit", "VM.Allocate", "VM.PowerMgmt", agent,
+                                 *(["VM.Config.Options"] if options else [])],
+                    "/storage/disks": [AUDIT, *SPACE], "/storage/bk": [AUDIT, *SPACE],
+                }, answers={
+                    "/version": {"version": version},
+                    "/cluster/resources": [guest(100, status="stopped"),
+                                           guest(101, status="stopped")],
+                    "/nodes/one/qemu/100/config": {"agent": 1, "ostype": "win11",
+                                                  "scsi0": "disks:vm-100-disk-0"},
+                    "/nodes/one/qemu/101/config": {"agent": 1, "ostype": "win11",
+                        "scsi0": "disks:vm-101-disk-0", "protection": int(protected)},
+                    "/nodes/one/storage": [DISKS, BACKUPS],
+                    "/nodes/one/storage/bk/content?backup": [],
+                })
+                report = quenvelt.examine(fake, "bob@pve")
+                found = next(g for g in report["guests"] if g["id"] == 100)["ways"]
+                self.assertEqual(bool(found), not protected or options, found)
+                if protected and options:
+                    self.assertIn("protection", found[0]["how"])
+                    self.assertTrue(any("VM.Config.Options" in need and "guest 101" in need
+                                        for need in found[0]["needs"]))
+
+
 class HelperAccounts(unittest.TestCase):
     def test_a_helper_can_join_a_group_before_logging_in_at_its_provider(self):
         for version, state, missing, pam_peer in itertools.product(
