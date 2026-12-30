@@ -39,23 +39,35 @@ def win_login(secret, body):
     return value.std_out.decode("utf-8-sig", "replace").strip()
 
 
-def wait_windows(root, number, secret, *, seconds=5400):
+def wait_windows(root, number, secret, *, seconds=5400, checkpoint=None):
     began = time.monotonic()
     last_log = began - 60
+    last_screen = began - 285
+    screenshots = 0
     last = None
     while time.monotonic() - began < seconds:
         try:
-            state = win_login(secret, "if(Test-Path C:\\extended\\bootstrap-error.txt){throw (Get-Content C:\\extended\\bootstrap-error.txt -Raw)}; if(Test-Path C:\\extended\\ready.json){Get-Content C:\\extended\\ready.json -Raw}")
+            state = win_login(secret, "if(Test-Path C:\\extended\\bootstrap-error.txt){"
+                "@{stage='failed';error=(Get-Content C:\\extended\\bootstrap-error.txt -Raw)}|ConvertTo-Json -Compress"
+                "} elseif(Test-Path C:\\extended\\ready.json){Get-Content C:\\extended\\ready.json -Raw}")
+        except Exception as error:
+            last = type(error).__name__ + ": " + str(error)[:250]
+        else:
             if state:
                 parsed = json.loads(state)
+                if parsed.get("stage") == "failed":
+                    raise RuntimeError("Windows bootstrap failed: " + parsed.get("error", "unknown error"))
                 if parsed.get("stage") == "ready" and root(
                     "POST", f"/nodes/pve/qemu/{number}/agent/ping")[0] == 200:
                     return parsed
-        except Exception as error:
-            last = type(error).__name__ + ": " + str(error)[:250]
         if time.monotonic() - last_log > 60:
             emit("WINDOWS_BOOT_WAIT", dict(seconds=int(time.monotonic()-began), last=last))
             last_log = time.monotonic()
+        interval = 600 if screenshots else 300
+        if checkpoint and screenshots < 8 and time.monotonic() - last_screen > interval:
+            checkpoint(int(time.monotonic()-began))
+            screenshots += 1
+            last_screen = time.monotonic()
         time.sleep(10)
     raise RuntimeError("Windows did not finish its genuine boot/agent/authentication preflight: " + str(last))
 
@@ -82,7 +94,9 @@ ask({'execute':'screendump','arguments':{'filename':'/var/tmp/extended-windows-s
             "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR", "root@127.0.0.1",
             "cat /var/tmp/extended-windows-screen.ppm"]
     value = subprocess.run(args, capture_output=True, timeout=30, check=True)
-    (ROOT / "work/extended/windows-screen.ppm").write_bytes(value.stdout)
+    path = ROOT / "work/extended/windows-screen.ppm"
+    path.write_bytes(value.stdout)
+    return path
 
 
 def main():
@@ -184,7 +198,30 @@ def main():
         for _ in range(6):
             time.sleep(5)
             root("PUT", f"/nodes/pve/qemu/{number}/sendkey", key="ret")
-        state = wait_windows(root, number, initial)
+        def boot_screen(elapsed):
+            try:
+                path = screenshot(node, number)
+                observed = command(["tesseract", str(path), "stdout", "--psm", "6"],
+                                   timeout=90, check=False).stdout[:5000]
+                for value in secrets_in_use:
+                    observed = observed.replace(value, "[redacted]")
+                emit("WINDOWS_SCREEN", dict(seconds=elapsed, text=observed))
+                metadata = ROOT / "work/extended/windows-checkpoint.json"
+                metadata.write_text(json.dumps(dict(seconds=elapsed, text=observed,
+                    source_sha256=result["source_sha256"], pve_version=result["pve_version"],
+                    nested_kvm=result["nested_kvm_available"], phase="boot; no acceptance claim"), indent=2) + "\n")
+                uploaded = command([os.environ.get("WINDOWS_CHECKPOINT_NODE", "node"), "lab/windows-action/upload.mjs",
+                    f"windows-{os.environ['PVE']}-boot-{elapsed}", str(path), str(metadata)],
+                    timeout=180, check=False)
+                for line in uploaded.stdout.splitlines():
+                    if line.startswith("WINDOWS_CHECKPOINT_ARTIFACT "):
+                        print(line, flush=True)
+                if uploaded.returncode:
+                    emit("WINDOWS_CHECKPOINT_UNAVAILABLE", dict(exitcode=uploaded.returncode))
+            except Exception as error:
+                emit("WINDOWS_SCREEN", dict(seconds=elapsed, unavailable=type(error).__name__))
+
+        state = wait_windows(root, number, initial, checkpoint=boot_screen)
         result["windows_boot"] = state
         identity = powershell(root, number, "@{sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;os=(Get-CimInstance Win32_OperatingSystem).Caption;build=(Get-CimInstance Win32_OperatingSystem).BuildNumber}")
         check("real Windows Server and SYSTEM", identity["sid"] == "S-1-5-18"
