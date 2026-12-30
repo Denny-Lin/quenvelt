@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Copyright (C) 2026 Hungyu Lin
 # SPDX-License-Identifier: GPL-3.0-or-later
+# Project: https://github.com/Denny-Lin/quenvelt
 """Show how far one Proxmox VE account or API token can reach.
 
 It logs in with the account you give it, reads the permissions and answers three
