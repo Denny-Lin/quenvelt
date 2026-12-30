@@ -270,8 +270,43 @@ def token(owner, name, privsep, *rights):
 
 
 def admin_now(client):
+    """Only the root privilege; deeper-path proofs use full_admin_now as well."""
     status, answer = client("GET", "/access/permissions", path="/")
     return status == 200 and "Permissions.Modify" in (answer or {}).get("/", {})
+
+
+def full_admin_now(client):
+    """Read every ACL path, including ones hidden by a NoAccess in permissions."""
+    status, permissions = client("GET", "/access/permissions")
+    if status != 200 or "Sys.Audit" not in (permissions or {}).get("/access", {}):
+        return False
+    status, acl = client("GET", "/access/acl")
+    if status != 200:
+        return False
+    paths = {"/", "/access", "/nodes", "/pool", "/sdn", "/storage", "/mapping", "/vms"}
+    paths.update(a["path"] for a in acl)
+    for path in paths:
+        if path not in permissions:
+            status, answer = client("GET", "/access/permissions", path=path)
+            if status != 200:
+                return False
+            permissions[path] = (answer or {}).get(path, {})
+    return all("Permissions.Modify" in permissions[path] for path in paths)
+
+
+def prove_new_administrator(client, label):
+    """Perform the reported fresh-account route and remove only its nonce user."""
+    from next_release import Fixture
+    fixture = Fixture(globals(), ())
+    name, secret = fixture.tag + "proof@pve", os.urandom(16).hex()
+    try:
+        status, _ = client("POST", "/access/users", userid=name, password=secret, groups="admins")
+        if status == 200:
+            fixture.users.append(name)
+        fixture.expect(label + ": creates the owned administrator", status, 200)
+        fixture.expect(label + ": all named ACL paths", full_admin_now(Client(name, secret)), True)
+    finally:
+        fixture.finish()
 
 
 def agent_up(number, seconds=900):
@@ -362,7 +397,8 @@ def user_manager_seeing():
     user("chief", ("/", "Administrator"))
     me = user("usermgr2", ("/access", "PVEUserAdmin"), ("/access", "PVEAuditor"))
     r, c = look(*me), Client(*me)
-    same("user manager 2: ways", full(r)[0], JOIN.format(me[0]))
+    same("user manager 2: ways", full(r)[0], CREATE)
+    prove_new_administrator(c, "user manager 2")
     same("user manager 2: password of chief", "set a new password for chief@pve, who can do everything" in full(r), True)
     status, _ = c("PUT", "/access/password", userid="chief@pve", password="taken-over", confirmation_password=me[1])
     same("user manager 2: sets the password", status, 200)
@@ -376,7 +412,8 @@ def user_manager_seeing():
 
     t = token(me[0], "sep0", 0)
     r, c = look(*t), Client(*t)
-    same("token, full: ways", full(r), [JOIN.format(me[0])])
+    same("token, full: ways", full(r), [CREATE])
+    prove_new_administrator(c, "token, full")
     same("token, full: no password", c("PUT", "/access/password", userid="chief@pve", password="by-a-token")[0] != 200, True)
     same("token, full: joins", c("PUT", f"/access/users/{me[0]}", groups="admins", append=1)[0], 200)
     same("token, full: is admin now", admin_now(c), True)
@@ -1820,7 +1857,7 @@ def roles_that_can_change():
         r, c = look(*me), Client(*me)
         first = "put every right into the role RoleKeeper"
         if NINE:
-            join = "add keeper4@pve to the group "
+            join = "create a new user in the group "
             same(f"roles: on /access, {spread}: claimed", {f'{first} and the role Small and {join}"small"',
                                                            f'{first} and {join}"admins", which can do everything'} <= set(full(r)), True)
         else:
@@ -1829,6 +1866,7 @@ def roles_that_can_change():
         same(f"roles: on /access, {spread}: its own role", c("PUT", "/access/roles/RoleKeeper", append=1, privs="Permissions.Modify")[0], 200)
         same(f"roles: on /access, {spread}: every right there",
              c("PUT", "/access/acl", path="/access", users=me[0], roles="Administrator", propagate=1)[0], 200)
+        prove_new_administrator(c, f"roles: on /access, {spread}")
         if spread:
             same("roles: on /access: joins", c("PUT", "/access/users/keeper4@pve", groups="small", append=1)[0], 200)
             same("roles: on /access: not yet", admin_now(c), False)
@@ -1856,11 +1894,12 @@ def groups_that_change_their_role():
     user("toolman", groups="tools")
     me = user("helper", groups="helpers")
     r, c = look(*me), Client(*me)
-    same("tools: joins", [w["needs"] for w in r["full_control"] if w["how"] == f'add helper@pve to the group "tools"{put}'],
+    same("tools: joins", [w["needs"] for w in r["full_control"] if w["how"] == f'move helper@pve from its groups to the group "tools"{put}'],
          [["User.Modify on /access/groups/tools", "User.Modify on /access/groups/helpers"]])
     same("tools: may not change the role yet", c("PUT", "/access/roles/TerraformProv", append=1, privs="Permissions.Modify")[0], 403)
-    same("tools: really joins", c("PUT", "/access/users/helper@pve", groups="tools", append=1)[0], 200)
+    same("tools: really moves", c("PUT", "/access/users/helper@pve", groups="tools", append=0)[0], 200)
     grows("tools: joins", c, "TerraformProv", me[0])
+    same("tools: all named ACL paths", full_admin_now(c), True)
     node("pveum user delete helper@pve")
 
     # The same with an entry of its own on /access. This beats what the group has there, so it takes a new user.
@@ -1912,11 +1951,18 @@ def groups_on_the_same_path():
     allowed = [(f"/access/groups/{name}", "MixUsers") for name in ("mixtools", "mixtop", "mixwatch")]
     me = user("mixer", *allowed, groups="mixwatch")
     r, c = look(*me), Client(*me)
-    same("mixed: claimed", full(r), [f'add mixer@pve to the group "mixtools"{put}MixSmall', f'move mixer@pve from its groups to the group "mixtop"{put}MixTop'])
+    same("mixed: claimed", full(r), ['add mixer@pve to the group "mixtools" and put every right into the roles MixEdit and MixSmall and MixUsers and MixWatch, which gives it every right'])
     change = {"append": 1, "privs": "Permissions.Modify"}
     same("mixed: may not change the role yet", c("PUT", "/access/roles/MixSmall", **change)[0], 403)
     same("mixed: joins", c("PUT", "/access/users/mixer@pve", groups="mixtools", append=1)[0], 200)
+    status, all_roles = Client(*ROOT)("GET", "/access/roles")
+    assert status == 200
+    every = next(r["privs"] for r in all_roles if r["roleid"] == "Administrator")
+    for name in ("MixEdit", "MixSmall", "MixUsers", "MixWatch"):
+        same("mixed: edit the named role " + name,
+             c("PUT", "/access/roles/" + name, privs=every)[0], 200)
     grows("mixed: joins", c, "MixSmall", me[0])
+    same("mixed: all named ACL paths", full_admin_now(c), True)
 
     again()
     me = user("mixer2", *allowed, groups="mixwatch")
@@ -1936,8 +1982,13 @@ def groups_on_the_same_path():
     made = Client("mixed4@pve", "mixed4-password")
     same("mixed: NoAccess keeps it out", made("PUT", "/access/roles/MixSmall", **change)[0], 403)
     node("pveum acl delete /access --groups mixtools --roles NoAccess")
-    same("mixed: claimed without NoAccess", f'create a new user in the group "mixtools"{put}MixSmall' in full(look(*me)), True)
+    same("mixed: claimed without NoAccess", any('create a new user in the group "mixtools"' in how
+         and "MixEdit" in how and "MixSmall" in how for how in full(look(*me))), True)
+    for name in ("MixEdit", "MixSmall"):
+        same("mixed: new user edits the named role " + name,
+             made("PUT", "/access/roles/" + name, privs=every)[0], 200)
     grows("mixed: new user", made, "MixSmall", "mixed4@pve")
+    same("mixed: new user all named ACL paths", full_admin_now(made), True)
 
     # A token with an entry of its own, which counts only if the token is a limited one
     again()
