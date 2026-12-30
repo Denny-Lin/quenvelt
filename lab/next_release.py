@@ -907,3 +907,125 @@ def realm_helper(env):
                      f.exec(client, number, "id -u").strip(), "0")
     finally:
         f.finish()
+
+
+def provider_after_groups(env):
+    """Choose password-capable login after a helper obtains password-management privileges."""
+    from ldap_fixture import provider
+
+    number = 835870
+    f = Fixture(env, {number})
+    try:
+        base = f.make("qemu", number)
+        path, expected = f.marker("qemu", number, "password-provider")
+        f.task(f.root, "POST", base + "/status/start")
+        weak, strong, target_group = f.group("weak"), f.group("strong"), f.group("target")
+        realm, helper = f.tag + "realm", "helper@" + f.tag + "realm"
+        status, value = f.root("POST", "/access/domains", realm=realm, type="openid",
+                               issuer_url="http://127.0.0.1:3899", client_id="theirs", autocreate=0)
+        assert status == 200, (status, value)
+        f.realms.append(realm)
+        status, value = f.root("POST", "/access/users", userid=helper, groups=weak)
+        assert status == 200, (status, value)
+        f.users.append(helper)
+        edit = f.role("Edit", {"User.Modify"})
+        see = f.role("See", {"Sys.Audit", "VM.Audit"})
+        realm_role = f.role("Realm", {"Realm.Allocate", "Sys.Audit"})
+        edit_target = f.role("TargetEdit", {"User.Modify", "Sys.Audit"})
+        password_realm = f.role("PasswordRealm", {"Realm.AllocateUser", "Sys.Audit"})
+        ability = "VM.GuestAgent.Unrestricted" if env["NINE"] else "VM.Monitor"
+        agent = f.role("Agent", {"VM.Audit", ability})
+        for path_name, role in (("/access/groups/" + target_group, edit_target),
+                                ("/access/realm/pve", password_realm)):
+            status, value = f.root("PUT", "/access/acl", path=path_name, groups=strong,
+                                   roles=role, propagate=1)
+            assert status == 200, (status, value)
+            f.group_grants.append((path_name, strong, role))
+        target, _ = f.user("victor", [(f"/vms/{number}", agent)])
+        assert f.root("PUT", "/access/users/" + target[0], groups=target_group)[0] == 200
+        me, actor = f.user("editor", [("/access", see), (f"/vms/{number}", see),
+                                      ("/access/groups/" + weak, edit),
+                                      ("/access/groups/" + strong, edit),
+                                      ("/access/realm", realm_role)])
+        confirm = env["node"]("python3 -c \"import pathlib; print(int('confirmation-password' in "
+                              "pathlib.Path('/usr/share/perl5/PVE/API2/AccessControl.pm')"
+                              ".read_text()))\"").strip() == "1"
+        if env["NINE"]:
+            f.expect("N08: current password API needs confirmation", confirm, True)
+        ldap_password = "ldap-" + uuid.uuid4().hex
+        with provider(f.tag, ldap_password) as (directory, lifetime):
+            env["node"]("python3 -c \"import socket; "
+                        "socket.create_connection(('10.0.2.2',3902),5).close()\"")
+            for missing in (None, "target", "realm_user", "realm"):
+                f.role("TargetEdit", {"Sys.Audit"} |
+                       ({"User.Modify"} if missing != "target" else set()))
+                f.role("PasswordRealm", {"Sys.Audit"} |
+                       ({"Realm.AllocateUser"} if missing != "realm_user" else set()))
+                f.role("Realm", {"Sys.Audit"} |
+                       ({"Realm.Allocate"} if missing != "realm" else set()))
+                assert f.root("PUT", "/access/users/" + helper, groups=weak)[0] == 200
+                status, current = f.root("GET", "/access/domains/" + realm)
+                assert status == 200, (status, current)
+                if current["type"] != "openid":
+                    assert f.root("DELETE", "/access/domains/" + realm)[0] == 200
+                    assert f.root("POST", "/access/domains", realm=realm, type="openid",
+                                  issuer_url="http://127.0.0.1:3899", client_id="theirs",
+                                  autocreate=0)[0] == 200
+                else:
+                    assert f.root("PUT", "/access/domains/" + realm,
+                                  issuer_url="http://127.0.0.1:3899", client_id="theirs")[0] == 200
+                env["settle"]()
+                label = "N08 missing=" + str(missing)
+                report = env["look"](*me)
+                routes = [w for g in report["guests"] if g["id"] == number for w in g["ways"]]
+                wanted = missing != "target" and (not env["NINE"] or missing is None)
+                f.expect(label + ": reported capability", bool(routes), wanted)
+                if env["NINE"] and wanted:
+                    f.expect(label + ": chooses a password-capable provider",
+                             any("LDAP server" in w["how"] and helper in w["how"]
+                                 and target[0] in w["how"] for w in routes), True)
+                f.expect(label + ": actor cannot use the guest agent",
+                         actor("POST", base + "/agent/exec", command="id")[0], 403)
+                f.expect(label + ": actor prepares management helper",
+                         actor("PUT", "/access/users/" + helper, groups=weak + "," + strong)[0],
+                         200)
+                status, value = actor("PUT", "/access/domains/" + realm, **env["OWN_PROVIDER"])
+                f.expect(label + ": actor configures its OpenID provider",
+                         status, 403 if missing == "realm" else 200)
+                if missing == "realm":
+                    continue
+                if missing is None and confirm:
+                    oid = env["by_provider"](realm, "helper")
+                    assert isinstance(oid, env["Client"]), oid
+                    f.expect(label + ": OpenID logs in as this helper", oid.user, helper)
+                    result, data = oid("PUT", "/access/password", userid=target[0],
+                                       password="openid-" + uuid.uuid4().hex,
+                                       **{"confirmation-password": ldap_password})
+                    print(f"    {label}: OpenID password confirmation returned {result}",
+                          flush=True)
+                    f.expect(label + ": OpenID has no password for confirmation",
+                             result in (401, 403, 500), True)
+                f.expect(label + ": actor deletes its owned realm",
+                         actor("DELETE", "/access/domains/" + realm)[0], 200)
+                f.expect(label + ": actor recreates it with its LDAP directory",
+                         actor("POST", "/access/domains", realm=realm, type="ldap",
+                               **directory)[0], 200)
+                client = env["Client"](helper, ldap_password)
+                f.expect(label + ": LDAP keeps the prepared principal", client.user, helper)
+                new_password = "target-" + uuid.uuid4().hex
+                params = {"confirmation-password": ldap_password} if confirm else {}
+                status, value = client("PUT", "/access/password", userid=target[0],
+                                       password=new_password, **params)
+                f.expect(label + ": changes target password",
+                         status, 403 if missing in ("target", "realm_user") else 200)
+                if missing in ("target", "realm_user"):
+                    continue
+                victim = env["Client"](target[0], new_password)
+                f.expect(label + ": password login reads original guest marker",
+                         f.exec(victim, number, "cat " + path).strip(), expected)
+                f.expect(label + ": password login runs as root",
+                         f.exec(victim, number, "id -u").strip(), "0")
+        f.expect("N08: private LDAP process and listener cleaned",
+                 lifetime, {"stopped": True, "closed": True})
+    finally:
+        f.finish()

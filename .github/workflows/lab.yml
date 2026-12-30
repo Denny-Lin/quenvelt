@@ -16,7 +16,7 @@ jobs:
         pve: ["9", "8"]
         # After "Only " in the message of a commit come the names of the cases to try.
         part: ${{ fromJSON(startsWith(github.event.head_commit.message, 'Only ') && '["1/1"]' || '["1/6", "2/6", "3/6", "4/6", "5/6", "6/6"]') }}
-        scope: ${{ fromJSON(github.event.head_commit.message == 'Only next_managed_cloud_slots' && '["next_managed_cloud_slots"]' || github.event.head_commit.message == 'Only next_restore_protection' && '["next_restore_protection"]' || github.event.head_commit.message == 'Only next_realm_helper' && '["next_realm_helper"]' || github.event.head_commit.message == 'Only next_cloud_seed_cd' && '["next_cloud_seed_cd"]' || github.event.head_commit.message == 'Only next_inactive_helper' && '["next_inactive_helper"]' || github.ref == 'refs/heads/test/next-release' && startsWith(github.event.head_commit.message, 'Only next_') && '["next_managed_cloud_slots", "next_restore_protection", "next_restore_pool_start", "next_cloud_seed_cd", "next_attached_boot_disk", "next_current_template_config", "next_inactive_helper", "next_realm_helper"]' || '["all"]') }}
+        scope: ${{ fromJSON(github.event.head_commit.message == 'Only next_provider_after_groups' && '["next_provider_after_groups"]' || github.event.head_commit.message == 'Only next_managed_cloud_slots' && '["next_managed_cloud_slots"]' || github.event.head_commit.message == 'Only next_restore_protection' && '["next_restore_protection"]' || github.event.head_commit.message == 'Only next_realm_helper' && '["next_realm_helper"]' || github.event.head_commit.message == 'Only next_cloud_seed_cd' && '["next_cloud_seed_cd"]' || github.event.head_commit.message == 'Only next_inactive_helper' && '["next_inactive_helper"]' || github.ref == 'refs/heads/test/next-release' && startsWith(github.event.head_commit.message, 'Only next_') && '["next_provider_after_groups", "next_managed_cloud_slots", "next_restore_protection", "next_restore_pool_start", "next_cloud_seed_cd", "next_attached_boot_disk", "next_current_template_config", "next_inactive_helper", "next_realm_helper"]' || '["all"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     # A wrong answer only shows in the log and sends no mail. "WRONG" marks each of them there.
@@ -34,6 +34,10 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -qy qemu-system-x86 qemu-utils cloud-image-utils
+          if [ "$SCOPE" = next_provider_after_groups ] || [ "$SCOPE" = all ]; then
+            echo 'slapd slapd/no_configuration boolean true' | sudo debconf-set-selections
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -qy slapd ldap-utils
+          fi
           sudo chmod 666 /dev/kvm
           nproc; free -g; df -h .
       - uses: actions/cache/restore@v5

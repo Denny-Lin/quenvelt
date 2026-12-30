@@ -5724,6 +5724,17 @@ def next_realm_helper():
     realm_gap_cases_with_provider(sys.modules[__name__], cases=verify)
 
 
+def next_provider_after_groups():
+    import next_release
+    from lab.gap_realms import realm_gap_cases_with_provider
+
+    def verify(_lab, *, provider_ready):
+        assert provider_ready
+        next_release.provider_after_groups(globals())
+
+    realm_gap_cases_with_provider(sys.modules[__name__], cases=verify)
+
+
 ISOLATED_CASES = frozenset({
     'boot_an_already_attached_cd',
     'complementary_guest_permissions',
@@ -5737,6 +5748,7 @@ ISOLATED_CASES = frozenset({
     'next_current_template_config',
     'next_inactive_helper',
     'next_managed_cloud_slots',
+    'next_provider_after_groups',
     'next_realm_helper',
     'next_restore_pool_start',
     'next_restore_protection',
@@ -5766,7 +5778,8 @@ def main():
     same("guest 100 is up", agent_up(100), True)
     same("guest 102 is up", agent_up(102), True)
     only, part = sys.argv[1:], os.environ.get("PART")
-    cases = (next_managed_cloud_slots, next_restore_protection, next_realm_helper,
+    cases = (next_provider_after_groups, next_managed_cloud_slots,
+                 next_restore_protection, next_realm_helper,
                  next_inactive_helper, next_restore_pool_start,
                  next_cloud_seed_cd, next_attached_boot_disk, next_current_template_config,
                  missing_realm_accounts, disk_reassignment_paths, fixed_disk_helpers, disk_copy_folder_helper, settings_across_pools, split_template_destinations, creation_starts_a_container, restore_without_a_missing_cd, boot_an_already_attached_cd, complementary_guest_permissions, password_before_group_deletion,
