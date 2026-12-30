@@ -141,13 +141,27 @@ def runtime_observation(root, number, result, secrets_in_use, phase):
 $service=Get-CimInstance Win32_Service -Filter "Name='cloudbase-init'"
 $logs=@{}
 foreach($p in @('C:\extended\cloudbase.log','C:\extended\bootstrap-error.txt',
-               'C:\Program Files\Cloudbase Solutions\Cloudbase-Init\conf\cloudbase-init.conf')) {
+               'C:\Program Files\Cloudbase Solutions\Cloudbase-Init\conf\cloudbase-init.conf',
+               'C:\Program Files\Cloudbase Solutions\Cloudbase-Init\conf\cloudbase-init-unattend.conf',
+               'C:\Program Files\Cloudbase Solutions\Cloudbase-Init\log\cloudbase-init.log')) {
     if(Test-Path -LiteralPath $p) { $logs[$p]=(Get-Content -LiteralPath $p -Tail 100 | Out-String) }
 }
 $events=@(Get-WinEvent -FilterHashtable @{LogName='System';ProviderName='Service Control Manager'} -MaxEvents 40 -ErrorAction SilentlyContinue |
     Where-Object {$_.Message -match 'cloudbase'} | Select-Object -First 8 TimeCreated,Id,Message)
+$volumes=@(Get-CimInstance Win32_LogicalDisk | Select-Object DeviceID,VolumeName,DriveType)
+$metadata=@(foreach($disk in $volumes) {
+    if($disk.DriveType -eq 5 -and $disk.VolumeName -eq 'config-2') {
+        $path=$disk.DeviceID+'\openstack\latest\meta_data.json'
+        if(Test-Path -LiteralPath $path) {
+            $m=Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+            @{drive=$disk.DeviceID;uuid=$m.uuid;has_admin_pass=[bool]$m.admin_pass}
+        }
+    }
+})
 @{service=($service | Select-Object Name,State,StartMode,StartName,PathName,ExitCode,ProcessId);
-  volumes=@(Get-CimInstance Win32_LogicalDisk | Select-Object DeviceID,VolumeName,DriveType);
+  volumes=$volumes;metadata_summary=$metadata;
+  sysprep=(Get-ItemProperty 'HKLM:\SYSTEM\Setup\Status\SysprepStatus' -ErrorAction SilentlyContinue |
+    Select-Object GeneralizationState,CleanupState);
   events=$events;logs=$logs}
 """
     try:
@@ -164,19 +178,12 @@ $events=@(Get-WinEvent -FilterHashtable @{LogName='System';ProviderName='Service
     return entry
 
 
-def graceful_shutdown(root, number):
-    """Let Windows flush its configuration before changing the attached media."""
-    powershell(root, number,
-        "& ($env:SystemRoot+'\\System32\\shutdown.exe') /s /t 30 /d p:0:0; "
-        "if($LASTEXITCODE -ne 0){throw 'Windows shutdown was rejected'}; 'scheduled'")
-    end = time.monotonic() + 600
-    while time.monotonic() < end:
-        status, state = root("GET", f"/nodes/pve/qemu/{number}/status/current")
-        assert status == 200, (status, state)
-        if state.get("status") == "stopped":
-            return
-        time.sleep(5)
-    raise RuntimeError("Windows did not complete its normal shutdown")
+def graceful_shutdown(client, number):
+    """Observe the PVE shutdown task without requiring a reply from a dying agent."""
+    base = f"/nodes/pve/qemu/{number}"
+    task(client, "POST", base + "/status/shutdown", seconds=660, timeout=600, forceStop=0)
+    status, state = client("GET", base + "/status/current")
+    assert status == 200 and state.get("status") == "stopped", (status, state)
 
 
 def main():
@@ -433,6 +440,7 @@ def cloud_credentials(lab, root, number, account, role, ways, check, result, sec
     check("Cloudbase fixture service is automatic", prepared["StartMode"] == "Auto", observed=prepared)
     runtime_observation(root, number, result, secrets_in_use, "before normal shutdown")
     graceful_shutdown(root, number)
+    check("Cloudbase fixture normal shutdown completed", True)
     assert root("PUT", base + "/config", delete="ide2,sata1", boot="order=sata0")[0] == 200
     rights = ["VM.Audit", "VM.Config.Cloudinit", "VM.PowerMgmt"]
     cloud_role = role("Cloud", rights)
@@ -484,7 +492,8 @@ def cloud_credentials(lab, root, number, account, role, ways, check, result, sec
             refused = False
         check(f"Cloudbase password {attempt} rejects the previous credential", refused)
         previous = password
-        graceful_shutdown(root, number)
+        graceful_shutdown(actor, number)
+        check(f"cloud password {attempt} normal shutdown completed", True)
     result["cloudbase_scope"] = "Initial Windows cloud password and subsequent password change both authenticated; old credentials refused; real protected marker read"
 
 
