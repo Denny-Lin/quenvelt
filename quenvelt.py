@@ -7560,6 +7560,10 @@ class Guests:
                     guest["uid"] = uid_of(config)
                     # The list can still say what was right some seconds ago.
                     guest["template"] = is_on(config.get("template"))
+                    if config.get("lock"):
+                        guest["lock"] = config["lock"]
+                    else:
+                        guest.pop("lock", None)
                     guest.setdefault("name", config.get("name") or config.get("hostname"))
                 except (Refused, NoAnswer) as error:
                     doubt(guest, f"{UNSEEN}: {error}")

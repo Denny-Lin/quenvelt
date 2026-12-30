@@ -5725,6 +5725,11 @@ def next_current_guest_state():
     next_release.current_guest_state(globals())
 
 
+def next_current_guest_lock():
+    import next_release
+    next_release.current_guest_lock(globals())
+
+
 def next_inactive_helper():
     import next_release
     next_release.inactive_helper(globals())
@@ -5764,6 +5769,7 @@ ISOLATED_CASES = frozenset({
     'next_cloud_seed_cd',
     'next_current_template_config',
     'next_current_guest_state',
+    'next_current_guest_lock',
     'next_inactive_helper',
     'next_managed_cloud_slots',
     'next_provider_after_groups',
@@ -5796,7 +5802,7 @@ def main():
     same("guest 100 is up", agent_up(100), True)
     same("guest 102 is up", agent_up(102), True)
     only, part = sys.argv[1:], os.environ.get("PART")
-    cases = (next_current_guest_state, next_provider_after_groups, next_managed_cloud_slots,
+    cases = (next_current_guest_lock, next_current_guest_state, next_provider_after_groups, next_managed_cloud_slots,
                  next_restore_protection, next_realm_helper,
                  next_inactive_helper, next_restore_pool_start,
                  next_cloud_seed_cd, next_attached_boot_disk, next_current_template_config,

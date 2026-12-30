@@ -847,6 +847,125 @@ def current_guest_state(env):
         f.finish()
 
 
+def current_guest_lock(env):
+    """Use the real current lock while changing only the owned guest's cluster-cache entry."""
+    for kind, number in (("qemu", 835890), ("lxc", 835891)):
+        f = Fixture(env, {number})
+
+        def unlock_owned():
+            if (kind, number) not in f.guests:
+                return
+            config = f.config(kind, number)
+            assert config.get("name", config.get("hostname")) == f.guests[kind, number]
+            assert config.get("description", "").strip() == f.tag
+            if config.get("lock"):
+                env["node"](shlex.join(["qm" if kind == "qemu" else "pct", "unlock", str(number)]))
+
+        try:
+            base = f.make(kind, number)
+            marker, expected = f.marker(kind, number, "current-lock")
+            change = {"ide2": "disks:cloudinit"} if kind == "qemu" else {"cmode": "tty"}
+            f.expect("N10: prepare owned " + kind, f.root("PUT", base + "/config", **change)[0], 200)
+            rights = {"VM.Audit", "VM.PowerMgmt", "VM.Console"}
+            rights |= {"VM.Config.Cloudinit", "VM.Config.CDROM"} if kind == "qemu" \
+                else {"VM.Config.Options"}
+            role = f.role("Lock", rights)
+            me, actor = f.user("lock", [(f"/vms/{number}", role)])
+
+            def examine(cached, locked):
+                api = env["quenvelt"].Api(env["HOST"], env["PORT"], True)
+                api.login(*me, None)
+                get, altered, reads = api.get, [], []
+
+                def stale(*where, **params):
+                    result = get(*where, **params)
+                    if where == (base + "/config",):
+                        reads.append(params)
+                    if where == ("/cluster/resources",):
+                        result = [dict(g) for g in result]
+                        for guest in result:
+                            if guest.get("vmid") == number and guest.get("type") == kind:
+                                guest.pop("lock", None)
+                                if cached:
+                                    guest["lock"] = cached
+                                altered.append(number)
+                    return result
+
+                api.get = stale
+                report = env["quenvelt"].examine(api, me[0])
+                print(env["quenvelt"].show(report), flush=True)
+                guest = next(g for g in report["guests"] if g["id"] == number)
+                words = "cloud-init" if kind == "qemu" else "switch its console"
+                routes = [step for step in guest["ways"] if words in step["how"]]
+                label = "N10 " + kind + (" locked" if locked else " unlocked")
+                f.expect(label + ": inject only the owned cache entry", altered, [number])
+                f.expect(label + ": reads current settings", any(p.get("current") == 1 for p in reads), True)
+                f.expect(label + ": retains the configuration route", bool(routes), True)
+                f.expect(label + ": correct lock prerequisite",
+                         all("once it is not locked any more (backup)" in s.get("only", "")
+                             for s in routes), locked)
+
+            password = "lock-" + uuid.uuid4().hex
+            secret = env["node"](shlex.join(["openssl", "passwd", "-6", "-salt",
+                                            f.tag[2:10], password])).strip()
+            action = {"ciuser": "root", "cipassword": secret} if kind == "qemu" else {"cmode": "shell"}
+            env["node"](shlex.join(["qm" if kind == "qemu" else "pct", "set", str(number),
+                                    "--lock", "backup"]))
+            f.expect("N10: current config really has a backup lock",
+                     f.config(kind, number).get("lock"), "backup")
+            examine(None, True)
+            status, value = actor("PUT", base + "/config", **action)
+            f.expect("N10: real configuration change is refused by the lock",
+                     status >= 400 and "locked" in str(value).lower(), True)
+            unlock_owned()
+            f.expect("N10: current config no longer has a lock",
+                     bool(f.config(kind, number).get("lock")), False)
+            examine("backup", False)
+            missing = "VM.Config.Cloudinit" if kind == "qemu" else "VM.Config.Options"
+            f.role("Lock", rights - {missing})
+            env["settle"]()
+            denied = env["look"](*me)
+            words = "cloud-init" if kind == "qemu" else "switch its console"
+            f.expect("N10: missing privilege removes the configuration route",
+                     any(words in w["how"] for g in denied["guests"] if g["id"] == number
+                         for w in g["ways"]), False)
+            f.expect("N10: missing option privilege is still refused",
+                     actor("PUT", base + "/config", **action)[0], 403)
+            f.role("Lock", rights)
+            env["settle"]()
+            f.expect("N10: actor changes settings after unlock",
+                     actor("PUT", base + "/config", **action)[0], 200)
+            f.task(actor, "POST", base + "/status/start")
+            if kind == "qemu":
+                assert env["agent_up"](number, 300), "lock fixture did not boot"
+                for _ in range(30):
+                    shadow = env["node"](shlex.join(["qm", "guest", "exec", str(number), "--",
+                                                    "grep", "^root:", "/etc/shadow"]), check=False)
+                    if secret in shadow:
+                        break
+                    time.sleep(3)
+                f.expect("N10: guest applies the actor's password", secret in shadow, True)
+                f.expect("N10: actor has no agent shortcut",
+                         actor("POST", base + "/agent/exec", command="id")[0], 403)
+            done = uuid.uuid4().hex
+            command = (f"printf 'N10_UID='; id -u; cat {marker}; "
+                       f"printf '\\n%s%s\\n' 'N10_DONE_' '{done}'\n")
+            commands = [("\n", 3)]
+            if kind == "qemu":
+                commands += [("root\n", 3), (password + "\n", 4)]
+            commands += [(command, 90, rf"(?:^|[\r\n])N10_DONE_{done}\r*\n")]
+            shown = actor.shell(base, commands, trace="N10 " + kind)
+            f.expect("N10: actor reads the original root marker",
+                     bool(re.search(r"(?:^|[\r\n])" + expected + r"\r*\n", shown)), True)
+            f.expect("N10: actor opens a root session",
+                     bool(re.search(r"(?:^|[\r\n])N10_UID=0\r*\n", shown)), True)
+        finally:
+            try:
+                unlock_owned()
+            finally:
+                f.finish()
+
+
 def inactive_helper(env):
     """Re-enable an otherwise powerless helper before granting it group privileges."""
     number = 835840

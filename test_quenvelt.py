@@ -1035,9 +1035,12 @@ class Guests(unittest.TestCase):
                 inherited=None, **more):
         """Everything about guest 100, on a node with these storages."""
         rights = {**rights, "/vms/100": ["VM.Audit", *rights.get("/vms/100", [])]}
+        about = more.pop("guest", {})
+        if about.get("lock") and isinstance(config, dict):
+            config = {"lock": about["lock"], **config}
         answers = {
             "/version": {"version": version},
-            "/cluster/resources": [guest(100, kind, **more.pop("guest", {}))],
+            "/cluster/resources": [guest(100, kind, **about)],
             f"/nodes/one/{kind}/100/config": config,
             "/nodes/one/storage": list(stores),
         }
@@ -3056,7 +3059,7 @@ class Guests(unittest.TestCase):
         for status, lock, waits in (("running", "backup", False), ("unknown", "backup", True),
                                     ("unknown", "mounted", False), ("stopped", "backup", True)):
             found = self.ways(
-                ["VM.PowerMgmt"], {"rootfs": "disks:vm-100-disk-0"}, "lxc", stores=[DISKS],
+                ["VM.PowerMgmt"], {"rootfs": "disks:vm-100-disk-0", "lock": lock}, "lxc", stores=[DISKS],
                 paths={**store, "/vms/101": ["VM.Audit", "VM.Console", "VM.Config.Disk"]},
                 **{"/cluster/resources": [
                     guest(100, "lxc", status=status, lock=lock), guest(101, "lxc")],
@@ -3087,7 +3090,7 @@ class Guests(unittest.TestCase):
             listed = {
                 "/cluster/resources": [
                     guest(100, "lxc", status="stopped"), guest(101, "lxc", **lock)],
-                "/nodes/one/lxc/101/config": shell,
+                "/nodes/one/lxc/101/config": {**shell, **lock},
             }
             found = self.ways(["VM.Backup"], shell, "lxc", stores=[BACKUPS, DISKS],
                               paths={**self.PATHS, "/vms/101": other}, **listed)
@@ -7474,6 +7477,8 @@ class Waiting(unittest.TestCase):
     def ways(self, mine, now, changes, kind="qemu", agent=None, **given):
         """changes has the new value of settings, or None for one that goes away. agent has the
         commands that the agent allows, or what the server says instead."""
+        if given.get("lock"):
+            now = {"lock": given["lock"], **now}
         if isinstance(agent, list):
             commands = [{"name": f"guest-{name}", "enabled": 1} for name in agent]
             agent = {"result": {"supported_commands": commands}}
@@ -7879,7 +7884,8 @@ class Roots(unittest.TestCase):
         for status, lock, only in (("stopped", "backup", "once it is not locked any more (backup)"),
                                    ("stopped", "suspended", None), ("running", "backup", None)):
             found = self.monitor("VM.Monitor", "VM.PowerMgmt", **{
-                "/cluster/resources": [guest(100, status=status, lock=lock)]})
+                "/cluster/resources": [guest(100, status=status, lock=lock)],
+                "config": {"lock": lock}})
             self.assertEqual(found[0].get("only"), only)
         self.assertEqual(self.monitor("VM.Console"), [])
         self.assertEqual(self.monitor("VM.Monitor", kind="lxc"), [])
@@ -13964,6 +13970,8 @@ class Together(unittest.TestCase):
                 {**guest(number, kind), **rest} for number, (kind, _, rest) in configs.items()],
         }
         for number, (kind, config, rest) in configs.items():
+            if rest.get("lock") and isinstance(config, dict):
+                config = {"lock": rest["lock"], **config}
             answers[f"/nodes/{rest.get('node', 'one')}/{kind}/{number}/config"] = config
         fake = Fake(rights, {"/vms": new}, answers={**answers, **more})
         report = quenvelt.examine(fake, "bob@pve")
@@ -15136,6 +15144,61 @@ class CloudDriveSlots(unittest.TestCase):
                     self.assertEqual("if it can spare a disk drive" in step["only"],
                                      slot == "disk")
                     self.assertEqual(quenvelt.LATER in step["only"], not power)
+
+
+class CurrentGuestLocks(unittest.TestCase):
+    def report(self, version, kind, cached, current, direct=False):
+        config = ({"ostype": "l26", "scsi0": "disks:vm-100-disk-0",
+                   "ide2": "disks:vm-100-cloudinit,media=cdrom", "agent": 1}
+                  if kind == "qemu" else {"cmode": "shell" if direct else "tty",
+                                          "unprivileged": 1, "rootfs": "disks:subvol-100-disk-0"})
+        if isinstance(current, Exception):
+            config = current
+        elif current:
+            config["lock"] = current
+        mine = (["VM.Config.Cloudinit", "VM.Config.CDROM", "VM.PowerMgmt"] if kind == "qemu"
+                else ["VM.Config.Options", "VM.Console", "VM.PowerMgmt"])
+        if direct:
+            mine = ["VM.Monitor" if version.startswith("8") else AGENT_RIGHT] \
+                if kind == "qemu" else ["VM.Console"]
+        about = guest(100, kind, **({"lock": cached} if cached else {}))
+        return quenvelt.examine(Fake({"/vms/100": ["VM.Audit", *mine]}, answers={
+            "/version": {"version": version}, "/cluster/resources": [about],
+            f"/nodes/one/{kind}/100/config": config}), "bob@pve")["guests"][0]
+
+    def test_current_locks_override_stale_cluster_locks(self):
+        for version, kind, cached, current in itertools.product(
+            ("8.4.21", "9.3.1"), ("qemu", "lxc"), (None, "backup", "migrate"),
+            (None, "backup", "snapshot"),
+        ):
+            with self.subTest(version=version, kind=kind, cached=cached, current=current):
+                found = self.report(version, kind, cached, current)
+                self.assertTrue(found["ways"])
+                for step in found["ways"]:
+                    locks = re.findall(r"once it is not locked any more \(([^)]+)\)",
+                                       step.get("only", ""))
+                    self.assertEqual(locks, [current] if current else [])
+
+    def test_an_unread_config_keeps_the_cluster_lock(self):
+        for version, cached, error in itertools.product(
+            ("8.4.21", "9.3.1"), (None, "backup"),
+            (quenvelt.Refused(403, "no"), quenvelt.Refused(500, "broken"),
+             quenvelt.NoData("empty")),
+        ):
+            with self.subTest(version=version, cached=cached, error=error):
+                found = self.report(version, "qemu", cached, error)
+                self.assertTrue(found["ways"])
+                self.assertTrue(any(quenvelt.UNSEEN in s for s in found["unknown"]))
+                for step in found["ways"]:
+                    self.assertEqual("once it is not locked any more (backup)" in
+                                     step.get("only", ""), bool(cached))
+
+    def test_a_lock_does_not_block_existing_agent_or_console_access(self):
+        for version, kind in itertools.product(("8.4.21", "9.3.1"), ("qemu", "lxc")):
+            with self.subTest(version=version, kind=kind):
+                found = self.report(version, kind, None, "backup", direct=True)
+                self.assertTrue(found["ways"])
+                self.assertNotIn("locked", found["ways"][0].get("only", ""))
 
 
 class RestoreProtection(unittest.TestCase):
