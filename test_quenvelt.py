@@ -11751,6 +11751,51 @@ class WholeAnswers(unittest.TestCase):
 class Changes(unittest.TestCase):
     """What an account can do after it changed groups, users or roles, step by step."""
 
+    def test_delegation_keeps_conflicting_group_propagation_conservative(self):
+        roles = {"Grant": {"Pool.Allocate", "VM.Audit", AGENT_RIGHT}}
+        acl = [entry(group, "Grant", "/pool/a", spread)
+               for group, spread in (("one", 1), ("two", 0))]
+        acl.append(entry("bob@pve!t", "Grant", "/pool/a"))
+        world = quenvelt.World(acl, roles, {"one": {"bob@pve"}, "two": {"bob@pve"}},
+                                {"bob@pve!t": True})
+        for who in ("bob@pve", "bob@pve!t"):
+            self.assertEqual(set(world.privs(who, "/pool/a", delegation=True)), roles["Grant"])
+            self.assertFalse(any(world.privs(who, "/pool/a", delegation=True).values()))
+            self.assertTrue(all(world.privs(who, "/pool/a/child", delegation=True).values()))
+
+    def test_donated_roles_follow_parent_pools(self):
+        for version in ("8.4.21", "9.3.1"):
+            agent = "VM.Monitor" if version.startswith("8") else AGENT_RIGHT
+            for pool, spread, missing in itertools.product(
+                ("a", "a/b", "a/b/c", "ab", "z/a"), (0, 1), (None, "pool", "user", "realm")
+            ):
+                with self.subTest(version=version, pool=pool, spread=spread, missing=missing):
+                    role = ["Pool.Audit", "VM.Audit", agent]
+                    role += ["Pool.Allocate"] if missing != "pool" else []
+                    acl = [entry("bob@pve", "PVEAuditor", "/access"),
+                           entry("bob@pve", "Grant", "/pool/a", spread),
+                           entry("bob@pve", "NoAccess", "/vms/100")]
+                    if missing != "user":
+                        acl += [entry("bob@pve", "Users", "/access/groups/helpers")]
+                    if missing != "realm":
+                        acl += [entry("bob@pve", "Realm", "/access/realm/pve")]
+                    cluster = Cluster("bob@pve", acl, {
+                        "Grant": role, "Users": ["User.Modify"], "Realm": ["Realm.AllocateUser"],
+                    }, groups={"helpers": set()}, pools={"a": [], pool: ["/vms/100"]}, **{
+                        "/version": {"version": version},
+                        "/access/users": [{"userid": "bob@pve"}],
+                        "/cluster/resources": [guest(100)],
+                        "/nodes/one/qemu/100/config": quenvelt.Refused(403, "NoAccess"),
+                        "/nodes/one/storage": [],
+                    })
+                    report = cluster.examine()
+                    found = [w for g in report["guests"] if g["id"] == 100 for w in g["ways"]
+                             if "give this user" in w["how"] and "/pool/a" in w["how"]]
+                    expected = missing is None and (pool == "a" or spread and pool.startswith("a/"))
+                    self.assertEqual(bool(found), bool(expected))
+                    if found:
+                        self.assertTrue(all("could not be read" in w["only"] for w in found))
+
     # It sees all permissions and may change all users, but no more.
     BOB = [entry("bob@pve", "PVEAuditor", "/access"), entry("bob@pve", "PVEUserAdmin", "/access")]
     AGENT = {"See": ["VM.Audit"], "Agent": ["VM.Audit", AGENT_RIGHT], "All": ["VM.Audit", ADMIN],

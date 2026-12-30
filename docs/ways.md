@@ -40,6 +40,11 @@ new guest needs. A fixed destination keeps its own guest number when opening ano
 If that disk belongs to this number, the storage ownership check takes no storage audit right.
 Other destinations are kept as candidates even if they have the same privileges.
 
+The search also considers granting a pool role to another account, including rights inherited
+by a subpool. A direct `NoAccess` for the donor does not apply to a new helper. The donor still
+needs the privilege that permits the ACL change and all privileges in the delegated role.
+A role can be granted with propagation only when those privileges allow propagation there.
+
 Before moving a guest into a pool, the account may be able to prepare its folder and memory
 settings with its current rights. After the move, the new pool may give it the remaining rights.
 A restore or snapshot rollback replaces the guest's settings. In those cases, the account needs

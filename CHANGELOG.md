@@ -2,6 +2,8 @@
 
 ## 0.2.0 — unreleased
 
+- Follow delegated pool roles into nested pools when another account can use them.
+  Keep unpropagated roles local, and use conservative propagation when group entries disagree.
 - Keep deeper permission overrides when judging a root grant or a role change.
   A hidden ACL keeps the root grant conditional; the search continues for other accounts
   when granting rights to the current account cannot reach every path. Separate root and
