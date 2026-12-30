@@ -2183,9 +2183,12 @@ class Climb:
         strong = self.users.union(*(world.groups[name] for name in self.strong), {"root@pam"})
         strong -= {name for kind, name in world.gone if kind == "user"}
         others = [name for name in self.accounts if name not in strong and name != me]
-        others = [name for name in others if over(name) and not switched_off(self.accounts[name])]
+        # User.Modify can also re-enable a helper or clear its expiry. Its inactive
+        # state is kept as a prerequisite when making the token or logging in below.
+        others = [name for name in others if over(name)]
+        others.sort(key=lambda name: (bool(switched_off(self.accounts[name])), name))
         if not passwords:  # it cannot create a user, but maybe put another one into a group
-            strong.update(sorted(others)[:1])
+            strong.update(others[:1])
 
         def in_groups(name):
             """This state and those after a change of the groups of a user, if that can matter."""

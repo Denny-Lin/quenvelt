@@ -15030,6 +15030,42 @@ class Report(unittest.TestCase):
             self.assertNotIn("read files", text)
 
 
+class HelperAccounts(unittest.TestCase):
+    def test_an_inactive_helper_can_be_enabled_before_joining_a_group(self):
+        for version, state, missing, active_peer in itertools.product(
+            ("8.4.21", "9.3.1"), ({}, {"enable": 0}, {"expire": 1}),
+            (None, "editable", "strong"), (False, True),
+        ):
+            with self.subTest(version=version, state=state, missing=missing, peer=active_peer):
+                agent = "VM.Monitor" if version.startswith("8") else AGENT_RIGHT
+                roles = {"Edit": ["User.Modify"], "Read": ["Sys.Audit"], "Agent": [agent]}
+                acl = [entry("bob@pve", "Read", "/access", 0),
+                       entry("strong", "Agent", "/vms/100")]
+                acl += [entry("bob@pve", "Edit", "/access/groups/" + name)
+                        for name in ("editable", "strong") if name != missing]
+                users = [{"userid": "bob@pve"}, {"userid": "ann@pam", **state}]
+                peers = {"eve@pam"} if active_peer else set()
+                users += [{"userid": name} for name in peers]
+                fake = Cluster("bob@pve", acl, roles,
+                               groups={"editable": {"ann@pam", *peers}, "strong": set()}, **{
+                    "/version": {"version": version},
+                    "/access/users": users,
+                    "/access/domains": [{"realm": "pam", "type": "pam"}],
+                    "/cluster/resources": [guest(100)],
+                    "/nodes/one/qemu/100/config": {"agent": 1, "ostype": "win11"},
+                })
+                report = fake.examine()
+                found = [step for target in report["guests"] if target["id"] == 100
+                         for step in target["ways"]]
+                wanted = version.startswith("8") and missing is None
+                self.assertEqual(bool(found), wanted, found)
+                if wanted:
+                    name = "eve@pam" if active_peer and state else "ann@pam"
+                    self.assertIn("make an API token for " + name, found[0]["how"])
+                    self.assertEqual("switched off" in found[0].get("only", ""),
+                                     bool(state) and not active_peer)
+
+
 class CloudMedia(unittest.TestCase):
     def test_a_cd_cannot_replace_an_ordinary_disk_with_only_cdrom_rights(self):
         config = {f"{bus}{n}": f"disks:vm-100-disk-{bus}-{n}"
