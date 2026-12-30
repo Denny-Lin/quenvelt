@@ -39,6 +39,23 @@ def win_login(secret, body):
     return value.std_out.decode("utf-8-sig", "replace").strip()
 
 
+def wait_pve(client, *, seconds=180):
+    """SSH can accept a connection before the API has finished its startup."""
+    end = time.monotonic() + seconds
+    last = None
+    while time.monotonic() < end:
+        try:
+            code, version = client("GET", "/version")
+            status, rows = client("GET", "/cluster/resources", type="vm")
+            if code == status == 200 and isinstance(version, dict) and isinstance(rows, list):
+                return version
+            last = f"version={code}, resources={status}"
+        except OSError as error:
+            last = type(error).__name__
+        time.sleep(2)
+    raise RuntimeError("PVE API did not finish startup: " + str(last))
+
+
 def wait_windows(root, number, secret, *, seconds=5400, checkpoint=None):
     began = time.monotonic()
     last_log = began - 60
@@ -169,7 +186,7 @@ def main():
         secrets_in_use.append(lab.ROOT[1])
         print("::add-mask::" + lab.ROOT[1], flush=True)
         root = lab.Client(*lab.ROOT)
-        result["pve_version"] = root("GET", "/version")[1]
+        result["pve_version"] = wait_pve(root)
         print(node.run("set -eu; ip -br a; test -d /sys/class/net/vmbr0; "
                        "sysctl -w net.ipv4.ip_forward=1; "
                        "iptables -t nat -A POSTROUTING -s 10.10.10.0/24 ! -d 10.10.10.0/24 -j MASQUERADE").stdout, flush=True)
