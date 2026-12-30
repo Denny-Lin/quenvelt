@@ -82,7 +82,7 @@ def wait_windows(root, number, secret, *, seconds=5400, checkpoint=None):
             last_log = time.monotonic()
         if (checkpoint and screenshots < len(screenshot_times)
                 and time.monotonic() - began >= screenshot_times[screenshots]):
-            checkpoint(int(time.monotonic()-began))
+            checkpoint(int(time.monotonic()-began), last=last)
             screenshots += 1
         time.sleep(10)
     raise RuntimeError("Windows did not finish its genuine boot/agent/authentication preflight: " + str(last))
@@ -214,7 +214,7 @@ def main():
         for _ in range(6):
             time.sleep(5)
             root("PUT", f"/nodes/pve/qemu/{number}/sendkey", key="ret")
-        def boot_screen(elapsed):
+        def boot_screen(elapsed, *, last=None):
             observed = None
             try:
                 path = screenshot(node, number)
@@ -224,7 +224,12 @@ def main():
                     observed = observed.replace(value, "[redacted]")
                 emit("WINDOWS_SCREEN", dict(seconds=elapsed, text=observed))
                 metadata = ROOT / "work/extended/windows-checkpoint.json"
+                connection = str(last) if last else None
+                for value in secrets_in_use:
+                    if connection:
+                        connection = connection.replace(value, "[redacted]")
                 metadata.write_text(json.dumps(dict(seconds=elapsed, text=observed,
+                    last_connection_error=connection,
                     source_sha256=result["source_sha256"], pve_version=result["pve_version"],
                     nested_kvm=result["nested_kvm_available"], phase="boot; no acceptance claim"), indent=2) + "\n")
                 uploaded = command([os.environ.get("WINDOWS_CHECKPOINT_NODE", "node"), "lab/windows-action/upload.mjs",

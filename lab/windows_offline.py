@@ -45,7 +45,9 @@ try:
     result['partitions']=[]
     paths=('/Windows/Panther/setuperr.log','/Windows/Panther/setupact.log',
            '/$WINDOWS.~BT/Sources/Panther/setuperr.log',
-           '/$WINDOWS.~BT/Sources/Panther/setupact.log')
+           '/$WINDOWS.~BT/Sources/Panther/setupact.log',
+           '/extended/bootstrap-error.txt','/extended/bootstrap.log',
+           '/extended/ready.json')
     for index in (1,2):
         part=device+'p'+str(index)
         if not Path(part).exists(): continue
