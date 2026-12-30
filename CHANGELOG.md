@@ -6,6 +6,8 @@
   A stale cluster template flag no longer hides direct access or the stop requirement for cloning.
 - Keep disabled and expired helper accounts as candidates when the account may reactivate them
   before adding a useful group. Retain the reactivation prerequisite and token-version rules.
+- Consider preparing an existing realm user by adding a useful group before logging in through
+  a provider the account can configure. Keep one suitable helper per realm.
 - Recognize a restore with `start=1` when the account can start the guest before a pool change
   and can open it afterwards, while keeping the two sets of rights separate.
 - Recognize an ordinary NoCloud data CD without a managed cloud-init drive. Keep the guest's
