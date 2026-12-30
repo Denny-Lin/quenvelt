@@ -7535,9 +7535,11 @@ class Guests:
     def ask_state(self, guest):
         """Ask the node about a guest that the cluster has had no news of for some minutes."""
         path = f"/{guest['type']}/{guest['vmid']}/status/current"
+        guest["status"] = "unknown"
         with contextlib.suppress(Refused, NoAnswer):
             now = self.nodes.get(guest["node"], path)
-            guest["status"] = now.get("status") or "unknown"
+            state = now.get("status")
+            guest["status"] = state if state in ("running", "stopped") else "unknown"
             guest["template"], guest["name"] = is_on(now.get("template")), now.get("name")
 
     def look(self):
@@ -7546,7 +7548,7 @@ class Guests:
             number, config = guest["vmid"], None
             mine = self.rights.of_guest(number, guest["visible"])
             if guest["visible"]:
-                if guest.get("status") == "unknown":
+                if guest.get("status") not in ("running", "stopped", "deleted"):
                     self.ask_state(guest)
                 try:
                     path = f"/{guest['type']}/{number}/config"

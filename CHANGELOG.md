@@ -2,6 +2,9 @@
 
 ## 0.2.0 — unreleased
 
+- Read the current node status when the cluster lists a transient QMP state, such as
+  `prelaunch`, or omits the state. A failed status read remains unknown, so cloning a running
+  guest cannot lose its stop prerequisite and a stale state does not hide a valid restore.
 - Use readable current settings when a template becomes an ordinary guest again.
   A stale cluster template flag no longer hides direct access or the stop requirement for cloning.
 - Keep disabled and expired helper accounts as candidates when the account may reactivate them
