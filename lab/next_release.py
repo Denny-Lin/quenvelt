@@ -20,6 +20,7 @@ class Fixture:
         self.guests, self.roles, self.users, self.pools = {}, {}, [], []
         self.grants, self.archives, self.images = [], [], []
         self.groups, self.group_grants = [], []
+        self.realms = []
         status, acl = self.root("GET", "/access/acl")
         assert status == 200 and not any(a["path"] in {f"/vms/{n}" for n in numbers}
                                          for a in acl), "reserved VMID has an ACL"
@@ -226,6 +227,7 @@ class Fixture:
         for path in [*("/pools/" + p for p in self.pools),
                      *("/access/users/" + u for u in self.users),
                      *("/access/groups/" + g for g in self.groups),
+                     *("/access/domains/" + r for r in self.realms),
                      *("/access/roles/" + r for r in self.roles.values())]:
             status, value = self.root("DELETE", path)
             if status != 200:
@@ -234,6 +236,10 @@ class Fixture:
             status, values = self.root("GET", "/access/groups")
             if status != 200 or set(self.groups) & {v["groupid"] for v in values}:
                 errors.append(("group cleanup", status, values))
+        if self.realms:
+            status, values = self.root("GET", "/access/domains")
+            if status != 200 or set(self.realms) & {v["realm"] for v in values}:
+                errors.append(("realm cleanup", status, values))
         for path, field, reserved in (("/access/users", "userid", set(self.users)),
                                       ("/access/roles", "roleid", set(self.roles.values())),
                                       ("/pools", "poolid", set(self.pools))):
@@ -590,6 +596,88 @@ def inactive_helper(env):
                 continue
             f.expect(label + ": unrestricted foreign token accepted", status, 200)
             client = env["Client"](helper[0] + "!" + token, made["value"])
+            f.expect(label + ": helper reads original guest marker",
+                     f.exec(client, number, "cat " + path).strip(), expected)
+            f.expect(label + ": helper executes as root",
+                     f.exec(client, number, "id -u").strip(), "0")
+    finally:
+        f.finish()
+
+
+def realm_helper(env):
+    """Prepare a powerless existing realm user before logging in at its provider."""
+    number = 835841
+    f = Fixture(env, {number})
+    try:
+        base = f.make("qemu", number)
+        path, expected = f.marker("qemu", number, "realm-helper")
+        f.task(f.root, "POST", base + "/status/start")
+        weak, strong = f.group("weak"), f.group("strong")
+        realm, helper = f.tag + "realm", "helper@" + f.tag + "realm"
+        status, value = f.root("POST", "/access/domains", realm=realm, type="openid",
+                               issuer_url="http://127.0.0.1:3899", client_id="theirs", autocreate=0)
+        assert status == 200, (status, value)
+        f.realms.append(realm)
+        status, value = f.root("POST", "/access/users", userid=helper, groups=weak)
+        assert status == 200, (status, value)
+        f.users.append(helper)
+        old = f.role("Weak", {"User.Modify", "Sys.Audit"})
+        new = f.role("Strong", {"User.Modify", "Sys.Audit"})
+        realms = f.role("Realm", {"Realm.Allocate", "Sys.Audit"})
+        see = f.role("See", {"VM.Audit", "Sys.Audit"})
+        agent = f.role("Agent", {"VM.Audit", "VM.GuestAgent.Unrestricted"
+                                 if env["NINE"] else "VM.Monitor"})
+        status, value = f.root("PUT", "/access/acl", path=f"/vms/{number}", groups=strong,
+                               roles=agent, propagate=1)
+        assert status == 200, (status, value)
+        f.group_grants.append((f"/vms/{number}", strong, agent))
+        me, actor = f.user("editor", [("/access", see), (f"/vms/{number}", see),
+                                      ("/access/groups/" + weak, old),
+                                      ("/access/groups/" + strong, new),
+                                      ("/access/realm", realms)])
+        for state, missing in (("active", None), ("disabled", None), ("expired", None),
+                               ("active", "weak"), ("active", "strong"), ("active", "realm")):
+            status, value = f.root("PUT", "/access/users/" + helper, groups=weak,
+                                   enable=int(state != "disabled"),
+                                   expire=1 if state == "expired" else 0)
+            assert status == 200, (status, value)
+            status, value = f.root("PUT", "/access/domains/" + realm,
+                                   issuer_url="http://127.0.0.1:3899", client_id="theirs")
+            assert status == 200, (status, value)
+            for key, privilege in (("Weak", "User.Modify"), ("Strong", "User.Modify"),
+                                    ("Realm", "Realm.Allocate")):
+                f.role(key, {"Sys.Audit"} | ({privilege} if missing != key.lower() else set()))
+            env["settle"]()
+            label = f"N05 {state} missing={missing}"
+            report = env["look"](*me)
+            routes = [w for g in report["guests"] if g["id"] == number for w in g["ways"]]
+            wanted = missing not in ("weak", "strong") and (not env["NINE"] or missing != "realm")
+            f.expect(label + ": reported capability", bool(routes), wanted)
+            if env["NINE"] and wanted:
+                f.expect(label + ": uses existing realm helper",
+                         any(helper in w["how"] and "OpenID provider" in w["how"] for w in routes),
+                         True)
+            f.expect(label + ": actor has no direct agent access",
+                     actor("POST", base + "/agent/exec", command="id")[0], 403)
+            status, value = actor("PUT", "/access/users/" + helper, groups=weak, append=1,
+                                   enable=1, expire=0)
+            if missing == "weak":
+                f.expect(label + ": cannot prepare helper", status, 403)
+                continue
+            f.expect(label + ": prepares helper", status, 200)
+            status, value = actor("PUT", "/access/users/" + helper, groups=weak + "," + strong)
+            if missing == "strong":
+                f.expect(label + ": cannot grant useful group", status, 403)
+                continue
+            f.expect(label + ": grants useful group", status, 200)
+            status, value = actor("PUT", "/access/domains/" + realm, **env["OWN_PROVIDER"])
+            if missing == "realm":
+                f.expect(label + ": cannot redirect provider", status, 403)
+                continue
+            f.expect(label + ": redirects owned realm", status, 200)
+            client = env["by_provider"](realm, "helper")
+            assert isinstance(client, env["Client"]), client
+            f.expect(label + ": same prepared principal", client.user, helper)
             f.expect(label + ": helper reads original guest marker",
                      f.exec(client, number, "cat " + path).strip(), expected)
             f.expect(label + ": helper executes as root",

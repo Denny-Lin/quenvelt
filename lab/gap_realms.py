@@ -16,7 +16,7 @@ import uuid
 import time
 
 
-def realm_gap_cases_with_provider(lab):
+def realm_gap_cases_with_provider(lab, *, cases=None):
     """Use the existing lab provider in a private directory with an owned PID.
 
     Only its file paths change. Its protocol and signing implementation remain
@@ -54,7 +54,7 @@ def realm_gap_cases_with_provider(lab):
                 if attempt == 14:
                     raise
                 time.sleep(1)
-        realm_gap_cases(lab, provider_ready=True)
+        (cases or realm_gap_cases)(lab, provider_ready=True)
     finally:
         if pid is not None:
             # Check exact cmdline before signalling. Do not kill a reused PID
