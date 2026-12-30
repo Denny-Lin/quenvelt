@@ -1833,9 +1833,18 @@ def roles_that_can_change():
     role("RoleKeeper", "Sys.Modify")
     me = user("keeper", ("/", "Watcher"), ("/access", "RoleKeeper,PVEAuditor"))
     r, c = look(*me), Client(*me)
-    same("roles: a small role on /", full(r), [OWN_ROLE])
+    alternative = CREATE if NINE else ROOT_TOKEN
+    same("roles: account for the different role on /access", any(
+        "RoleKeeper" in how and alternative in how for how in full(r)), True)
     same("roles: no built-in one", c("PUT", "/access/roles/PVEAuditor", append=1, privs="Permissions.Modify")[0] == 200, False)
     grows("roles: small", c, "Watcher", me[0])
+    same("roles: root role alone leaves a deeper restriction", full_admin_now(c), False)
+    status, all_roles = Client(*ROOT)("GET", "/access/roles")
+    assert status == 200
+    every = next(r["privs"] for r in all_roles if r["roleid"] == "Administrator")
+    same("roles: may also edit the separate role", c(
+        "PUT", "/access/roles/RoleKeeper", privs=every)[0], 200)
+    same("roles: both roles cover all ACL paths", full_admin_now(c), True)
 
     # A built-in role on /, or one that is not propagated and has Sys.Modify
     me = user("keeper2", ("/", "PVEAuditor"), ("/access", "PVEAuditor"))
@@ -1998,8 +2007,14 @@ def groups_on_the_same_path():
     same("old entry: not claimed for a limited token", full(look(*t)), [])
     same("old entry: refused", c("PUT", "/access/roles/MixSmall", **change)[0], 403)
     node("pveum user token modify mixer5@pve old --privsep 0")
-    same("old entry: claimed", full(look(*t)), [OWN_ROLE])
+    alternative = CREATE if NINE else ROOT_TOKEN
+    same("old entry: claimed with the separate access role", any(
+        "MixEdit" in how and alternative in how for how in full(look(*t))), True)
     grows("old entry", c, "MixSmall", me[0])
+    same("old entry: root edit alone leaves the access restriction", full_admin_now(c), False)
+    same("old entry: edit the separate access role", c(
+        "PUT", "/access/roles/MixEdit", privs=every)[0], 200)
+    same("old entry: both roles cover all ACL paths", full_admin_now(c), True)
     node("for name in mixer mixer2 mixer3 mixed4 mixer5; do pveum user delete $name@pve; done; "
          "for g in mixtools mixtop mixwatch; do pveum group delete $g; done", check=False)
 
