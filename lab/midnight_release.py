@@ -48,6 +48,7 @@ def prune_names(env):
         shapes = [
             ("ordinary date", 999999980, "2026_12_01-01_00_00"),
             ("zero year", 999999981, "0000_01_01-00_00_00"),
+            ("shifted century", 999999984, "0400_02_29-00_00_00"),
             ("wide month", 999999982, "2026_０１_01-00_00_00"),
             ("wide day", 999999983, "2026_01_０１-00_00_00"),
         ]
@@ -74,8 +75,10 @@ def prune_names(env):
             env["same"](label + ": report agrees with real preview", entry["deletable"], expected)
 
         fixture.role("BackupNames", ["Datastore.Audit"])
-        fixture.expect("backup names: missing Allocate rejects pruning preview",
-                       actor("GET", base + "/prunebackups", prune_backups="keep-last=1")[0], 403)
+        # PVE 8 permits an auditor to read a preview. Check the mutating method separately;
+        # the only files present here are the owned, nonstandard names of the last shape.
+        fixture.expect("backup names: missing Allocate rejects pruning",
+                       actor("DELETE", base + "/prunebackups", prune_backups="keep-last=1")[0], 403)
         report = env["look"](*identity)
         entry = next(b for b in report["backups"] if b["storage"] == storage)
         fixture.expect("backup names: missing Allocate claims no deletion", entry["deletable"], 0)

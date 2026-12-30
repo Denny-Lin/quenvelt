@@ -6064,6 +6064,42 @@ class Backups(unittest.TestCase):
         store["rights"] = found.on("/storage", "bk")
         return quenvelt.backup_reach(found, {"bk": store}, seen)[0]
 
+    def test_pruning_uses_the_servers_archive_classification(self):
+        dates = [("0000_01_01-00_00_00", True, 1),
+                 ("0400_02_29-00_00_00", False, 0),
+                 ("2024_02_29-00_00_00", True, 1),
+                 ("2026_02_29-00_00_00", False, 0),
+                 ("2026_12_01-00_00_00", True, 1)]
+        for kind, (stamp, parsed, expected), allocate in itertools.product(
+            ("qemu", "lxc", "openvz"), dates, (False, True),
+        ):
+            with self.subTest(kind=kind, stamp=stamp, allocate=allocate):
+                format = "vma" if kind == "qemu" else "tar"
+                files = [backup(100, 1, subtype=kind if parsed else "unknown",
+                                volid=f"bk:backup/vzdump-{kind}-100-{stamp}.{ext}")
+                         for ext in (format, format + ".zst")]
+                mine = ["Datastore.Allocate"] if allocate else [AUDIT]
+                report = self.reach({"/storage/bk": mine}, files)
+                self.assertEqual(report["deletable"], expected if allocate else 0)
+        # An omitted subtype retains the date check used by older or other plugins.
+        for stamp, expected in (("2026_12_01-00_00_00", 1), ("2026_02_29-00_00_00", 0)):
+            files = [backup(100, 1, volid=f"bk:backup/vzdump-qemu-100-{stamp}.{ext}")
+                     for ext in ("vma", "vma.zst")]
+            self.assertEqual(self.reach({"/storage/bk": ["Datastore.Allocate"]}, files)["deletable"], expected)
+
+    def test_pruning_retains_the_subtype_from_the_storage_response(self):
+        for version, subtype in itertools.product(("8.4.21", "9.3.1"), ("qemu", "unknown")):
+            with self.subTest(version=version, subtype=subtype):
+                files = [backup(100, 1, subtype=subtype,
+                                volid=f"bk:backup/vzdump-qemu-100-0000_01_01-00_00_00.{ext}")
+                         for ext in ("vma", "vma.zst")]
+                api = Fake({"/storage/bk": ["Datastore.Allocate", AUDIT]}, answers={
+                    "/version": {"version": version}, "/nodes/one/storage": [BACKUPS],
+                    "/nodes/one/storage/bk/content?backup": files,
+                })
+                report = quenvelt.examine(api, "bob@pve")["backups"][0]
+                self.assertEqual(report["deletable"], int(subtype == "qemu"))
+
     def test_a_protected_backup_that_is_the_newest(self):
         """Pruning does not count it, so it keeps one more."""
         prune = "prune, which leaves the newest backup of every guest"
