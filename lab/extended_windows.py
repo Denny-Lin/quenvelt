@@ -32,7 +32,7 @@ def powershell(client, number, body, *, seconds=180):
 
 def win_login(secret, body):
     session = winrm.Session("https://127.0.0.1:15986/wsman",
-        auth=(r".\Administrator", secret), transport="ssl", server_cert_validation="ignore",
+        auth=("Administrator", secret), transport="ssl", server_cert_validation="ignore",
         operation_timeout_sec=40, read_timeout_sec=50)
     value = session.run_ps(body)
     assert value.status_code == 0, value.std_err.decode("utf-8", "replace")[-1500:]
@@ -56,27 +56,43 @@ def wait_pve(client, *, seconds=180):
     raise RuntimeError("PVE API did not finish startup: " + str(last))
 
 
-def wait_windows(root, number, secret, *, seconds=5400, checkpoint=None):
+def wait_windows(root, number, secret, *, seconds=10800, checkpoint=None):
     began = time.monotonic()
     last_log = began - 60
     screenshots = 0
     screenshot_times = (15, 120, 300, 600, 1200, 1800, 2700, 3600)
     last = None
+    rejected_since = None
     while time.monotonic() - began < seconds:
         try:
             state = win_login(secret, "if(Test-Path C:\\extended\\bootstrap-error.txt){"
                 "@{stage='failed';error=(Get-Content C:\\extended\\bootstrap-error.txt -Raw)}|ConvertTo-Json -Compress"
                 "} elseif(Test-Path C:\\extended\\ready.json){Get-Content C:\\extended\\ready.json -Raw}")
+        except InvalidCredentialsError as error:
+            now = time.monotonic()
+            if rejected_since is None:
+                rejected_since = now
+            last = type(error).__name__ + ": " + str(error)[:250]
+            if now - rejected_since >= 300:
+                raise RuntimeError("Windows WinRM rejected the configured local credential for five minutes") from error
         except Exception as error:
+            rejected_since = None
             last = type(error).__name__ + ": " + str(error)[:250]
         else:
+            rejected_since = None
             if state:
                 parsed = json.loads(state)
                 if parsed.get("stage") == "failed":
                     raise RuntimeError("Windows bootstrap failed: " + parsed.get("error", "unknown error"))
-                if parsed.get("stage") == "ready" and root(
-                    "POST", f"/nodes/pve/qemu/{number}/agent/ping")[0] == 200:
-                    return parsed
+                if parsed.get("stage") == "ready":
+                    status, _ = root("POST", f"/nodes/pve/qemu/{number}/agent/ping")
+                    if status == 200:
+                        return parsed
+                    last = "WinRM ready marker present; guest-agent ping status=" + str(status)
+                else:
+                    last = "WinRM connected; bootstrap stage=" + str(parsed.get("stage"))
+            else:
+                last = "WinRM connected; no bootstrap error or ready marker yet"
         if time.monotonic() - last_log > 60:
             emit("WINDOWS_BOOT_WAIT", dict(seconds=int(time.monotonic()-began), last=last))
             last_log = time.monotonic()
@@ -229,7 +245,7 @@ def main():
                     if connection:
                         connection = connection.replace(value, "[redacted]")
                 metadata.write_text(json.dumps(dict(seconds=elapsed, text=observed,
-                    last_connection_error=connection,
+                    last_preflight_observation=connection,
                     source_sha256=result["source_sha256"], pve_version=result["pve_version"],
                     nested_kvm=result["nested_kvm_available"], phase="boot; no acceptance claim"), indent=2) + "\n")
                 uploaded = command([os.environ.get("WINDOWS_CHECKPOINT_NODE", "node"), "lab/windows-action/upload.mjs",
