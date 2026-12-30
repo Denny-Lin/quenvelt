@@ -761,6 +761,92 @@ def current_template_config(env):
         f.finish()
 
 
+def current_guest_state(env):
+    """Refresh injected stale run states before deciding whether a live TPM guest can clone."""
+    source, target = 835880, 835881
+    f = Fixture(env, {source, target})
+    try:
+        base = f.make("qemu", source)
+        path, expected = f.marker("qemu", source, "current-state")
+        f.expect("N09: add a real TPM to the owned source",
+                 f.root("PUT", base + "/config", tpmstate0="disks:1,version=v2.0")[0], 200)
+        read = f.role("Clone", {"VM.Audit", "VM.Clone"})
+        ability = "VM.GuestAgent.Unrestricted" if env["NINE"] else "VM.Monitor"
+        enter = f.role("Enter", {"VM.Audit", "VM.Allocate", "VM.PowerMgmt", ability})
+        store = f.role("Store", {"Datastore.Audit", "Datastore.AllocateSpace"})
+        me, actor = f.user("clone", [(f"/vms/{source}", read), (f"/vms/{target}", enter),
+                                      ("/storage/disks", store)])
+        name = f.tag + "-" + str(target)
+
+        def claim_target():
+            status, config = f.root("GET", f.base("qemu", target) + "/config")
+            if status == 200:
+                assert config.get("name") == name, "clone target ownership changed"
+                assert config.get("description", "").strip() == f.tag, "clone nonce changed"
+                f.guests["qemu", target] = name
+            return status == 200
+
+        def examine(label, wanted, refused=False):
+            api = env["quenvelt"].Api(env["HOST"], env["PORT"], True)
+            api.login(*me, None)
+            get, calls, changed = api.get, [], []
+
+            def stale(*where, **params):
+                if where == (base + "/status/current",):
+                    calls.append(where)
+                    if refused:
+                        raise env["quenvelt"].Refused(500, "controlled status refusal")
+                result = get(*where, **params)
+                if where == ("/cluster/resources",):
+                    result = [{**g, "status": "prelaunch"} if g.get("vmid") == source else g
+                              for g in result]
+                    assert any(g.get("vmid") == source and g["status"] == "prelaunch"
+                               for g in result)
+                    changed.append(source)
+                return result
+
+            api.get = stale
+            report = env["quenvelt"].examine(api, me[0])
+            print(env["quenvelt"].show(report), flush=True)
+            guest = next(g for g in report["guests"] if g["id"] == source)
+            routes = [w for w in guest["ways"] if "clone it" in w["how"]]
+            f.expect(label + ": injected the cluster state", bool(changed), True)
+            f.expect(label + ": reads the owned node status once", len(calls), 1)
+            f.expect(label + ": canonical state", guest["status"], wanted)
+            f.expect(label + ": retains the clone route", bool(routes), True)
+            f.expect(label + ": correct stop prerequisite",
+                     all("once somebody stops it" in w.get("only", "") for w in routes),
+                     wanted != "stopped")
+
+        f.task(f.root, "POST", base + "/status/start")
+        assert env["agent_up"](source, 300), "owned source did not boot"
+        examine("N09 running", "running")
+        examine("N09 unread status", "unknown", refused=True)
+        f.expect("N09: actor cannot stop the source",
+                 actor("POST", base + "/status/stop")[0], 403)
+        f.expect("N09: actor cannot execute in the source",
+                 actor("POST", base + "/agent/exec", command="id")[0], 403)
+        params = dict(newid=target, full=1, storage="disks", name=name, description=f.tag)
+        result = actor.task("POST", base + "/clone", **params)
+        claim_target()  # claim a partial owned create before any assertion or cleanup
+        f.expect("N09: a live TPM clone is really refused", "TPM" in result, True)
+        f.expect("N09: failed clone leaves its reserved destination free",
+                 f.root("GET", "/cluster/nextid", vmid=target)[0], 200)
+        f.stop("qemu", source)
+        examine("N09 stopped", "stopped")
+        result = actor.task("POST", base + "/clone", **params)
+        owned = claim_target()
+        f.expect("N09: clone succeeds after the administrator stops it", result, "OK")
+        f.expect("N09: clone retains its owned labels", owned, True)
+        f.task(actor, "POST", f.base("qemu", target) + "/status/start")
+        f.expect("N09: clone exposes the original disk marker",
+                 f.exec(actor, target, "cat " + path).strip(), expected)
+        f.expect("N09: clone runs the reader as root",
+                 f.exec(actor, target, "id -u").strip(), "0")
+    finally:
+        f.finish()
+
+
 def inactive_helper(env):
     """Re-enable an otherwise powerless helper before granting it group privileges."""
     number = 835840

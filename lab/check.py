@@ -2587,25 +2587,31 @@ def own_cd():
     r, c = look(*me), Client(*me)
     base = "/nodes/pve/qemu/101"
     order = "order=ide2;scsi0"
-    same("own CD: not claimed without the boot order", ways(r, 101), [])
+    seed = "upload a CD image with cloud-init settings, attach it"
+    seed_only = "if cloud-init in it accepts settings from that CD"
+    same("own CD: only data CD without the boot order", ways(r, 101),
+         [seed + " and restart it"])
     same("own CD: puts it in", c("PUT", base + "/config", ide2="local:iso/own.iso,media=cdrom")[0], 200)
     same("own CD: may not change the order", c("PUT", base + "/config", boot=order)[0], 403)
     node(f"qm set 101 --boot '{order}'")
     want = ["upload a CD image that opens the disk by itself and start it from that"]
-    same("own CD: claimed if the CD is first", ways(look(*me), 101), want)
+    same("own CD: claimed if the CD is first", ways(look(*me), 101),
+         [*want, seed + " and restart it"])
     node("qm set 101 --boot order=scsi0 --delete ide2; qm stop 101")
     settle()
     role("NoConsoleVm3", "VM.Audit VM.Config.CDROM VM.Config.Disk")
     me = user("nocd3", ("/vms/101", "NoConsoleVm3"), ("/storage/local", "CdMaker"))
     r, c = look(*me), Client(*me)
-    same("own CD: once somebody starts it", (ways(r, 101), conditions(r, 101)), (want, "if its disk is not encrypted and once somebody starts it"))
+    same("own CD: once somebody starts it", (ways(r, 101), conditions(r, 101)),
+         ([*want, seed], "if its disk is not encrypted and once somebody starts it / " +
+          seed_only + " and once somebody starts it"))
     same("own CD: puts it in without starting", c("PUT", base + "/config", ide2="local:iso/own.iso,media=cdrom")[0], 200)
     same("own CD: changes the order without starting", c("PUT", base + "/config", boot=order)[0], 200)
     same("own CD: may not start it", c("POST", base + "/status/start")[0], 403)
     node("qm set 101 --boot order=scsi0 --delete ide2")
     me = user("nocd2", ("/vms/101", "NoConsoleVm"), ("/storage/local", "CdMaker"))
     r, c = look(*me), Client(*me)
-    same("own CD: claimed", ways(r, 101), want)
+    same("own CD: claimed", ways(r, 101), [*want, seed + " and restart it"])
     same("own CD: no console", c("POST", base + "/termproxy")[0], 403)
     same("own CD: uploads one", upload(c, "local", "tiny.iso", b"x" * 4096), 200)
     same("own CD: puts it in again", c("PUT", base + "/config", ide2="local:iso/own.iso,media=cdrom")[0], 200)
@@ -2627,7 +2633,8 @@ def own_cd():
     me = user("cdbackup", ("/vms/101", "CdByBackup"), ("/storage/local", "CdMaker"), ("/storage/nightly", "PVEDatastoreUser"))
     r, c = look(*me), Client(*me)
     same("own CD: claimed with a backup", (ways(r, 101), conditions(r, 101)),
-         ([want[0] + " with a backup, which restarts it"], "if its disk is not encrypted"))
+         ([want[0] + " with a backup, which restarts it",
+           seed + " and restart it with a backup"], "if its disk is not encrypted / " + seed_only))
     same("own CD: may not stop it", c("POST", base + "/status/stop")[0], 403)
     same("own CD: puts it in while it runs", c("PUT", base + "/config", ide2="local:iso/own.iso,media=cdrom")[0], 200)
     same("own CD: changes the order while it runs", c("PUT", base + "/config", boot=order)[0], 200)
@@ -2755,6 +2762,9 @@ def network_of_the_old_pool():
     archive = None
     for name in ("OldPool2", "OldPool"):
         me = user("netless", ("/pool/zoo", name), ("/pool/lab", "NewPool"), ("/storage", "PVEDatastoreUser"), ("/sdn/zones/localnetwork/vmbr9", "PVESDNUser"))
+        status, current = Client(*me)("GET", "/nodes/pve/qemu/348/status/current")
+        same(f"old pool: {name}: reads current state", status, 200)
+        same(f"old pool: {name}: node says stopped", current.get("status"), "stopped")
         r, c = look(*me), Client(*me)
         same(f"old pool: {name}: claimed", has(r, 348, want), name == "OldPool")
         archive = archive or (same("old pool: backup", c.task("POST", "/nodes/pve/vzdump", vmid=348, storage="nightly", mode="stop"), "OK") or newest_backup(c, 348))
@@ -5710,6 +5720,11 @@ def next_current_template_config():
     next_release.current_template_config(globals())
 
 
+def next_current_guest_state():
+    import next_release
+    next_release.current_guest_state(globals())
+
+
 def next_inactive_helper():
     import next_release
     next_release.inactive_helper(globals())
@@ -5748,6 +5763,7 @@ ISOLATED_CASES = frozenset({
     'next_attached_boot_disk',
     'next_cloud_seed_cd',
     'next_current_template_config',
+    'next_current_guest_state',
     'next_inactive_helper',
     'next_managed_cloud_slots',
     'next_provider_after_groups',
@@ -5780,7 +5796,7 @@ def main():
     same("guest 100 is up", agent_up(100), True)
     same("guest 102 is up", agent_up(102), True)
     only, part = sys.argv[1:], os.environ.get("PART")
-    cases = (next_provider_after_groups, next_managed_cloud_slots,
+    cases = (next_current_guest_state, next_provider_after_groups, next_managed_cloud_slots,
                  next_restore_protection, next_realm_helper,
                  next_inactive_helper, next_restore_pool_start,
                  next_cloud_seed_cd, next_attached_boot_disk, next_current_template_config,
