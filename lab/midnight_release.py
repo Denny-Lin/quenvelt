@@ -22,6 +22,53 @@ def previous_property_tool(current):
     return module
 
 
+def root_denial(env):
+    """Observe the effect of the advertised root ACL grant, not all alternate paths."""
+    from next_release import Fixture
+    number = 835895
+    fixture = Fixture(env, {number})
+    try:
+        base = fixture.make("qemu", number)
+        role = fixture.role("RootGrant", ["Permissions.Modify"])
+        identity, actor = fixture.user("grant", [("/", role)])
+        user = identity[0]
+        paths = ("/access", "/nodes", "/pool", "/sdn", "/storage", "/mapping", "/vms")
+        for denied in (False, True):
+            if denied:
+                fixture.expect("root grant: reset only this user's Administrator entry", fixture.root(
+                    "PUT", "/access/acl", path="/", users=user, roles="Administrator", delete=1)[0], 200)
+                for path in paths:
+                    fixture.expect("root grant: deny only owned account at " + path, fixture.root(
+                        "PUT", "/access/acl", path=path, users=user, roles="NoAccess", propagate=1)[0], 200)
+                    fixture.grants.append((path, user, "NoAccess"))
+            report = env["look"](*identity)
+            advertised = [w for w in report["full_control"]
+                          if w["how"] == "give itself every right" and
+                          "Permissions.Modify on /" in w["needs"]]
+            fixture.expect("root grant: actor can add the owned root entry", actor(
+                "PUT", "/access/acl", path="/", users=user, roles="Administrator", propagate=1)[0], 200)
+            fixture.grants.append(("/", user, "Administrator"))
+            permissions = {}
+            for path in paths:
+                status, value = actor("GET", "/access/permissions", path=path)
+                fixture.expect("root grant: read own resulting rights at " + path, status, 200)
+                permissions[path] = sorted((value or {}).get(path, {}))
+            all_paths = all("Permissions.Modify" in permissions[path] for path in paths)
+            status, detail = actor("GET", base + "/config")
+            fixture.expect("root grant: actual owned guest config permission", status, 403 if denied else 200)
+            # This deletes an absent child entry, so the permission probe changes no ACL.
+            status, detail = actor("PUT", "/access/acl", path=f"/vms/{number}",
+                                   users=user, roles="NoAccess", delete=1)
+            fixture.expect("root grant: actual child ACL permission", status, 403 if denied else 200)
+            unqualified = any(not w.get("only") for w in advertised)
+            print("ROOT_GRANT_OBSERVATION " + json.dumps(dict(
+                denied=denied, advertised=advertised, resulting_permissions=permissions,
+                unqualified=unqualified, every_named_path=all_paths)), flush=True)
+            env["same"]("root grant: advertised grant matches actual named rights", unqualified, all_paths)
+    finally:
+        fixture.finish()
+
+
 def empty_properties(env):
     from next_release import Fixture
     number = 835890
