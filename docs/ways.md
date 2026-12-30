@@ -85,6 +85,11 @@ Restoring over a protected guest first requires removing its protection, with
 can make it. For a restore into another pool, these are the rights before the pool changes.
 For a restore over another existing guest, this right must be on that destination.
 
+When current guest settings can be read, their lock replaces the cluster's cached lock.
+The answer includes waiting for a lock to be removed where the operation needs that.
+If those settings cannot be read, the cached lock still applies. An existing guest-agent
+connection or running root console does not need an unlock just to use it.
+
 Attaching a CD or adding a managed cloud-init drive needs a free drive slot or an ordinary CD
 drive to replace. If all of those slots hold hard disks, replacing a secondary disk drive
 requires `VM.Config.Disk`, and the guest must be able to spare that drive.

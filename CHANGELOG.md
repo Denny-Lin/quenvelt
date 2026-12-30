@@ -2,6 +2,9 @@
 
 ## 0.2.0 — unreleased
 
+- Use readable current guest settings for locks, rather than the cluster's cached lock.
+  Configuration paths retain the unlock prerequisite, obsolete cached locks no longer block
+  them, and an unreadable configuration keeps the cached lock as a fallback.
 - Read the current node status when the cluster lists a transient QMP state, such as
   `prelaunch`, or omits the state. A failed status read remains unknown, so cloning a running
   guest cannot lose its stop prerequisite and a stale state does not hide a valid restore.
