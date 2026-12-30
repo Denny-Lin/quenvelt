@@ -10,6 +10,39 @@ import time
 
 
 @contextlib.contextmanager
+def profile_access(folder, tag, *, profile=Path("/etc/apparmor.d/usr.sbin.slapd"),
+                   local=Path("/etc/apparmor.d/local/usr.sbin.slapd")):
+    """Allow just this private fixture directory and restore the local policy afterwards."""
+    if not profile.exists():
+        yield
+        return
+    assert "local/usr.sbin.slapd" in profile.read_text(), "LDAP profile has no local include"
+    assert not local.is_symlink(), "LDAP local profile must not be a symlink"
+    marker = "# owned-ldap-" + tag
+    name = str(folder.resolve()).replace("\\", "\\\\").replace('"', '\\"')
+    block = f'\n{marker}\n  "{name}/" r,\n  "{name}/**" rwk,\n# end-{marker}\n'
+    existed = local.exists()
+    add = ("import pathlib,sys; p=pathlib.Path(sys.argv[1]); "
+           "s=p.read_text() if p.exists() else ''; "
+           "assert sys.argv[2] not in s; p.write_text(s+sys.argv[2])")
+    remove = ("import pathlib,sys; p=pathlib.Path(sys.argv[1]); s=p.read_text(); "
+              "assert s.count(sys.argv[2])==1; s=s.replace(sys.argv[2],''); "
+              "p.write_text(s) if sys.argv[3]=='1' or s else p.unlink()")
+    subprocess.run(["sudo", "python3", "-c", add, str(local), block], check=True,
+                   capture_output=True, text=True, timeout=20)
+    try:
+        subprocess.run(["sudo", "apparmor_parser", "-r", str(profile)], check=True,
+                       capture_output=True, text=True, timeout=30)
+        yield
+    finally:
+        subprocess.run(["sudo", "python3", "-c", remove, str(local), block, str(int(existed))],
+                       check=True, capture_output=True, text=True, timeout=20)
+        subprocess.run(["sudo", "apparmor_parser", "-r", str(profile)], check=True,
+                       capture_output=True, text=True, timeout=30)
+        assert marker not in (local.read_text() if local.exists() else "")
+
+
+@contextlib.contextmanager
 def provider(tag, password):
     if not re.fullmatch(r"nx[0-9a-f]{10}", tag):
         raise ValueError("an owned fixture tag is required")
@@ -46,7 +79,8 @@ def provider(tag, password):
         credentials.write_text(password)
         subprocess.run(["/usr/sbin/slapadd", "-f", str(config), "-l", str(ldif)],
                        check=True, capture_output=True, text=True, timeout=30)
-        with (folder / "server.log").open("w+") as log:
+        with contextlib.ExitStack() as policies, (folder / "server.log").open("w+") as log:
+            policies.enter_context(profile_access(folder, tag))
             process = subprocess.Popen(["/usr/sbin/slapd", "-f", str(config), "-h",
                                         f"ldap://127.0.0.1:{port}", "-d", "1"],
                                        stdout=log, stderr=subprocess.STDOUT,
