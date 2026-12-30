@@ -3015,9 +3015,19 @@ def vm_ways(rights, config, cd, version, instead=None, image=None):
     if "user=" in str((config or {}).get("cicustom", "")):  # the node takes only this file then
         how = f"{NO_CUSTOM}, {how}"
     adds_drive, installed = None, CLOUDBASE if system.startswith("w") else CLOUD_INIT
-    if {"VM.Config.Cloudinit", "VM.Config.CDROM"} <= rights and re.match("l|w|other", system):
+    room = has_cd_slot(config)
+    replaces = not room and "VM.Config.Disk" in rights
+    for_slot = ["VM.Config.Disk"] if replaces else []
+    spare = "if it can spare a disk drive" if replaces else None
+    if (room or replaces) and {"VM.Config.Cloudinit", "VM.Config.CDROM"} <= rights and (
+        re.match("l|w|other", system)
+    ):
         needs = ["VM.Config.Cloudinit", "VM.Config.CDROM", *power]
-        adds_drive = way(f"add a cloud-init drive, {how}", *needs, only=also(installed, later))
+        if replaces:
+            needs.append("VM.Config.Disk")
+        first = ("replace a secondary disk drive with a cloud-init drive" if replaces else
+                 "add a cloud-init drive")
+        adds_drive = way(f"{first}, {how}", *needs, only=also(installed, spare, later))
     if has_drive or (config is None and not adds_drive):
         drive = installed if has_drive else also("if it has a cloud-init drive", installed)
         if "VM.Config.Cloudinit" in rights:
@@ -3030,9 +3040,9 @@ def vm_ways(rights, config, cd, version, instead=None, image=None):
     before, screen, shows, first = len(ways), screen_of(config), [], ""
     if screen is None and "VM.Config.HWType" in rights:
         screen, shows, first = "", ["VM.Config.HWType"], "delete its setting vga, "
-    if cd and "VM.Config.CDROM" in rights and has_cd_slot(config):
-        (images, own), needs = cd, ["VM.Config.CDROM", *power]
-        only = ENCRYPTED
+    if cd and "VM.Config.CDROM" in rights and (room or replaces):
+        (images, own), needs = cd, ["VM.Config.CDROM", *power, *for_slot]
+        only = also(ENCRYPTED, spare)
         order = [] if starts_from_cd(config or {}) else ["VM.Config.Disk"]
         alone = own and rights.issuperset(order)
         # With a screen, it can choose the CD in the boot menu.
@@ -3043,9 +3053,14 @@ def vm_ways(rights, config, cd, version, instead=None, image=None):
                 only += " and one of the CD images starts a system"
             only = also(only, screen or None)
             how = f"{first}start it from another CD and open its disk"
+            if replaces:
+                how = (f"{first}replace a secondary disk drive with another CD, "
+                       "start it from that and open its disk")
             ways.append(way(how, *needs, "VM.Console", *shows, *images, only=only))
         elif alone:
-            how = "upload a CD image that opens the disk by itself and start it from that"
+            how = "upload a CD image that opens the disk by itself"
+            how += (", replace a secondary disk drive with it and start it from that" if replaces
+                    else " and start it from that")
             how += other
             ways.append(way(how, *needs, *order, *images, only=also(only, later)))
     if image and "VM.Config.Disk" in rights and len(ways) == before:
@@ -3075,7 +3090,7 @@ def vm_ways(rights, config, cd, version, instead=None, image=None):
             only=also(ENCRYPTED, "if it can boot a system from an attached CD", screen or None),
             boot=config,
         ))
-    data_cd = cd and cd[1] and "VM.Config.CDROM" in rights and not has_drive and has_cd_slot(config)
+    data_cd = cd and cd[1] and "VM.Config.CDROM" in rights and not has_drive and (room or replaces)
     if data_cd and re.match("l|other", system):
         # A NoCloud seed is an ordinary, non-bootable ISO. It does not use the
         # node's cloud-init drive or its configuration privilege.
@@ -3085,7 +3100,8 @@ def vm_ways(rights, config, cd, version, instead=None, image=None):
         own_system = starts_from_disk(config or {})
         selects = disk and not own_system and "VM.Config.Disk" in rights
         if own_system or selects or config is None:
-            how = "upload a CD image with cloud-init settings, attach it"
+            how = "upload a CD image with cloud-init settings, "
+            how += "replace a secondary disk drive with it" if replaces else "attach it"
             how += f" and {again}" if again else ""
             choose = ["VM.Config.Disk"] if selects else []
             after = {**config, "boot": f"order={disk}"} if selects else None
@@ -3095,8 +3111,8 @@ def vm_ways(rights, config, cd, version, instead=None, image=None):
             only = f"if {linux}cloud-init in it accepts settings from that CD"
             unknown = "if it has no other cloud-init drive" if config is None else None
             ways.append(way(
-                how, "VM.Config.CDROM", *choose, *power, *cd[0],
-                only=also(only, unknown, later),
+                how, "VM.Config.CDROM", *for_slot, *choose, *power, *cd[0],
+                only=also(only, unknown, spare, later),
                 **({"then": after, "boot": after} if after else {}),
             ))
     if config and screen is not None and {"VM.Config.Disk", "VM.Console"} <= rights:

@@ -15030,6 +15030,58 @@ class Report(unittest.TestCase):
             self.assertNotIn("read files", text)
 
 
+class CloudDriveSlots(unittest.TestCase):
+    def test_ordinary_cd_paths_at_full_capacity_need_a_spare_disk_and_disk_privilege(self):
+        full = {f"{bus}{n}": f"disks:vm-100-disk-{bus}-{n}"
+                for bus, count in (("ide", 4), ("sata", 6), ("scsi", 31)) for n in range(count)}
+        for version, disk, console in itertools.product(
+            ("8.4.21", "9.3.1"), (False, True), (False, True),
+        ):
+            with self.subTest(version=version, disk=disk, console=console):
+                config = {**full, "ostype": "l26", "boot": "order=scsi0", "protection": 1}
+                rights = {"VM.Config.CDROM", "VM.PowerMgmt",
+                          *(["VM.Config.Disk"] if disk else []),
+                          *(["VM.Console"] if console else [])}
+                media = (["Datastore.AllocateTemplate on /storage/iso",
+                          "Datastore.Audit on /storage/iso"], True)
+                found = [w for w in quenvelt.vm_ways(rights, config, media,
+                                                    quenvelt.Release(version))
+                         if "CD" in w["how"]]
+                self.assertEqual(len(found), 2 if disk else 0, found)
+                for step in found:
+                    self.assertIn("VM.Config.Disk", step["needs"])
+                    self.assertIn("if it can spare a disk drive", step["only"])
+                    self.assertNotIn("VM.Config.Options", step["needs"])
+
+    def test_a_new_cloud_drive_needs_room_or_the_right_to_replace_a_disk(self):
+        full = {f"{bus}{n}": f"disks:vm-100-disk-{bus}-{n}"
+                for bus, count in (("ide", 4), ("sata", 6), ("scsi", 31)) for n in range(count)}
+        for version, slot, disk, protected, power in itertools.product(
+            ("8.4.21", "9.3.1"), ("free", "cd", "disk"), (False, True), (False, True),
+            (False, True),
+        ):
+            with self.subTest(version=version, slot=slot, disk=disk, protected=protected,
+                              power=power):
+                config = {**full, "ostype": "l26", "boot": "order=scsi0",
+                          "protection": int(protected)}
+                if slot == "free":
+                    del config["ide2"]
+                elif slot == "cd":
+                    config["ide2"] = "none,media=cdrom"
+                rights = {"VM.Config.Cloudinit", "VM.Config.CDROM",
+                          *(["VM.Config.Disk"] if disk else []),
+                          *(["VM.PowerMgmt"] if power else [])}
+                found = [w for w in quenvelt.vm_ways(rights, config, None,
+                                                    quenvelt.Release(version))
+                         if "cloud-init drive" in w["how"]]
+                self.assertEqual(bool(found), slot != "disk" or disk, found)
+                for step in found:
+                    self.assertEqual("VM.Config.Disk" in step["needs"], slot == "disk")
+                    self.assertEqual("if it can spare a disk drive" in step["only"],
+                                     slot == "disk")
+                    self.assertEqual(quenvelt.LATER in step["only"], not power)
+
+
 class RestoreProtection(unittest.TestCase):
     def test_protection_can_be_cleared_before_restoring_into_a_pool(self):
         for version, protected, options in itertools.product(
