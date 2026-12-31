@@ -1,6 +1,6 @@
 # Changes
 
-## 0.2.0 — unreleased
+## 0.2.0
 
 - Report a denied pool-list read instead of silently losing ways through pools.
 - Follow delegated pool roles into nested pools when another account can use them.
@@ -39,3 +39,7 @@
 - Recognize booting another already-attached disk without requiring image-upload rights.
   Keep the usable administrator login and unencrypted data disks as conditions.
 - Include the contributor agreement linked from the contribution guide in source distributions.
+
+Windows guest and Cloudbase-Init validation completed on Proxmox VE 8. Full
+validation on Proxmox VE 9 remains pending after Windows setup timed out in the
+GitHub Actions test environment. See [issue #3](https://github.com/Denny-Lin/quenvelt/issues/3).
