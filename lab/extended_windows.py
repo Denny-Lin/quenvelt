@@ -269,13 +269,23 @@ def main():
         check("Windows fixture ID unused", number not in {int(r["vmid"]) for r in rows})
         nested_kvm = node.run("test -c /dev/kvm", check=False).returncode == 0
         result["nested_kvm_available"] = nested_kvm
+        requested_cpu = os.environ.get("WINDOWS_GUEST_CPU", "host")
+        assert requested_cpu in {"host", "x86-64-v2-AES"}, "unsupported fixture CPU model"
+        guest_cpu = requested_cpu if nested_kvm else "qemu64"
+        result["requested_guest_cpu"] = requested_cpu
         task(root, "POST", "/nodes/pve/qemu", vmid=number, name=name, description=nonce,
              ostype="win10", memory=4096, cores=2, sockets=1,
-             kvm=int(nested_kvm), cpu="host" if nested_kvm else "qemu64", agent=1,
+             kvm=int(nested_kvm), cpu=guest_cpu, agent=1,
              sata0="disks:64,format=qcow2", sata1=f"local:iso/{nonce}-setup.iso,media=cdrom",
              ide2=f"local:iso/{nonce}-windows.iso,media=cdrom", net0="e1000,bridge=vmbr0",
              boot="order=ide2;sata0")
         made_vm = True
+        config_status, guest_config = root("GET", f"/nodes/pve/qemu/{number}/config")
+        assert config_status == 200 and isinstance(guest_config, dict), (config_status, guest_config)
+        recorded_cpu = str(guest_config.get("cpu", "")).split(",", 1)[0]
+        check("Windows fixture CPU model applied", config_status == 200 and recorded_cpu in
+              {guest_cpu, "cputype=" + guest_cpu}, observed_cpu=recorded_cpu)
+        result["guest_cpu"] = guest_config["cpu"]
         tunnel = subprocess.Popen(["ssh", "-N", "-i", str(node.key), "-p", "2222",
             "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
             "-o", "LogLevel=ERROR", "-o", "ExitOnForwardFailure=yes",
@@ -302,7 +312,8 @@ def main():
                 metadata.write_text(json.dumps(dict(seconds=elapsed, text=observed,
                     last_preflight_observation=connection,
                     source_sha256=result["source_sha256"], pve_version=result["pve_version"],
-                    nested_kvm=result["nested_kvm_available"], phase="boot; no acceptance claim"), indent=2) + "\n")
+                    nested_kvm=result["nested_kvm_available"], guest_cpu=result.get("guest_cpu"),
+                    phase="boot; no acceptance claim"), indent=2) + "\n")
                 uploaded = command([os.environ.get("WINDOWS_CHECKPOINT_NODE", "node"), "lab/windows-action/upload.mjs",
                     f"windows-{os.environ['PVE']}-{nonce}-boot-{elapsed}", str(path), str(metadata)],
                     timeout=180, check=False)

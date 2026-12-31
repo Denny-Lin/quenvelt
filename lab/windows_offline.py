@@ -44,6 +44,7 @@ try:
     result['partition_table']=layout.stdout.decode('utf-8','replace')
     result['partitions']=[]
     paths=('/Windows/Panther/setuperr.log','/Windows/Panther/setupact.log',
+           '/Windows/Panther/UnattendGC/setuperr.log','/Windows/Panther/UnattendGC/setupact.log',
            '/$WINDOWS.~BT/Sources/Panther/setuperr.log',
            '/$WINDOWS.~BT/Sources/Panther/setupact.log',
            '/extended/bootstrap-error.txt','/extended/bootstrap.log',

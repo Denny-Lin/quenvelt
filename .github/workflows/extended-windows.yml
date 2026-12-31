@@ -11,6 +11,11 @@ on:
         type: choice
         default: both
         options: [both, "8", "9", input]
+      guest_cpu:
+        description: Windows guest CPU model
+        type: choice
+        default: host
+        options: [host, x86-64-v2-AES]
 
 permissions:
   contents: read
@@ -45,6 +50,7 @@ jobs:
         pve: ${{ fromJSON(inputs.pve == '8' && '["8"]' || inputs.pve == '9' && '["9"]' || '["8","9"]') }}
     env:
       PVE: ${{ matrix.pve }}
+      WINDOWS_GUEST_CPU: ${{ inputs.guest_cpu || 'host' }}
     steps:
       - uses: actions/checkout@v7
         with:
