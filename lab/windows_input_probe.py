@@ -29,12 +29,20 @@ exec(compile(ast.Module(body=[function], type_ignores=[]), str(source), "exec"),
 for body, expected in (("@{value='42'}", {"value": "42"}), ("'written'", "written")):
     actual = scope["powershell"](None, 0, body)
     assert actual == expected, (actual, expected)
+parser_bodies = []
 for name in ("runtime_observation",):
     node = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name)
     body = next(statement.value.value for statement in node.body
                 if isinstance(statement, ast.Assign)
                 and any(isinstance(target, ast.Name) and target.id == "script"
                         for target in statement.targets))
+    parser_bodies.append((name, body))
+waiting = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "wait_windows")
+preflight = next(node for node in ast.walk(waiting) if isinstance(node, ast.Call)
+                 and isinstance(node.func, ast.Name) and node.func.id == "win_login")
+assert isinstance(preflight.args[1], ast.Constant) and isinstance(preflight.args[1].value, str)
+parser_bodies.append(("preflight_state", preflight.args[1].value))
+for name, body in parser_bodies:
     encoded = base64.b64encode(body.encode("utf-8")).decode("ascii")
     validator = ("$s=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + encoded + "')); "
         "$t=$null;$e=$null;[System.Management.Automation.Language.Parser]::ParseInput($s,[ref]$t,[ref]$e)|Out-Null; "

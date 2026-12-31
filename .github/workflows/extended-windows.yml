@@ -16,6 +16,16 @@ on:
         type: choice
         default: host
         options: [host, x86-64-v2-AES]
+      guest_disk_cache:
+        description: Windows guest disk cache policy
+        type: choice
+        default: none
+        options: [none, writeback]
+      boot_minutes:
+        description: Initial Windows installation and bootstrap budget
+        type: choice
+        default: "180"
+        options: ["180", "240"]
 
 permissions:
   contents: read
@@ -37,6 +47,16 @@ jobs:
             $parseErrors | Format-List
             throw 'The Server bootstrap script has syntax errors'
           }
+          $bootstrap = Get-Content -LiteralPath 'lab/windows_setup.ps1' -Raw
+          $ready = [regex]::Match($bootstrap, '(?ms)^\s*\$ready = @''\r?\n(?<body>.*?)^''@')
+          if (-not $ready.Success) { throw 'The startup readiness script is missing' }
+          $tokens = $null
+          $parseErrors = $null
+          [System.Management.Automation.Language.Parser]::ParseInput($ready.Groups['body'].Value, [ref]$tokens, [ref]$parseErrors) | Out-Null
+          if ($parseErrors.Count -gt 0) {
+            $parseErrors | Format-List
+            throw 'The startup readiness script has syntax errors'
+          }
       - name: Exercise only the native PowerShell input wrapper
         run: python lab/windows_input_probe.py
   windows-guest:
@@ -51,6 +71,8 @@ jobs:
     env:
       PVE: ${{ matrix.pve }}
       WINDOWS_GUEST_CPU: ${{ inputs.guest_cpu || 'host' }}
+      WINDOWS_GUEST_DISK_CACHE: ${{ inputs.guest_disk_cache || 'none' }}
+      WINDOWS_BOOT_MINUTES: ${{ inputs.boot_minutes || '180' }}
     steps:
       - uses: actions/checkout@v7
         with:

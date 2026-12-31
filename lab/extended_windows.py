@@ -69,9 +69,13 @@ def wait_windows(root, number, secret, *, seconds=10800, checkpoint=None):
     rejected_since = None
     while time.monotonic() - began < seconds:
         try:
-            state = win_login(secret, "if(Test-Path C:\\extended\\bootstrap-error.txt){"
-                "@{stage='failed';error=(Get-Content C:\\extended\\bootstrap-error.txt -Raw)}|ConvertTo-Json -Compress"
-                "} elseif(Test-Path C:\\extended\\ready.json){Get-Content C:\\extended\\ready.json -Raw}")
+            state = win_login(secret, "$problem=@('C:\\extended\\bootstrap-error.txt',"
+                "'C:\\extended\\ready-error.txt')|Where-Object {Test-Path -LiteralPath $_}|Select-Object -First 1;"
+                "if($problem){@{stage='failed';error=(Get-Content -LiteralPath $problem -Raw)}|ConvertTo-Json -Compress"
+                "} elseif(Test-Path C:\\extended\\ready.json){Get-Content C:\\extended\\ready.json -Raw} else {"
+                "@{stage='initializing';agent_install_log=[bool](Test-Path C:\\extended\\qemu-ga.msi.log);"
+                "cloudbase_install_log=[bool](Test-Path C:\\extended\\cloudbase.msi.log);"
+                "ready_script=[bool](Test-Path C:\\extended\\ready.ps1)}|ConvertTo-Json -Compress}")
         except InvalidCredentialsError as error:
             now = time.monotonic()
             if rejected_since is None:
@@ -94,7 +98,7 @@ def wait_windows(root, number, secret, *, seconds=10800, checkpoint=None):
                         return parsed
                     last = "WinRM ready marker present; guest-agent ping status=" + str(status)
                 else:
-                    last = "WinRM connected; bootstrap stage=" + str(parsed.get("stage"))
+                    last = "WinRM connected; bootstrap state=" + json.dumps(parsed, sort_keys=True)
             else:
                 last = "WinRM connected; no bootstrap error or ready marker yet"
         if time.monotonic() - last_log > 60:
@@ -271,12 +275,18 @@ def main():
         result["nested_kvm_available"] = nested_kvm
         requested_cpu = os.environ.get("WINDOWS_GUEST_CPU", "host")
         assert requested_cpu in {"host", "x86-64-v2-AES"}, "unsupported fixture CPU model"
+        disk_cache = os.environ.get("WINDOWS_GUEST_DISK_CACHE", "none")
+        assert disk_cache in {"none", "writeback"}, "unsupported fixture disk cache"
+        boot_minutes = int(os.environ.get("WINDOWS_BOOT_MINUTES", "180"))
+        assert boot_minutes in {180, 240}, "unsupported fixture boot budget"
+        result["requested_disk_cache"] = disk_cache
+        result["boot_budget_minutes"] = boot_minutes
         guest_cpu = requested_cpu if nested_kvm else "qemu64"
         result["requested_guest_cpu"] = requested_cpu
         task(root, "POST", "/nodes/pve/qemu", vmid=number, name=name, description=nonce,
              ostype="win10", memory=4096, cores=2, sockets=1,
              kvm=int(nested_kvm), cpu=guest_cpu, agent=1,
-             sata0="disks:64,format=qcow2", sata1=f"local:iso/{nonce}-setup.iso,media=cdrom",
+             sata0=f"disks:64,format=qcow2,cache={disk_cache}", sata1=f"local:iso/{nonce}-setup.iso,media=cdrom",
              ide2=f"local:iso/{nonce}-windows.iso,media=cdrom", net0="e1000,bridge=vmbr0",
              boot="order=ide2;sata0")
         made_vm = True
@@ -286,6 +296,12 @@ def main():
         check("Windows fixture CPU model applied", config_status == 200 and recorded_cpu in
               {guest_cpu, "cputype=" + guest_cpu}, observed_cpu=recorded_cpu)
         result["guest_cpu"] = guest_config["cpu"]
+        disk = str(guest_config.get("sata0", ""))
+        cache = re.search(r"(?:^|,)cache=([^,]+)", disk)
+        actual_cache = cache.group(1) if cache else "none"
+        check("Windows fixture disk cache applied", bool(disk) and actual_cache == disk_cache,
+              observed_cache=actual_cache)
+        result["disk_cache"] = actual_cache
         tunnel = subprocess.Popen(["ssh", "-N", "-i", str(node.key), "-p", "2222",
             "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
             "-o", "LogLevel=ERROR", "-o", "ExitOnForwardFailure=yes",
@@ -313,6 +329,7 @@ def main():
                     last_preflight_observation=connection,
                     source_sha256=result["source_sha256"], pve_version=result["pve_version"],
                     nested_kvm=result["nested_kvm_available"], guest_cpu=result.get("guest_cpu"),
+                    disk_cache=result.get("disk_cache"), boot_budget_minutes=boot_minutes,
                     phase="boot; no acceptance claim"), indent=2) + "\n")
                 uploaded = command([os.environ.get("WINDOWS_CHECKPOINT_NODE", "node"), "lab/windows-action/upload.mjs",
                     f"windows-{os.environ['PVE']}-{nonce}-boot-{elapsed}", str(path), str(metadata)],
@@ -327,7 +344,7 @@ def main():
             if observed and re.search(r"operating system wasn.t found", observed, re.I):
                 raise RuntimeError("Windows returned to its no-OS boot screen during setup")
 
-        state = wait_windows(root, number, initial, checkpoint=boot_screen)
+        state = wait_windows(root, number, initial, seconds=60 * boot_minutes, checkpoint=boot_screen)
         result["windows_boot"] = state
         identity = powershell(root, number, "@{sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;os=(Get-CimInstance Win32_OperatingSystem).Caption;build=(Get-CimInstance Win32_OperatingSystem).BuildNumber}")
         check("real Windows Server and SYSTEM", identity["sid"] == "S-1-5-18"

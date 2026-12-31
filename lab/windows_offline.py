@@ -22,7 +22,7 @@ def setup_logs(node, root, number, name, nonce, secrets_in_use):
     node.run("set -eu; DEBIAN_FRONTEND=noninteractive apt-get -qy install ntfs-3g >/dev/null; "
              "modprobe nbd max_part=16")
     script = r'''
-import json,subprocess,sys,time
+import json,re,subprocess,sys,time
 from pathlib import Path
 disk=Path(sys.argv[1]).resolve()
 assert disk.is_file() and disk.suffix=='.qcow2'
@@ -48,6 +48,8 @@ try:
            '/$WINDOWS.~BT/Sources/Panther/setuperr.log',
            '/$WINDOWS.~BT/Sources/Panther/setupact.log',
            '/extended/bootstrap-error.txt','/extended/bootstrap.log',
+           '/extended/qemu-ga.msi.log','/extended/cloudbase.msi.log',
+           '/extended/ready.ps1','/extended/ready-error.txt',
            '/extended/ready.json','/extended/cloudbase.log',
            '/Program Files/Cloudbase Solutions/Cloudbase-Init/conf/cloudbase-init.conf',
            '/Program Files/Cloudbase Solutions/Cloudbase-Init/conf/cloudbase-init-unattend.conf',
@@ -64,7 +66,12 @@ try:
             data=captured.stdout
             encoding='utf-16' if data.startswith((b'\xff\xfe',b'\xfe\xff')) else 'utf-8'
             text=data.decode(encoding,'replace')
-            row['logs'].append({'path':path,'bytes':len(data),'tail':'\n'.join(text.splitlines()[-80:])[-18000:]})
+            tail=text.splitlines()[-80:]
+            if path.endswith('.msi.log'):
+                tail=['[credential-related diagnostic line redacted]' if re.search(
+                    r'password|passwd|pwd|secret|token|credential|private.?key', line, re.I) else line
+                    for line in tail]
+            row['logs'].append({'path':path,'bytes':len(data),'tail':'\n'.join(tail)[-18000:]})
         result['partitions'].append(row)
 finally:
     if owned:
@@ -78,7 +85,7 @@ print(json.dumps(result))
         encoded = encoded.replace(secret, "[redacted]")
     value = json.loads(encoded)
     value["hardware"] = {key: config[key] for key in
-        ("bios", "machine", "cpu", "memory", "cores", "kvm", "boot", "ostype") if key in config}
+        ("bios", "machine", "cpu", "memory", "cores", "kvm", "boot", "ostype", "sata0") if key in config}
     value["kernel_tail"] = node.run("journalctl -k -b --no-pager -n 80", check=False).stdout
     encoded = json.dumps(value, ensure_ascii=False, indent=2)
     for secret in secrets_in_use:

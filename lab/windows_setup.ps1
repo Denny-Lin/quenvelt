@@ -52,12 +52,17 @@ debug=true
     Set-Content -Path $config -Value $ini -Encoding Ascii
     $ready = @'
 $ErrorActionPreference='Stop'
+try {
 Start-Sleep -Seconds 20
 $agent=Get-Service | Where-Object { $_.Name -like '*qemu*' } | Select-Object -First 1
 if (-not $agent) { throw 'No QEMU guest agent service' }
 Start-Service $agent.Name
 Start-Service WinRM
 @{stage='ready';os=(Get-CimInstance Win32_OperatingSystem).Caption;build=(Get-CimInstance Win32_OperatingSystem).BuildNumber;boot=(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('o')} | ConvertTo-Json -Compress | Set-Content C:\extended\ready.json -Encoding Ascii
+} catch {
+    $_ | Out-String | Set-Content C:\extended\ready-error.txt -Encoding Ascii
+    throw
+}
 '@
     Set-Content C:\extended\ready.ps1 -Value $ready -Encoding Ascii
     $action = New-ScheduledTaskAction -Execute powershell.exe -Argument '-NoProfile -ExecutionPolicy Bypass -File C:\extended\ready.ps1'
