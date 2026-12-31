@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Copyright (C) 2026 Hungyu Lin
 # SPDX-License-Identifier: GPL-3.0-or-later
+# Project: https://github.com/Denny-Lin/quenvelt
 """Show how far one Proxmox VE account or API token can reach.
 
 It logs in with the account you give it, reads the permissions and answers three
@@ -224,6 +225,9 @@ Source = collections.namedtuple(
 # to make it, a condition, if a guest has to be stopped first, and the rights while it is made.
 Place = collections.namedtuple("Place", "words name rights needs known stop during number",
                                defaults=[None])
+# Rights on a copy, those used before it exists in its destination, the condition, and
+# the rights on a later clone. inline starts a restore before its pool rights change.
+Opening = collections.namedtuple("Opening", "inside more only final inline", defaults=[None, False])
 # A guest that opens the disks of others: the privileges on it, what else it takes to get in, a
 # condition, for a container see users_of, all privileges on it, the settings if it is a new guest
 # or if the way into it changed them, if it did so, see plug, and this way. number keeps
@@ -915,6 +919,20 @@ class World:
             here["token", who] = {"Administrator": True}
         return self.changed(acl={**self.acl, path: {**self.acl.get(path, {}), **here}})
 
+    def can_control(self, who):
+        """Can a root grant reach every known path, including deeper overrides?"""
+        if who == "root@pam":
+            return True
+        if "Permissions.Modify" not in self.privs(who, "/") or self.wrong:
+            return False
+        after = self.with_entry(who, "/")
+        paths = after.paths() | after.tops()
+        for path in sorted(paths, key=lambda path: (path.count("/"), path)):
+            if "Permissions.Modify" not in after.privs(who, path):
+                return False
+            after = after.with_entry(who, path)
+        return all("Permissions.Modify" in after.privs(who, path) for path in after.sample())
+
     def without_group(self, name):
         """Deleting a group also removes its permissions, but leaves its users in place."""
         acl = {path: {owner: here[owner] for owner in here if owner != ("group", name)}
@@ -930,7 +948,7 @@ class World:
             groups = self.of[who]
         return {("token" if token_of(who) else "user", who)}, {("group", name) for name in groups}
 
-    def roles_on(self, who, path, groups=None):
+    def roles_on(self, who, path, groups=None, conservative=False):
         """The roles of an account on a path, and if they are propagated. Not those of pools.
 
         groups replaces the groups that it is in.
@@ -945,13 +963,14 @@ class World:
                 for owner in owners & set(here):
                     for role, stays in here[owner].items():
                         if stays or end == len(parts):
-                            new[role] = new.get(role) or stays
+                            new[role] = (new.get(role, True) and stays if conservative
+                                         else new.get(role) or stays)
                 if new:
                     found = new
                     break
         return {"NoAccess": False} if "NoAccess" in found else found
 
-    def privs(self, who, path, pools=None):
+    def privs(self, who, path, pools=None, delegation=False):
         """The privileges on a path, and if they are propagated. pools replaces its pools."""
         if who == "root@pam":
             return dict.fromkeys(self.roles["Administrator"], True)
@@ -959,14 +978,14 @@ class World:
             return {}
         token, more = token_of(who), None
         if token:
-            more = self.privs(user_of(who), path, pools)
+            more = self.privs(user_of(who), path, pools, delegation=delegation)
             if not self.limited.get(who, True):
                 return more
         pools = self.pools_of(path) if pools is None else pools
-        roles, others = self.roles_on(who, path), {}
+        roles, others = self.roles_on(who, path, conservative=delegation), {}
         for name in pools:
             name = UNUSED if name is None else name
-            others.update(self.roles_on(who, f"/pool/{name}"))
+            others.update(self.roles_on(who, f"/pool/{name}", conservative=delegation))
         if "NoAccess" not in roles:
             roles = {**dict.fromkeys(others, False), **roles}
         found = {}
@@ -1497,6 +1516,20 @@ def delegates(path, mine):
     return f"{name} on {path}" if name in mine else None
 
 
+ROOT_ENTRIES = (
+    "if no deeper permission entry takes away Permissions.Modify after it gives itself rights on /"
+)
+
+
+def root_condition(world, who):
+    """What a root grant still depends on when some group memberships are hidden."""
+    if world is None:
+        return ROOT_ENTRIES
+    after = world.with_entry(who, "/")
+    held = {name for path in world.acl for name in after.may_count(who, path)}
+    return f"if {not_in(user_of(who), held)}" if held else None
+
+
 def full_control(api, user, rights, version):
     """Ways to get every right on every object.
 
@@ -1507,8 +1540,10 @@ def full_control(api, user, rights, version):
     maybe, version = {"groups": [], "users": [], "tokens": []}, Release(version)
     if user == "root@pam":
         return [way("this is root@pam, the built-in administrator")], maybe
-    if "Permissions.Modify" in rights.ask("/"):
-        return [way("give itself every right", "Permissions.Modify on /")], maybe
+    world = rights.world
+    if "Permissions.Modify" in rights.ask("/") and (world is None or world.can_control(user)):
+        only = root_condition(world, user)
+        return [way("give itself every right", "Permissions.Modify on /", only=only)], maybe
 
     token = token_of(user)
     me = user_of(user)
@@ -1552,8 +1587,21 @@ def full_control(api, user, rights, version):
         special = [privs_of(name) for name in roles if is_special(name)]
         return bool(mine.difference(*(privs for privs in special if privs <= mine)))
 
-    itself = way("put every right into its own role on /, which is not built in", editor)
-    if editor and can_grow(rights.ask("/"), limited):
+    own = set(world.roles_on(user, "/")) if world else set()
+    if world and token:
+        own = own | set(world.roles_on(me, "/")) if limited else set(world.roles_on(me, "/"))
+    own -= set(world.built_in) if world else set()
+    grows = world and editor and world.changed(roles={
+        name: world.roles["Administrator"] if name in own else privs
+        for name, privs in world.roles.items()
+    })
+    itself = way("put every right into its own role on /, which is not built in", editor,
+                 only=root_condition(grows, user))
+    if len(own) > 1:
+        itself["how"] = "put every right into the roles " + " and ".join(sorted(own))
+    if editor and can_grow(rights.ask("/"), limited) and (
+        world is None or grows and grows.can_control(user)
+    ):
         return [itself], maybe
 
     def gain(account, names, path="/"):
@@ -1579,6 +1627,15 @@ def full_control(api, user, rights, version):
             if not own or not changes:
                 return None
             fill.append(own[0])
+        if world is not None and path == "/":
+            after = world.changed(
+                roles={name: world.roles["Administrator"] if name in fill else privs
+                       for name, privs in world.roles.items()},
+                groups={name: users - {account} | ({account} if name in names else set())
+                        for name, users in world.groups.items()},
+            )
+            if not after.can_control(user if token and account == me else account):
+                return None
         return sorted(set(fill))
 
     grown = {}  # where it only has a right after a change of its own role, and where that one is
@@ -1733,6 +1790,10 @@ def full_control(api, user, rights, version):
             continue
         there = rights_of(name, "/") if sees else set()
         grows = "Permissions.Modify" not in there
+        if sees and world is not None:
+            its = {group for group in groups if name in groups[group]}
+            if gain(name, its) is None:
+                continue
         if sees and grows:
             changes = editor or held(rights_of(name, "/access"), "Sys.Modify")
             its = {group for group in groups if name in groups[group]}
@@ -1952,10 +2013,13 @@ class Climb:
         not get all of these rights itself below that path, or the other account has more to add.
         """
         world, who, found = state.world, state.who, []
-        paths = world.paths()
+        paths = world.paths() | {f"/pool/{name}" for name in world.names}
         accounts = self.users.union(*(world.groups[name] for name in self.strong))
         for path in sorted(world.tops() | paths):
-            mine, after = world.privs(who, path), world
+            # Conflicting propagation flags for the same role in two groups can
+            # depend on server iteration order. Only a propagated lower bound is
+            # sufficient for delegating a role with propagation.
+            mine, after = world.privs(who, path, delegation=True), world
             right = "Permissions.Modify" if "Permissions.Modify" in mine else None
             if right:
                 right, roles = f"{right} on {path}", {"Administrator": True}
@@ -1966,16 +2030,25 @@ class Climb:
                     right = None
                 able = {n for n, names in world.roles.items() if names and names <= mine.keys()}
                 for name in sorted(able, key=lambda n: (-len(world.roles[n]), n)) if right else ():
-                    if not world.roles[name] <= world.of_roles(roles):
-                        roles[name] = all(mine[privilege] for privilege in world.roles[name])
+                    spread = all(mine[privilege] for privilege in world.roles[name])
+                    covered = {role for role in roles if roles[role] or not spread}
+                    if not world.roles[name] <= world.of_roles(covered):
+                        roles[name] = spread
             what, down = world.of_roles(roles), f"{path.rstrip('/')}/"
             below = [p for p in paths if p.startswith(down)] if any(roles.values()) else []
             for member, pools in world.pools.items() if path in ("/", "/pool") else ():
                 below += [member] if pools else []
             if path.startswith("/pool/"):
-                below += [p for p, pools in world.pools.items() if path[len("/pool/") :] in pools]
+                name = path[len("/pool/") :]
+                below += [p for p, pools in world.pools.items()
+                          if name in pools or any(roles.values()) and any(
+                              pool.startswith(name + "/") for pool in pools)]
+            given = world.changed(acl={**world.acl, path: {
+                **world.acl.get(path, {}), ("user", ""): roles,
+            }})
             bypasses = any(
-                {name for name in what if asked(p, name)} - after.privs(who, p).keys()
+                {name for name in given.privs("", p) if asked(p, name)}
+                - after.privs(who, p).keys()
                 for p in below
                 if p not in world.wrong
             )
@@ -2180,9 +2253,12 @@ class Climb:
         strong = self.users.union(*(world.groups[name] for name in self.strong), {"root@pam"})
         strong -= {name for kind, name in world.gone if kind == "user"}
         others = [name for name in self.accounts if name not in strong and name != me]
-        others = [name for name in others if over(name) and not switched_off(self.accounts[name])]
+        # User.Modify can also re-enable a helper or clear its expiry. Its inactive
+        # state is kept as a prerequisite when making the token or logging in below.
+        others = [name for name in others if over(name)]
+        others.sort(key=lambda name: (bool(switched_off(self.accounts[name])), name))
         if not passwords:  # it cannot create a user, but maybe put another one into a group
-            strong.update(sorted(others)[:1])
+            strong.update(others[:1])
 
         def in_groups(name):
             """This state and those after a change of the groups of a user, if that can matter."""
@@ -2238,12 +2314,12 @@ class Climb:
                             yield self.next(prepared, f"log in as {name}", who=name,
                                             no_password=False)
 
-        def asks(name):
+        def asks(name, there):
             """May this user change others? Proxmox asks for the password of the user then."""
             top, changes = "/access/groups", {"Permissions.Modify", "Sys.Modify", "User.Modify"}
-            paths = ["/access", top, *(path for path in world.acl if path.startswith(top))]
-            whole = "Permissions.Modify" in world.privs(name, "/")  # it does not need to
-            return not whole and any(changes & world.privs(name, path).keys() for path in paths)
+            paths = ["/access", top, *(path for path in there.acl if path.startswith(top))]
+            whole = "Permissions.Modify" in there.privs(name, "/")  # it does not need to
+            return not whole and any(changes & there.privs(name, path).keys() for path in paths)
 
         by_realm, joins = self.passwords.joins(rights, self.strong)
         newer, can_name = self.release.has(OPENID_GROUPS), self.release.since(OPENID_GROUPS)
@@ -2266,7 +2342,13 @@ class Climb:
                         yield words, with_groups(name, chosen, True)
 
         logins = self.users.union(*(world.groups[name] for name in self.strong))
-        outside = self.passwords.elsewhere(rights, logins)
+        outside = self.passwords.elsewhere(rights, logins | set(others))
+        helpers = {}
+        for name in others:
+            realm = name.rpartition("@")[2]
+            if realm in outside:
+                helpers.setdefault(realm, name)
+        logins.update(helpers.values())
         if passwords and not state.no_password or self.refused is not True or self.older:
             self.blind |= world.unseen & set(editable)
         if outside:
@@ -2284,11 +2366,20 @@ class Climb:
                     )
             elif realm in outside and (right or not off):
                 removes = right and not state.no_password
-                tries = list(self.passwords.by_server(name, off, right, removes, asks(name)))
-                just_groups = not tries[0][2]
-                if just_groups:  # OpenID is only better here if the groups change with the login
-                    tries.append((self.passwords.sends(realm, "openid"), tries[0][1], True))
-                for (did, only, none), before in itertools.product(tries, in_groups(name)):
+                choices = []
+                for before in in_groups(name):
+                    needs_password = asks(name, before.world)
+                    tries = list(self.passwords.by_server(
+                        name, off, right, removes, needs_password,
+                    ))
+                    just_groups = not tries[0][2]
+                    if just_groups:  # OpenID is only better if the groups change with the login
+                        tries.append((self.passwords.sends(realm, "openid"), tries[0][1], True))
+                    choices.extend((index, choice, before, just_groups)
+                                   for index, choice in enumerate(tries))
+                # Keep the preference between providers across the prepared group states.
+                for _, choice, before, just_groups in sorted(choices, key=lambda each: each[0]):
+                    did, only, none = choice
                     needs = [outside[realm], *([right] if off or "remove " in did else [])]
                     there = [("", before.world)]
                     for words, after in said(name, realm) if none and before is state else there:
@@ -2405,7 +2496,7 @@ class Climb:
 
             tries, known = 0, [(look(mine), state.world.acl) for state, mine in seen]
             for number, (state, mine) in enumerate(seen):
-                if ("/", "Permissions.Modify") in mine:
+                if state.world.can_control(state.who):
                     continue
                 others = known[:number] + known[number + 1 :] if briefly else ()
                 if beaten(*known[number], others):
@@ -2419,7 +2510,7 @@ class Climb:
                         continue
                     seen.append((new, then))
                     known.append((look(then), new.world.acl))
-                    if ("/", "Permissions.Modify") in then:
+                    if new.world.can_control(new.who):
                         if new.only not in {state.only for state in full}:
                             full.append(new)
                         if not new.only:
@@ -2460,6 +2551,7 @@ class Climb:
         last = dict(last or {"how": None, "needs": []})
         did = filter(None, [*(did or put for did in state.did), last["how"]])
         only = also(state.only, last.pop("only", None))
+        only = re.sub(MADE_UP, "this new user", only)
         did = re.sub(MADE_UP, "this new user", " and ".join(did))
         return {**last, **way(did, *state.needs, *last["needs"], only=only)}
 
@@ -2801,6 +2893,8 @@ def parts_of(setting, first=""):
     """
     parts = {}
     for part in str(setting).split(","):
+        if not part.strip():
+            continue
         name, named, value = part.partition("=")
         parts.setdefault(name if named else first, value if named else part)
     return parts
@@ -2894,6 +2988,25 @@ def starts_from_cd(config):
     return bool(re.match("(legacy=)?d", boot))
 
 
+def starts_from_disk(config):
+    """Is an installed disk among the enabled boot devices? A data CD cannot replace it."""
+    disk = system_disk(config)
+    if not disk or is_cd(config[disk]) or file_of(config[disk]) in ("", "none", "cdrom"):
+        return False
+    boot = parts_of(config.get("boot", ""), "legacy")
+    if "order" in boot:
+        return disk in boot["order"].split(";")
+    return "boot" not in config or "c" in boot.get("legacy", "")
+
+
+def has_cd_slot(config):
+    """Can it add or replace a CD without taking an attached hard disk away?"""
+    return config is None or any(
+        f"{bus}{number}" not in config or is_cd(config[f"{bus}{number}"])
+        for bus, count in (("ide", 4), ("sata", 6), ("scsi", 31)) for number in range(count)
+    )
+
+
 def on_one_of(nodes):
     """The condition that a guest is on one of these nodes."""
     names = nodes if len(nodes) < 6 else [*nodes[:4], f"one of {len(nodes) - 4} others"]
@@ -2984,9 +3097,19 @@ def vm_ways(rights, config, cd, version, instead=None, image=None):
     if "user=" in str((config or {}).get("cicustom", "")):  # the node takes only this file then
         how = f"{NO_CUSTOM}, {how}"
     adds_drive, installed = None, CLOUDBASE if system.startswith("w") else CLOUD_INIT
-    if {"VM.Config.Cloudinit", "VM.Config.CDROM"} <= rights and re.match("l|w|other", system):
+    room = has_cd_slot(config)
+    replaces = not room and "VM.Config.Disk" in rights
+    for_slot = ["VM.Config.Disk"] if replaces else []
+    spare = "if it can spare a disk drive" if replaces else None
+    if (room or replaces) and {"VM.Config.Cloudinit", "VM.Config.CDROM"} <= rights and (
+        re.match("l|w|other", system)
+    ):
         needs = ["VM.Config.Cloudinit", "VM.Config.CDROM", *power]
-        adds_drive = way(f"add a cloud-init drive, {how}", *needs, only=also(installed, later))
+        if replaces:
+            needs.append("VM.Config.Disk")
+        first = ("replace a secondary disk drive with a cloud-init drive" if replaces else
+                 "add a cloud-init drive")
+        adds_drive = way(f"{first}, {how}", *needs, only=also(installed, spare, later))
     if has_drive or (config is None and not adds_drive):
         drive = installed if has_drive else also("if it has a cloud-init drive", installed)
         if "VM.Config.Cloudinit" in rights:
@@ -2999,9 +3122,9 @@ def vm_ways(rights, config, cd, version, instead=None, image=None):
     before, screen, shows, first = len(ways), screen_of(config), [], ""
     if screen is None and "VM.Config.HWType" in rights:
         screen, shows, first = "", ["VM.Config.HWType"], "delete its setting vga, "
-    if cd and "VM.Config.CDROM" in rights:
-        (images, own), needs = cd, ["VM.Config.CDROM", *power]
-        only = ENCRYPTED
+    if cd and "VM.Config.CDROM" in rights and (room or replaces):
+        (images, own), needs = cd, ["VM.Config.CDROM", *power, *for_slot]
+        only = also(ENCRYPTED, spare)
         order = [] if starts_from_cd(config or {}) else ["VM.Config.Disk"]
         alone = own and rights.issuperset(order)
         # With a screen, it can choose the CD in the boot menu.
@@ -3012,9 +3135,14 @@ def vm_ways(rights, config, cd, version, instead=None, image=None):
                 only += " and one of the CD images starts a system"
             only = also(only, screen or None)
             how = f"{first}start it from another CD and open its disk"
+            if replaces:
+                how = (f"{first}replace a secondary disk drive with another CD, "
+                       "start it from that and open its disk")
             ways.append(way(how, *needs, "VM.Console", *shows, *images, only=only))
         elif alone:
-            how = "upload a CD image that opens the disk by itself and start it from that"
+            how = "upload a CD image that opens the disk by itself"
+            how += (", replace a secondary disk drive with it and start it from that" if replaces
+                    else " and start it from that")
             how += other
             ways.append(way(how, *needs, *order, *images, only=also(only, later)))
     if image and "VM.Config.Disk" in rights and len(ways) == before:
@@ -3044,6 +3172,51 @@ def vm_ways(rights, config, cd, version, instead=None, image=None):
             only=also(ENCRYPTED, "if it can boot a system from an attached CD", screen or None),
             boot=config,
         ))
+    data_cd = cd and cd[1] and "VM.Config.CDROM" in rights and not has_drive and (room or replaces)
+    if data_cd and re.match("l|other", system):
+        # A NoCloud seed is an ordinary, non-bootable ISO. It does not use the
+        # node's cloud-init drive or its configuration privilege.
+        disk = system_disk(config or {})
+        if disk and (is_cd(config[disk]) or file_of(config[disk]) in ("", "none", "cdrom")):
+            disk = None
+        own_system = starts_from_disk(config or {})
+        selects = disk and not own_system and "VM.Config.Disk" in rights
+        if own_system or selects or config is None:
+            how = "upload a CD image with cloud-init settings, "
+            how += "replace a secondary disk drive with it" if replaces else "attach it"
+            how += f" and {again}" if again else ""
+            choose = ["VM.Config.Disk"] if selects else []
+            after = {**config, "boot": f"order={disk}"} if selects else None
+            if selects:
+                how = f"set its boot disk to {disk}, {how}"
+            linux = "it runs Linux and " if system == "other" else ""
+            only = f"if {linux}cloud-init in it accepts settings from that CD"
+            unknown = "if it has no other cloud-init drive" if config is None else None
+            ways.append(way(
+                how, "VM.Config.CDROM", *for_slot, *choose, *power, *cd[0],
+                only=also(only, unknown, spare, later),
+                **({"then": after, "boot": after} if after else {}),
+            ))
+    if config and screen is not None and {"VM.Config.Disk", "VM.Console"} <= rights:
+        primary = system_disk(config)
+        disks = [name for name, value in sorted(config.items()) if re.fullmatch(DRIVE, name)
+                 and file_of(value) not in ("", "none", "cdrom")
+                 and not is_cd(value) and not is_cloud_init(value)]
+        primary = primary if primary in disks else next(iter(disks), None)
+        for disk in disks if len(disks) > 1 else ():
+            if disk == primary:
+                continue
+            booted = {**config, "boot": f"order={disk}"}
+            if shows:
+                booted.pop("vga", None)
+            how = f"{first}set its boot disk to {disk}"
+            how += f", {again} and open its other disks" if again else " and open its other disks"
+            only = "if that disk starts a system whose administrator login it can use"
+            serial = screen.replace("boot menu", "login prompt") if screen else None
+            ways.append(way(
+                how, "VM.Config.Disk", *power, "VM.Console", *shows,
+                only=also(ENCRYPTED, only, serial, later), then=booted, boot=booted,
+            ))
     if adds_drive and not has_drive:
         ways.append(adds_drive)
     if config is None:
@@ -3557,6 +3730,10 @@ class Guests:
         except (Refused, NoAnswer) as error:
             if error.status != 403:
                 self.old_pools = {path[len("/pool/") :] for path in pools}
+            if error.status != 403 or any(
+                "Pool.Audit" in mine for path, mine in asker.entries.items()
+                if path == "/" or path == "/pool" or path.startswith("/pool/")
+            ):
                 self.notes.append(f"the pools could not be read: {error}")
         self.pools = {path[len("/pool/") :]: rights.ask(path) for path in sorted(pools)}
         for name in sorted(rights.world.unread) if rights.world else ():
@@ -4799,7 +4976,7 @@ class Guests:
     def opens(self, kind, node, place):
         """Can it get into a restored copy in this place at all, whatever its settings are?"""
         rights = frozenset(place.rights), frozenset(place.during), *place.needs
-        key = kind, node, rights, self.versions()
+        key = kind, node, rights, place.name.startswith("it in "), self.versions()
         if key not in self.opened:
             self.opened[key] = any(
                 self.open_copy(place, place.needs, config, node, kind, True)
@@ -5008,9 +5185,12 @@ class Guests:
                 also_there = [f"{', '.join(final_inside)} on {second}"] if second else []
                 if clone and not second:
                     inside = list(dict.fromkeys([*inside, *final_inside]))
+                initial = changed
+                if found.inline:
+                    initial += " and start=1" if settings else " with start=1"
                 copies.append(
                     way(
-                        f"{how}{changed} {place.words.rstrip(',') if out else place.words}{out}"
+                        f"{how}{initial} {place.words.rstrip(',') if out else place.words}{out}"
                         f" and {last}"
                         f"{f' as {second}' * bool(second)}",
                         *needed,
@@ -5095,12 +5275,20 @@ class Guests:
             rights = rights | GUEST_RIGHTS
         if "Permissions.Modify" in during:
             during = during | GUEST_RIGHTS
+        after = rights
         # In older versions, a restore may start the copy without this right, but not a clone of it.
         rule, restarts = STARTS_WITH_A_RIGHT[kind], "VM.PowerMgmt" in rights
         starts = restored and not {"VM.PowerMgmt", "VM.Clone"} & set(first)
         if version.has(rule) or (restarts and version.has(rule) is None):
             starts = False
-        if starts:
+        # A restore into a pool can remove its old right to start this guest. The create
+        # endpoint checks start=1 before that change and the worker starts it directly.
+        initial_right = held(place.during, "VM.PowerMgmt")
+        inline = bool(restored and not clone and not restarts
+                      and place.name.startswith("it in ") and initial_right
+                      and version.has(rule) is not False)
+        starts = starts and not inline
+        if starts or inline:
             rights = rights | {"VM.PowerMgmt"}
         network = self.reach(config, during, restored, kind, node, new, asked)
         if network is None:
@@ -5126,6 +5314,13 @@ class Guests:
             found = vm_ways(uses, config, cd, version, image=image)
             found = self.over_there(node, rights, found)
             found = [step for step in found if not step.get("reads")]
+        if inline:
+            # This only starts the restored configuration. A new drive or a setting
+            # changed afterwards would still need another start with the new rights.
+            found = [step for step in found if not any(
+                need.startswith("VM.Config.") for need in step["needs"]
+            ) and (step["how"] == "open its console, which is a root shell"
+                   or step["how"].endswith(" with the guest agent"))]
         found = [step for step in found if not never(also(known, step.get("only")))]
         if not found:
             return None
@@ -5153,15 +5348,37 @@ class Guests:
             if every and "Permissions.Modify" in clone.during:
                 final_inside = ["Permissions.Modify"]
             only = also(unsure, clone.known, step.get("only"))
-            return inside, more, only, final_inside
+            return Opening(inside, more, only, final_inside)
         inside = dict.fromkeys([*first, "VM.PowerMgmt", *settings, *opens])
-        inside = [need for need in inside if need in rights & {*settings, *opens}]
-        more += [need for need in settings if need not in rights]  # it has this only before
+        kept = after if inline else rights
+        inside = [need for need in inside if need in kept & {*settings, *opens}]
+        more += [need for need in settings if need not in kept]  # it has this only before
+        if inline and initial_right not in more:
+            more.append(initial_right)
         only = also(unsure, step.get("only"), version.before(rule) if starts else None)
-        return ["Permissions.Modify"] if every else inside, more, only
+        return Opening(["Permissions.Modify"] if every else inside, more, only, inline=inline)
+
+    @staticmethod
+    def prepare_restore(config, mine):
+        """Settings after clearing protection, and the privilege for that preceding change."""
+        if config is not None and is_on(config.get("protection")):
+            right = held(mine, "VM.Config.Options")
+            if right:
+                return {**config, "protection": 0}, right
+        return config, None
+
+    @staticmethod
+    def unprotected_ways(ways, right):
+        """Keep clearing the old guest's protection before the restore changes its settings."""
+        return [
+            {**step, "how": "remove its protection, " + step["how"],
+             "needs": list(dict.fromkeys([right, *step["needs"]]))}
+            for step in ways
+        ] if right else ways
 
     def overwrite_ways(self, guest, config, mine):
         """Restore a container over itself, which sets a new root password or SSH key."""
+        config, unprotect = self.prepare_restore(config, mine)
         right = next((name for name in ("VM.Backup", "VM.Allocate") if name in mine), None)
         node = guest.get("node")
         version, sets = self.release(node), RESTORE_SETS_PASSWORD
@@ -5218,7 +5435,7 @@ class Guests:
             only = also(only, lock_of(guest))
             then = without_users(saved)
             ways.append(way(how, *needs, *change, *more, disk, *nets, only=only, then=then))
-        return best(ways)
+        return best(self.unprotected_ways(ways, unprotect))
 
     def pool_ways(self, guest, config, sources, mine):
         """Restore a backup over the same guest, which puts it into a pool of the account.
@@ -5227,6 +5444,7 @@ class Guests:
         the right to make a guest in this pool. If the guest is in another pool, it is then in
         both, and the first one in the alphabet counts.
         """
+        config, unprotect = self.prepare_restore(config, mine)
         home, node, settings = guest.get("pool"), guest.get("node"), config or {}
         version, rule = self.release(node), STRICTER[guest["type"]]
         if guest.get("template") or guest.get("status") == "deleted":
@@ -5282,7 +5500,7 @@ class Guests:
                 needs=[*before, *source.needs], only=also(source.only, known)
             )
             found += self.copy_ways(guest, config, [source], lambda node: places, "itself")
-        return best(found)
+        return best(self.unprotected_ways(found, unprotect))
 
     def itself_ways(self, guest, config, sources, mine, every=False):
         """Restore the guest over itself, which brings back the settings in the backup.
@@ -5290,6 +5508,7 @@ class Guests:
         Older versions can start it then as well, and do not ask for the right to do that. With
         every, this returns not only the best way, see restored_machines.
         """
+        config, unprotect = self.prepare_restore(config, mine)
         right = next((name for name in ("VM.Backup", "VM.Allocate") if name in mine), None)
         settings, status = config or {}, guest.get("status")
         if guest.get("template") or status == "deleted" or is_on(settings.get("protection")):
@@ -5303,6 +5522,7 @@ class Guests:
             source = source._replace(needs=[right, *source.needs], only=only)
             places = functools.partial(self.copy_ways, guest, config, [source], lambda _: [place])
             found += places("itself", every)
+        found = self.unprotected_ways(found, unprotect)
         return found if every else best(found)
 
     def as_before(self, guest):
@@ -6707,7 +6927,7 @@ class Guests:
                 for (how, rights, only), place in itertools.product(tries, self.new_guests()):
                     opened = self.open_copy(place, [*place.needs, *extra], new, node, "qemu", True)
                     if opened:
-                        inside, more, condition = opened
+                        inside, more, condition = opened[:3]
                         known = also(only, system, place.known, condition)
                         machine = None
                         if held(place.rights, "VM.Config.Disk"):
@@ -7392,9 +7612,11 @@ class Guests:
     def ask_state(self, guest):
         """Ask the node about a guest that the cluster has had no news of for some minutes."""
         path = f"/{guest['type']}/{guest['vmid']}/status/current"
+        guest["status"] = "unknown"
         with contextlib.suppress(Refused, NoAnswer):
             now = self.nodes.get(guest["node"], path)
-            guest["status"] = now.get("status") or "unknown"
+            state = now.get("status")
+            guest["status"] = state if state in ("running", "stopped") else "unknown"
             guest["template"], guest["name"] = is_on(now.get("template")), now.get("name")
 
     def look(self):
@@ -7403,7 +7625,7 @@ class Guests:
             number, config = guest["vmid"], None
             mine = self.rights.of_guest(number, guest["visible"])
             if guest["visible"]:
-                if guest.get("status") == "unknown":
+                if guest.get("status") not in ("running", "stopped", "deleted"):
                     self.ask_state(guest)
                 try:
                     path = f"/{guest['type']}/{number}/config"
@@ -7414,7 +7636,11 @@ class Guests:
                     guest["files"] = {file for some in files_of(config) for file in some}
                     guest["uid"] = uid_of(config)
                     # The list can still say what was right some seconds ago.
-                    guest["template"] = is_on(config.get("template")) or guest.get("template")
+                    guest["template"] = is_on(config.get("template"))
+                    if config.get("lock"):
+                        guest["lock"] = config["lock"]
+                    else:
+                        guest.pop("lock", None)
                     guest.setdefault("name", config.get("name") or config.get("hostname"))
                 except (Refused, NoAnswer) as error:
                     doubt(guest, f"{UNSEEN}: {error}")
@@ -7477,10 +7703,17 @@ class Guests:
                     known = also(known, f"if guest {number} is not protected")
                 known = also(known, self.frees(guest, config)) or None
                 same = (guest["type"], guest["node"], frozenset(mine), known is None)
-                if not is_on((config or {}).get("protection")) and seen.get(same, 0) < 2:
+                protected = is_on((config or {}).get("protection"))
+                unprotect = held(mine, "VM.Config.Options") if protected else None
+                if (not protected or unprotect) and seen.get(same, 0) < 2:
                     seen[same] = seen.get(same, 0) + 1
                     words = f"over guest {number}, which is then lost,"
-                    place = Place(words, f"guest {number}", mine, [right], known, stop, mine)
+                    needs = [right]
+                    if unprotect:
+                        words = (f"over guest {number} after removing its protection, "
+                                 "which is then lost,")
+                        needs.append(unprotect)
+                    place = Place(words, f"guest {number}", mine, needs, known, stop, mine)
                     self.targets.setdefault(same[:2], []).append(place)
         for targets in self.targets.values():
             targets.sort(key=lambda place: place.known is not None)
@@ -7552,7 +7785,7 @@ class Guests:
 # ---------------------------------------------------------------------- backups
 
 
-def kind_in_name(volume):
+def kind_in_name(volume, subtype=None):
     """The kind of guest in the name that the server gives to a backup. None for other names,
     which it does not prune.
     """
@@ -7561,7 +7794,15 @@ def kind_in_name(volume):
         r"vzdump-(lxc|qemu|openvz)-[1-9]\d{2,8}-(\d{4})_(\d\d)_(\d\d)-(\d\d)_(\d\d)_(\d\d)"
         r"\.(?:tgz|(?:tar|vma)(?:\.(?:gz|lzo|zst|bz2))?)",
         file,
+        flags=re.ASCII,
     )
+    # archive_info reports "unknown" if parsing failed. For early years its
+    # successful subtype is authoritative: Perl and Python interpret them differently.
+    if found and subtype is not None:
+        if subtype != found[1]:
+            return None
+        if int(found[2]) < 1000:
+            return found[1]
     try:
         return datetime.datetime(*map(int, found.groups()[1:])) and found[1] if found else None
     except ValueError:  # there is no such day
@@ -7599,7 +7840,7 @@ def deletes(rights, mine, name, storage, seen):
     def group_of(item):
         """Pruning keeps one backup of each of these groups, the newest."""
         pbs, owner = storage["type"] == "pbs", owner_in_name(item)
-        kind = kind_in_name(item.get("volid"))
+        kind = kind_in_name(item.get("volid"), item.get("subtype"))
         if pbs:
             kind = None if not owner or owner.startswith("0") else backup_kind(item)
         return (item.get("node"), item.get("vmid"), kind) if kind else None
