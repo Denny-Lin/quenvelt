@@ -76,6 +76,7 @@ what the token can do, which can be less than its user.
 | `--fingerprint` | accept only the certificate with this SHA-256 fingerprint. By default, a node has a certificate that it made itself, which your computer does not trust. To compare the fingerprint, open the node in the web interface, then System, Certificates. Select `pveproxy-ssl.pem`, or `pve-ssl.pem` if there is no such file, and click View Certificate. This takes an account with `Sys.Audit` on the node. `pvenode cert info` in a shell on the node shows it as well. Do this over a connection that you already trust, because somebody in between could also change what the web interface shows |
 | `-k` | accept any certificate, only for a test network. Not together with `--fingerprint` |
 | `--json` | print the result as JSON |
+| `--no-update-check` | skip the check for newer quenvelt releases on PyPI |
 
 Nothing is sent before the certificate is accepted.
 

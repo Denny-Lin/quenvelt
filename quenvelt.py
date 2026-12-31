@@ -30,8 +30,11 @@ import re
 import socket
 import ssl
 import sys
+import threading
 import time
 import urllib.parse
+
+__version__ = "0.2.0"
 
 AGENT = "VM.GuestAgent."
 # What the guest agent can do, and which of its commands that takes. The first one is both of
@@ -8520,6 +8523,52 @@ def ask(prompt):
         raise Failure("nothing was typed in") from None
 
 
+def latest_release():
+    try:
+        with contextlib.closing(http.client.HTTPSConnection("pypi.org", timeout=1)) as conn:
+            conn.request("GET", "/pypi/quenvelt/json")
+            with conn.getresponse() as response:
+                if response.status != 200:
+                    return None
+                project = json.loads(response.read(256 * 1024))
+        if any(file["yanked"] is False for file in project["urls"]):
+            return project["info"]["version"]
+    except (http.client.HTTPException, OSError, KeyError, TypeError, ValueError, RecursionError):
+        pass
+    return None
+
+
+def release_number(version):
+    # Published quenvelt releases have three numeric components.
+    if isinstance(version, str) and re.fullmatch(r"[0-9]{1,9}(?:\.[0-9]{1,9}){2}", version):
+        return tuple(int(part) for part in version.split("."))
+    return ()
+
+
+def show_update_notice():
+    results = []
+    worker = threading.Thread(target=lambda: results.append(latest_release()), daemon=True)
+    try:
+        worker.start()
+    except RuntimeError:
+        return
+    # The socket timeout alone does not cover DNS or bound the entire request.
+    worker.join(timeout=1)
+    if worker.is_alive() or not results:
+        return
+    latest = results[0]
+    installed = release_number(__version__)
+    if not installed or release_number(latest) <= installed:
+        return
+    print(f"quenvelt {latest} is available (you have {__version__}).", file=sys.stderr)
+    if __spec__ is None:
+        print(f"Download https://raw.githubusercontent.com/Denny-Lin/quenvelt/v{latest}/quenvelt.py",
+              file=sys.stderr)
+    else:
+        print("Upgrade with `pipx upgrade quenvelt` for pipx, or "
+              "`python -m pip install --upgrade quenvelt` for pip.", file=sys.stderr)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="quenvelt",
@@ -8548,6 +8597,8 @@ def main(argv=None):
     trust.add_argument("-k", "--insecure", action="store_true",
                        help="accept any certificate, only for a test network")
     parser.add_argument("--json", action="store_true", help="print the result as JSON")
+    parser.add_argument("--no-update-check", action="store_true",
+                        help="do not check PyPI for a newer version of quenvelt")
     args = parser.parse_args(argv)
 
     if "@" not in args.user:
@@ -8574,6 +8625,8 @@ def main(argv=None):
             f"({type(error).__name__}: {error})"
         ) from None
     print(json.dumps(report, indent=2) if args.json else show(report), flush=True)
+    if not (args.json or args.no_update_check) and sys.stdout.isatty() and sys.stderr.isatty():
+        show_update_notice()
 
 
 def _run():

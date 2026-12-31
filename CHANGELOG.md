@@ -1,5 +1,10 @@
 # Changes
 
+## Unreleased
+
+- Show upgrade instructions in an interactive terminal when PyPI has a newer release.
+  Use `--no-update-check` to disable the version check.
+
 ## 0.2.0
 
 - Report a denied pool-list read instead of silently losing ways through pools.

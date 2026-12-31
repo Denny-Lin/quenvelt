@@ -16724,5 +16724,43 @@ class Always(unittest.TestCase):
                       "backup, take out its CD and open that", found)
 
 
+class UpdateNoticeTests(unittest.TestCase):
+    def run_report(self, *options, terminal=True, latest="0.10.0"):
+        out, err = io.StringIO(), io.StringIO()
+        with (contextlib.redirect_stdout(out), contextlib.redirect_stderr(err),
+              mock.patch.object(out, "isatty", return_value=terminal),
+              mock.patch.object(err, "isatty", return_value=terminal),
+              mock.patch.object(quenvelt, "Api"),
+              mock.patch.object(quenvelt, "examine", return_value={"example": True}),
+              mock.patch.object(quenvelt, "show", return_value="report"),
+              mock.patch.object(quenvelt, "__version__", "0.9.0"),
+              mock.patch.object(quenvelt, "latest_release", return_value=latest) as check):
+            quenvelt.main(["127.0.0.1", "-u", "reader@pve", "-p", "unused", *options])
+        return out.getvalue(), err.getvalue(), check.call_count
+
+    def test_notice_is_on_stderr_and_includes_upgrade_commands(self):
+        out, err, calls = self.run_report()
+        self.assertEqual(out, "report\n")
+        self.assertEqual(calls, 1)
+        self.assertIn("quenvelt 0.10.0 is available (you have 0.9.0)", err)
+        self.assertIn("pipx upgrade quenvelt", err)
+        self.assertIn("python -m pip install --upgrade quenvelt", err)
+
+    def test_absent_current_older_or_prerelease_versions_are_quiet(self):
+        for version in (None, "0.9.0", "0.8.9", "0.10.0rc1", "unexpected"):
+            with self.subTest(version=version):
+                self.assertEqual(self.run_report(latest=version), ("report\n", "", 1))
+
+    def test_skip_json_redirected_and_disabled_runs(self):
+        out, err, calls = self.run_report("--json")
+        self.assertEqual((json.loads(out), err, calls), ({"example": True}, "", 0))
+        self.assertEqual(self.run_report("--no-update-check"), ("report\n", "", 0))
+        self.assertEqual(self.run_report(terminal=False), ("report\n", "", 0))
+
+    def test_offline_lookup_is_quiet(self):
+        with mock.patch.object(http.client, "HTTPSConnection", side_effect=OSError("offline")):
+            self.assertIsNone(quenvelt.latest_release())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "quenvelt"
-version = "0.2.0"
+dynamic = ["version"]
 description = "Show how far one Proxmox VE account or API token can reach: full control, guests and backups"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -29,3 +29,6 @@ quenvelt = "quenvelt:_run"
 
 [tool.setuptools]
 py-modules = ["quenvelt"]
+
+[tool.setuptools.dynamic]
+version = {attr = "quenvelt.__version__"}

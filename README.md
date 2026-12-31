@@ -72,6 +72,10 @@ quenvelt --help
 Or download the single file [quenvelt.py](https://raw.githubusercontent.com/Denny-Lin/quenvelt/main/quenvelt.py)
 and write `python3 quenvelt.py` instead of `quenvelt`.
 
+After a successful report in a terminal, quenvelt checks PyPI for a newer release and prints
+upgrade instructions if one is available. The version check sends no Proxmox account, address,
+or report data. Use `--no-update-check` to skip it. JSON and redirected output skip it as well.
+
 ## Usage
 
 With an account (it asks for the password):
